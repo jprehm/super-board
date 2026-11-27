@@ -747,6 +747,22 @@ Before planning any wave, `super-board-wave-plan.sh` reports five lists the orch
   and comment asking for the line to be fixed, quoting the `why`. Never guess: a card treated as
   free on an unreadable line gets built against a base that does not have what it needs.
 
+With `max_open_prs` in the config (fork F6), three more lists, plus `openPrs` `{cap, count, room}`
+and `capped` (fresh Ready cards the cap held back):
+
+- **`prQueue`** — `Blocked` cards that hold an open PR. Nothing to move: it is the human's queue,
+  and each one cleared frees a slot under the cap.
+- **`humanMerged`** — `Blocked`, `Review` or `QA` cards whose closing PR (branch `issue-<N>-`,
+  body closes `#N`) has merged and that have no open PR left: a human merged it by hand, and
+  `Closes #N` does nothing for a PR into a non-default branch. First read the issue timeline
+  (`gh api repos/<repo>/issues/<N>/timeline`); a `reopened` event after `mergedAt` means the
+  card has new work, so leave it and comment. Otherwise do what merge step 4 does after a robot
+  merge: close the issue if open, move the card to **Done**, rewrite `status`, append the
+  `history` row, post `[reviewer] [report] ✅ merged` naming the PR and sha, and remove
+  `needs-you` from the issue and the PR. A PR that only says `Refs #N` never lands here.
+- **`staleNeedsYou`** — `Done` cards still labelled `needs-you`. Remove the label from the issue
+  and from every PR in `prs`. No comment.
+
 **Why the sweep exists.** `Blocked` used to be terminal. A card parked naming the issue it waited
 for, that issue later merged, and nothing ever read the note back — the run's own done-condition
 ("only Blocked/Done cards remain") meant a closing blocker could not wake anything. Five

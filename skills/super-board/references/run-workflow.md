@@ -211,6 +211,17 @@ Repeat until a done condition or halt gate fires:
    `Ready` (below). Swept, resumed, approval-refresh and stranded cards are NOT in this pass's
    `cards`; they join the next wave.
 
+   **Open-PR cap and human merges (fork F6, config `max_open_prs`).** The planner also returns
+   `openPrs`, `capped`, `prQueue`, `humanMerged` and `staleNeedsYou` (run.md → "The wave-start
+   sweep"). Finish every `humanMerged` card the way merge step 4 does (close, Done, status,
+   `✅ merged` report, unlabel) after checking the issue was not reopened since the merge, and
+   strip `needs-you` from every `staleNeedsYou` issue and its `prs`. With a cap, the order is
+   Review → QA → Ready cards that already have a PR → fresh Ready cards, and fresh cards take only
+   `openPrs.room` slots. If `cards` is empty and `capped` > 0 → stop with the PR-cap report, not
+   "drained": the board has work, and it waits on the human's queue. The report adds
+   `🚦 PR cap <count>/<cap> — <capped> Ready cards held until open PRs come down`, then one line
+   per `prQueue` card (`#303 PR #798 · <reason from its latest Block comment>`).
+
    **Stranded Building cards.** A card in Building with no assignee between
    waves has no live worker — a stopped or crashed wave left it mid-build. For
    each: find its branch (`git ls-remote --heads origin 'issue-<N>-*'`) and any

@@ -56,14 +56,33 @@
 # "qa-only" is refused (exit 65) until `super-board onboard` upgrades it, because
 # reading it as "full" would start building on a board meant only for testing.
 #
+# OPEN-PR CAP AND HUMAN MERGES (fork F6; on only when the config has
+# `max_open_prs`, 0 = no cap). The planner reads open PRs in the main and
+# companion repos and the 100 newest PRs merged into `base_branch`, then:
+# - counts board cards (not PRs) with an open PR in any column but Done, Blocked
+#   and human-gated included, and admits fresh Ready cards (no PR yet) only while
+#   that count is under the cap. Cards that already have a PR always run, first.
+#   A PR belongs to card N when its head branch starts `issue-<N>-` (any repo) or,
+#   in the main repo, its body closes #N. `openPrs` is {cap,count,room}; `capped`
+#   the fresh Ready cards held back; `prQueue` the Blocked cards with an open PR.
+# - `humanMerged`: Blocked, Review or QA cards with a merged main-repo PR on
+#   `issue-<N>-` whose body closes #N, and no open PR left. `Closes #N` does
+#   nothing for a PR into a non-default branch, so a hand-merged card stayed
+#   Blocked with its issue open. `Refs #N` never counts.
+# - `staleNeedsYou`: Done cards still labelled `needs-you`, with the PRs to unlabel.
+# This script writes nothing; the orchestrator acts on the lists.
+#
 # Usage:
 #   super-board-wave-plan.sh --config <config.json> [--items <project-items.json>]
-#                            [--deps <deps.json>]
+#                            [--deps <deps.json>] [--prs <open-prs.json>]
+#                            [--merged <merged-prs.json>]
 # Without --items, fetches live board state via super-board-card.sh items — the
 # item-list shape for ~1 GraphQL point per 100 cards, where `gh project item-list`
 # spends 101 per 100 (fieldValues x four nested connections).
 # Without --deps, derives the graph via super-board-deps.sh. Pass --deps in tests
-# to keep the script offline.
+# to keep the script offline. --prs is an array of {repo, number, url,
+# headRefName, body} (`repo` is "main" for the main repo); --merged an array of
+# {number, url, headRefName, body, mergedAt, mergeCommit:{oid}}.
 #
 # Stdout:
 #   { "cards": [ {"number":10,"status":"Review","title":"…","lane":"review","labels":[]} ],
@@ -71,17 +90,23 @@
 #     "resume": [ {"number":51,"title":"…"} ],
 #     "refreshApproval": [ {"number":52,"title":"…","why":"PR head changed after review"} ],
 #     "flag":  [ {"number":82,"title":"…","why":"…"} ],
-#     "stranded": [ {"number":44,"title":"…"} ] }
+#     "stranded": [ {"number":44,"title":"…"} ],
+#     "openPrs": {"cap":8,"count":9,"room":0}, "capped": 12,       (fork F6; null/0/[] when off)
+#     "prQueue": [ {"number":303,"title":"…","prs":["https://…/pull/798"]} ],
+#     "humanMerged": [ {"number":303,"title":"…","status":"Blocked","pr":"…","mergeCommit":"…","mergedAt":"…"} ],
+#     "staleNeedsYou": [ {"number":561,"title":"…","prs":["…"]} ] }
 set -euo pipefail
 # Fixed read commands (fork F3): a 404 or unknown field is a bug here, so it halts.
 export SB_GITHUB_READ_STRICT=1
 
-CONFIG=""; ITEMS_FILE=""; DEPS_FILE=""
+CONFIG=""; ITEMS_FILE=""; DEPS_FILE=""; PRS_FILE=""; MERGED_FILE=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --config) CONFIG="$2"; shift 2 ;;
     --items)  ITEMS_FILE="$2"; shift 2 ;;
     --deps)   DEPS_FILE="$2"; shift 2 ;;
+    --prs)    PRS_FILE="$2"; shift 2 ;;
+    --merged) MERGED_FILE="$2"; shift 2 ;;
     *) echo "unknown arg: $1" >&2; exit 64 ;;
   esac
 done
@@ -130,11 +155,61 @@ else
     rc=$?; echo "could not derive the dependency graph for ${REPO}" >&2; exit "$rc"; }
 fi
 
+# Fork F6: open and merged PRs, read only when the config has max_open_prs.
+# A PR list we cannot read is not an empty one: fail rather than plan a wave that
+# thinks nothing is open or merged.
+PR_SWEEP=$(echo "$CONFIG_JSON" | jq -r 'has("max_open_prs")')
+MAX_OPEN_PRS=$(echo "$CONFIG_JSON" | jq -r '.max_open_prs // 0')
+PRS='[]'; MERGED='[]'
+# Twin of the --repo normalisation in super-board-preflight.sh: keep the two sed scripts identical.
+slug_of() { sed -E 's#^(https?://)?github\.com/##; s#/+$##; s#\.git$##'; }
+if [ "$PR_SWEEP" = true ]; then
+  if [ -n "$PRS_FILE" ]; then
+    PRS=$(cat "$PRS_FILE")
+  else
+    # Built first, not read from a process substitution: a failure in there would
+    # not stop the script, and an unread repo would plan as zero open PRs.
+    REMOTES=$(echo "$CONFIG_JSON" | jq -r '
+      ( ["main", (.repo.remote // "")] ),
+      ( (.companion_repos // [])[] | [(.name // "companion"), (.remote // "")] )
+      | @tsv')
+    while IFS=$'\t' read -r label remote; do
+      [ -n "$remote" ] || continue
+      slug=$(printf '%s' "$remote" | slug_of)
+      page=$(python3 "$HERE/super-board-github-read.py" --kind json -- \
+               pr list -R "$slug" --state open --limit 300 --json number,url,headRefName,body) || {
+        rc=$?; echo "could not read open PRs for ${slug}" >&2; exit "$rc"; }
+      PRS=$(printf '%s\n%s\n' "$PRS" "$page" | jq -c -s --arg repo "$label" '.[0] + [ .[1][] | . + {repo: $repo} ]')
+    done <<< "$REMOTES"
+  fi
+  if [ -n "$MERGED_FILE" ]; then
+    MERGED=$(cat "$MERGED_FILE")
+  else
+    main_slug=$(echo "$CONFIG_JSON" | jq -r '.repo.remote // ""' | slug_of)
+    base=$(echo "$CONFIG_JSON" | jq -r '.base_branch // "main"')
+    if [ -n "$main_slug" ]; then
+      MERGED=$(python3 "$HERE/super-board-github-read.py" --kind json -- \
+                 pr list -R "$main_slug" --state merged --base "$base" --limit 100 \
+                 --json number,url,headRefName,body,mergedAt,mergeCommit) || {
+        rc=$?; echo "could not read merged PRs for ${main_slug}" >&2; exit "$rc"; }
+    fi
+  fi
+fi
+# PR bodies can outgrow the argument list, so the lists reach jq as files.
+PR_DIR=$(mktemp -d)
+trap 'rm -rf "$PR_DIR"' EXIT
+printf '%s' "$PRS" > "$PR_DIR/prs.json"
+printf '%s' "$MERGED" > "$PR_DIR/merged.json"
+
 # Review extras used to be gated behind human_approves_merge, because concurrent
 # auto-merges into one base branch race. That guard now lives where the race
 # actually is — the merge step takes a lock inside the wave workflow and the
 # freshness gate re-verifies under it — so reviews may run in parallel here.
-echo "$ITEMS" | jq --argjson cols "$COLUMNS" --argjson cap "$MAX_WORKERS" --argjson deps "$DEPS" '
+echo "$ITEMS" | jq --argjson cols "$COLUMNS" --argjson cap "$MAX_WORKERS" --argjson deps "$DEPS" \
+                  --argjson prcap "$MAX_OPEN_PRS" --argjson prsweep "$PR_SWEEP" \
+                  --slurpfile prsf "$PR_DIR/prs.json" --slurpfile mergedf "$PR_DIR/merged.json" '
+  $prsf[0] as $prs | $mergedf[0] as $merged
+  |
   def dep($n): $deps[($n | tostring)];
   # gh project item-list puts label names on the item (`labels`); some shapes put
   # them on the content, as strings or {name}. Lower-cased, names only.
@@ -165,12 +240,42 @@ echo "$ITEMS" | jq --argjson cols "$COLUMNS" --argjson cap "$MAX_WORKERS" --argj
               elif stale_gate($s; $n) then (if .body.parseable then null else .body.why end)
               elif .parseable then null else .why end;
 
-  [ .items[]
+  # Fork F6. Card number -> its open PR urls: branch `issue-<N>-…` in any repo; a
+  # closing keyword `#N` only in the main repo, where #N means this board'"'"'s issue.
+  def pr_cards:
+    [ (.headRefName // "") | capture("^issue-(?<n>[0-9]+)-").n ]
+    + (if (.repo // "main") == "main"
+       then [ (.body // "") | scan("(?i)\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\s+#([0-9]+)\\b") | .[0] ]
+       else [] end)
+    | unique;
+  ( reduce ($prs[] | . as $pr | pr_cards[] | {n: ., url: $pr.url}) as $x
+      ({}; .[$x.n] += [$x.url]) ) as $prmap
+  # Card number -> merged main-repo PRs that finish it (branch AND closing keyword), newest first.
+  | ( reduce ($merged | sort_by(.mergedAt // "") | reverse | .[]
+              | . as $pr
+              | ((.headRefName // "") | capture("^issue-(?<n>[0-9]+)-").n) as $n
+              | select((.body // "") | test("(?i)\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\s+#" + $n + "\\b"))
+              | {n: $n, pr: $pr}) as $x
+      ({}; .[$x.n] += [$x.pr]) ) as $mergedmap
+  # Any merged main-repo PR on the card'"'"'s branch: the PRs to unlabel once it is Done.
+  | ( reduce ($merged[] | . as $pr
+              | ((.headRefName // "") | capture("^issue-(?<n>[0-9]+)-").n) as $n
+              | {n: $n, url: $pr.url}) as $x
+      ({}; .[$x.n] += [$x.url]) ) as $branchmap
+  # Every board card with an open PR counts toward the cap, claimed or not. Done never does.
+  | [ .items[]
+      | select(.content.type == "Issue" and .status != "Done")
+      | select($prmap[(.content.number | tostring)] != null) ] as $prItems
+  | ($prItems | length) as $prcount
+  | (if $prcap > 0 then ([$prcap - $prcount, 0] | max) else null end) as $room
+
+  | [ .items[]
     | select(.content.type == "Issue")
     | select((.content.assignees // []) | length == 0)
     | labels_of as $l
     | { number: .content.number, status: .status, title: .content.title,
-        lane: lane_of(.status; $l), labels: $l } ] as $all
+        lane: lane_of(.status; $l), labels: $l,
+        hasPr: ($prmap[(.content.number | tostring)] != null) } ] as $all
 
   # In flight: already past preflight, so the graph does not gate them. Iterated
   # in $cols order (Review, then QA) rather than board order, so a throttled wave
@@ -182,9 +287,23 @@ echo "$ITEMS" | jq --argjson cols "$COLUMNS" --argjson cap "$MAX_WORKERS" --argj
   # Fork F5: plus Ready cards whose stale `blocked-by: -` defers to a free body.
   | [ $all[] | select(.status == "Ready") | select(free(.number) or stale_free(.number)) ] as $ready
 
+  # Fork F6: Ready cards that already have a PR finish first and never need room;
+  # fresh Ready cards take only the room left under max_open_prs.
+  | [ $ready[] | select(.hasPr) ] as $readyPr
+  | [ $ready[] | select(.hasPr | not) ] as $fresh
+  | (if $room == null then $fresh else $fresh[:$room] end) as $admitted
+
   # Downstream-first, so work already begun finishes before new work starts.
-  | ($flight + $ready) as $picked
+  | ([ ($flight + $readyPr + $admitted)[] | del(.hasPr) ]) as $picked
   | { cards: (if $cap > 0 then ($picked | .[:$cap]) else $picked end),
+      openPrs: { cap: $prcap, count: $prcount, room: $room },
+      capped: (($fresh | length) - ($admitted | length)),
+
+      # Blocked cards holding an open PR: the human'"'"'s queue that frees the cap.
+      prQueue: [ $prItems[]
+                 | select(.status == "Blocked")
+                 | { number: .content.number, title: .content.title,
+                     prs: $prmap[(.content.number | tostring)] } ],
 
       # Blocked cards whose blockers have all closed. The orchestrator moves
       # these to Ready before launching, so they join this very wave.
@@ -216,4 +335,24 @@ echo "$ITEMS" | jq --argjson cols "$COLUMNS" --argjson cap "$MAX_WORKERS" --argj
                | { number, title, why: $why } ],
 
       # Building with no claim between waves = no live worker. Back to Ready.
-      stranded: [ $all[] | select(.status == "Building") | { number, title } ] }'
+      stranded: [ $all[] | select(.status == "Building") | { number, title } ],
+
+      # Fork F6: a human merged the PR that closes the card, and no PR is still
+      # open on it. The orchestrator finishes what the merge gate does after a merge.
+      humanMerged: [ $all[]
+                     | select(.status as $s | ["Blocked","Review","QA"] | index($s))
+                     | select(.hasPr | not)
+                     | ($mergedmap[(.number | tostring)] // []) as $m
+                     | select($m | length > 0)
+                     | { number, title, status, pr: $m[0].url,
+                         mergeCommit: ($m[0].mergeCommit.oid // null),
+                         mergedAt: ($m[0].mergedAt // null) } ],
+
+      # Done cards still wearing `needs-you`. Claimed or not: a label is not work.
+      staleNeedsYou: [ .items[]
+                       | select($prsweep)
+                       | select(.content.type == "Issue" and .status == "Done")
+                       | select(labels_of | index("needs-you"))
+                       | { number: .content.number, title: .content.title,
+                           prs: ((($branchmap[(.content.number | tostring)] // [])
+                                  + ($prmap[(.content.number | tostring)] // [])) | unique) } ] }'

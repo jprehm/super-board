@@ -314,6 +314,16 @@
   // hit their own preflight and park.
   "max_workers": 0,
 
+  // Fork F6: most board cards that may hold an open PR before a wave starts any
+  // NEW build. Present turns on the planner's PR reads and its `humanMerged`,
+  // `staleNeedsYou` and `prQueue` lists; 0 = those lists with no cap; absent =
+  // none of it. Counts cards, not PRs (a card with a companion-repo PR counts
+  // once), in every column but Done, Blocked and human-gated included. Cards
+  // that already have a PR always run, before fresh Ready cards. A PR belongs to
+  // card N when its branch starts `issue-<N>-`, or a main-repo body closes #N.
+  // Separate from max_workers on purpose: the throttle rewrites that one.
+  "max_open_prs": 0,
+
   // Max consecutive failures in the same lane on the same root-cause hash
   // before the card auto-moves to Blocked. Default `2`. Root-cause hash
   // defined in §7 Halt gates.
