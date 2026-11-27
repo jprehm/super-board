@@ -9,6 +9,13 @@ Mutations never enter this retry helper. For the agent-facing kinds in FORMS, a
 payload that fails its shape on every attempt is the caller's malformed read, not
 an outage: that call exits 64 with the valid form and the run keeps going. Scripts
 whose commands are fixed set SB_GITHUB_READ_STRICT=1 to keep halting on it.
+
+Fork F3: the same holds, for any kind, for an unknown JSON field, a 404 or an
+unresolvable PR/issue number, gh's refusal to print escape codes, `--slurp` with
+`--jq`, and literal {owner}/{repo} inside a GraphQL query string. Auth,
+permission, rate-limit and timeout failures still halt; STRICT halts on all of
+them. A `pr diff` read allows escape sequences, and a metadata read pages a file
+list over 100 from REST.
 """
 from __future__ import annotations
 
@@ -127,6 +134,81 @@ def permanent_error(text):
                      r'GRAPHQL_VALIDATION_FAILED|undefinedField|variableRequiresValidType|'
                      r'HTTP 40[134]|Bad credentials|requires authentication|Resource not accessible|'
                      r'Could not resolve to (?:a|an) |missing required scopes', text, re.I) is not None
+
+
+def lenient():
+    """Agent reads fail per call; scripts with fixed commands set SB_GITHUB_READ_STRICT=1 to halt."""
+    return not os.environ.get('SB_GITHUB_READ_STRICT')
+
+
+def valid_form(kind):
+    return FORMS.get(kind, '<gh args> whose output matches this --kind')
+
+
+GRAPHQL_FORM = ("api graphql -F owner='{owner}' -F name='{repo}' -f query='query($owner:String!,$name:String!)"
+                "{repository(owner:$owner,name:$name){...}}' (gh fills {owner}/{repo} in -F values, never inside the query text)")
+
+
+def slurp_with_formatter(args):
+    """gh rejects `--slurp` with `--jq`/`--template` before any request: a caller bug, never an outage."""
+    if '--slurp' not in args:
+        return False
+    return any(a in ('--jq', '-q', '--template', '-t') or a.startswith(('--jq=', '--template='))
+               for a in args)
+
+
+def literal_placeholders(args):
+    queries = [arg[6:] for arg in args if arg.startswith('query=')] if 'graphql' in args else []
+    return any(re.search(r'\{(?:owner|repo|branch)\}', q) for q in queries)
+
+
+UNKNOWN_FIELD = 'Unknown JSON field'
+
+
+def soft_failure(stderr, diagnostic, kind):
+    """The message for a failed read that is the caller's answer, not an outage; None otherwise."""
+    if UNKNOWN_FIELD in stderr:
+        return f'{stderr.strip()[:1500]}\nThis call failed, the run continues. Valid form: --kind {kind} -- {valid_form(kind)}'
+    if re.search(r'HTTP 404|Could not resolve to (?:a|an) \w+ with the number of', diagnostic):
+        return (f'{diagnostic.strip()[:1500]}\nNot found: this call failed, the run continues. '
+                'Check the number is a PR (pr view) or an issue (issue view).')
+    if 'terminal escape sequences' in stderr:
+        return (f'{stderr.strip()[:500]}\nThis call failed, the run continues. Plain-text output (job logs) '
+                'is not JSON evidence: read it with plain gh outside this helper.')
+    return None
+
+
+def repo_flag(args):
+    for i, arg in enumerate(args):
+        if arg in ('--repo', '-R') and i + 1 < len(args):
+            return args[i + 1]
+        if arg.startswith('--repo='):
+            return arg[len('--repo='):]
+    return '{owner}/{repo}'
+
+
+def complete_pr_files(args, text, recovering=False):
+    """`gh pr view --json files` stops at 100 files; page the rest from REST (pulls/<N>/files).
+
+    The paging call is a read like any other: same halt check, retries and halt.
+    """
+    if args[:2] != ['pr', 'view'] or len(args) < 3:
+        return text
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return text
+    if (not isinstance(value, dict) or not isinstance(value.get('files'), list)
+            or type(value.get('changedFiles')) is not int or value['changedFiles'] <= len(value['files'])):
+        return text
+    match = re.fullmatch(r'#?([1-9][0-9]*)|https://[^/]+/[^/]+/[^/]+/pull/([1-9][0-9]*)/?', args[2])
+    if match is None:
+        return text
+    _, pages = read(['api', f'repos/{repo_flag(args)}/pulls/{match[1] or match[2]}/files?per_page=100',
+                     '--paginate', '--slurp'], kind='array', recovering=recovering)
+    value['files'] = [{'path': f['filename'], 'additions': f['additions'], 'deletions': f['deletions']}
+                      for page in pages for f in page]
+    return json.dumps(value)
 
 
 def require(condition, why):
@@ -320,6 +402,12 @@ def read(args, kind='json', meta=None, recovering=False):
     if kind == 'diff' and not isinstance(meta, dict):
         raise ValueError(f'--kind diff needs --meta; this call failed, the run continues. Valid form: first '
                          f'--kind metadata -- {FORMS["metadata"]} > <file>, then --kind diff --meta <file> -- pr diff <N>')
+    if slurp_with_formatter(args):
+        raise ValueError('gh does not support --slurp with --jq or --template; this call failed, the run continues. '
+                         'Drop --jq and filter the slurped JSON afterwards')
+    if lenient() and literal_placeholders(args):
+        raise ValueError('{owner}/{repo} inside a GraphQL query string is sent literally; this call failed, '
+                         f'the run continues. Valid form: {GRAPHQL_FORM}')
     if not recovering:
         check_halt()
     operation = {'args': args, 'kind': kind, 'meta': meta}
@@ -330,7 +418,11 @@ def read(args, kind='json', meta=None, recovering=False):
         if not recovering:
             check_halt()
         try:
-            result = subprocess.run(['gh', *args], capture_output=True, timeout=30)
+            command = list(args)
+            # gh refuses to pipe a diff whose committed logs hold terminal escape codes.
+            if command[:2] == ['pr', 'diff'] and '--allow-escape-sequences' not in command:
+                command.append('--allow-escape-sequences')
+            result = subprocess.run(['gh', *command], capture_output=True, timeout=30)
             # Decode by hand: text=True turns a lone \r inside a diff line into \n.
             result.stdout = result.stdout.decode('utf-8', 'replace')
             result.stderr = result.stderr.decode('utf-8', 'replace')
@@ -343,6 +435,11 @@ def read(args, kind='json', meta=None, recovering=False):
                     diagnostic += json.dumps([p.get('errors', []) for p in (payload if isinstance(payload, list) else [payload]) if isinstance(p, dict)])
                 except ValueError:
                     pass
+            soft = soft_failure(result.stderr, diagnostic, kind) if result.returncode else None
+            if soft and lenient():
+                raise ValueError(soft)
+            if soft and UNKNOWN_FIELD in result.stderr:
+                halt('GitHub rejected a required read (unknown JSON field); fix it before restarting', attempt, operation)
             if permanent_error(diagnostic):
                 halt('GitHub rejected a required read (query, authentication, or permission error); fix it before restarting', attempt, operation)
             if result.returncode:
@@ -351,6 +448,8 @@ def read(args, kind='json', meta=None, recovering=False):
                 last = 'GitHub required read failed' + (f' ({status[0]})' if status else '')
             else:
                 try:
+                    if kind == 'metadata':
+                        result.stdout = complete_pr_files(command, result.stdout, recovering)
                     value = validate(result.stdout, kind, meta)
                     if not recovering:
                         check_halt()

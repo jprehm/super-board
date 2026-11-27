@@ -73,6 +73,8 @@
 #     "flag":  [ {"number":82,"title":"…","why":"…"} ],
 #     "stranded": [ {"number":44,"title":"…"} ] }
 set -euo pipefail
+# Fixed read commands (fork F3): a 404 or unknown field is a bug here, so it halts.
+export SB_GITHUB_READ_STRICT=1
 
 CONFIG=""; ITEMS_FILE=""; DEPS_FILE=""
 while [ $# -gt 0 ]; do

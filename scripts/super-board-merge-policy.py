@@ -7,7 +7,8 @@ config, the PR metadata and the diff; no network, no side effects.
     super-board-merge-policy.py --config <cfg.json> --meta <pr.json> --diff <file>
 
 `--meta` is `gh pr view --json labels,files,additions,deletions,body`.
-`--diff` is `gh pr diff` (only ADDED lines are searched for keywords).
+`--diff` is `gh pr diff` (only ADDED lines are searched for keywords; lines
+split on \n only, and files under paths.runs_dir are evidence, never scanned).
 
 Stdout, one JSON object:
     { "human":      [ {"category": "money", "why": "path src/billing/charge.ts"} ],
@@ -110,6 +111,19 @@ def matches(path: str, globs) -> str | None:
     return None
 
 
+def added_lines(diff: str, runs_dir: str) -> str:
+    """Added lines of a unified diff, split on \\n only, skipping evidence under runs_dir (fork F3)."""
+    out, keep = [], True
+    prefix = runs_dir.rstrip("/") + "/" if runs_dir else None
+    for line in diff.split("\n"):
+        if line.startswith("diff --git "):
+            m = re.match(r"diff --git a/.* b/(.*)$", line)
+            keep = not (prefix and m and m.group(1).startswith(prefix))
+        elif keep and line.startswith("+") and not line.startswith("+++"):
+            out.append(line[1:])
+    return "\n".join(out).lower()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)
@@ -124,12 +138,12 @@ def main() -> int:
         return 2
     if not isinstance(meta, dict) or "files" not in meta:
         return 2
-    diff = open(a.diff, errors="replace").read()
+    diff = open(a.diff, errors="replace", newline="").read()
 
     labels = {(l.get("name") or "").lower() for l in meta.get("labels") or []}
     paths = [f.get("path") or "" for f in meta.get("files") or []]
-    added = "\n".join(l[1:] for l in diff.splitlines()
-                      if l.startswith("+") and not l.startswith("+++")).lower()
+    # Evidence (screenshots, logs) is committed for proof, never keyword-scanned.
+    added = added_lines(diff, (cfg.get("paths") or {}).get("runs_dir") or "docs/super-board/runs")
     body = meta.get("body") or ""
 
     policy = cfg.get("merge_policy") or {}
