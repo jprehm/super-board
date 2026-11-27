@@ -223,6 +223,8 @@ not proven. Merged with a failing check (the 💳 CI-budget bypass) → the Revi
 `redcheck` block first:
 `> [!WARNING]` / `> 🔴 Merged with a failing check: <check> · <why it was safe>`, and names the
 check in `risk` too.
+Fork F1: with `ci_required_checks` in the config the 💳 bypass never runs (merge gate exit 22),
+so a merge never needs `redcheck`.
 
 ## PR review-comment threads — prefix + resolution protocol
 
@@ -425,6 +427,7 @@ If a screenshot file is >5MB, downscale to ≤1920px wide before committing; Git
    - **Code-side new finding** → open new `[builder]`-prefixed PR thread, comment, move card Review → Ready (label `loop:rebuild-N`).
    - **Test-side new finding** → open new `[qa]`-prefixed PR thread, comment, move card Review → QA (label `loop:rebuild-N`).
    - **CI-budget block (💳, added 2026-05-22)** — if remote CI jobs `failed_to_start` due to `Actions budget` AND `config.auto_merge_on_ci_budget_block` is true AND local-evidence is strong (truth ≥ threshold, Tester suite green on rerun in step 5, all `[builder]`/`[qa]` threads clean) → **squash-merge anyway** on local evidence; do NOT move to Blocked. Write the PR's `redcheck` block (`> [!WARNING]` · `🔴 Merged with a failing check: <check> · CI budget block`) and a `[reviewer] [report] ✅ merged · CI-budget bypass` comment on the PR and the issue citing: (a) the failed CI run ID, (b) the Tester pass-count, (c) the truth-gate score. Reason: CI failure-to-start ≠ test failure; with strong local evidence, parking the card wastes pipeline time. This bypass is ONLY for `💳` — never for `🛡` truth-fail, `🔐` missing creds, or `🧑` human-only decisions.
+     **Fork F1:** when the config has `ci_required_checks`, the CI-green gate supersedes this bypass: never merge on local evidence. A CI that cannot start is gate exit 22 → Blocked 🙋.
    - **Human-gate / Blocker finding (destructive schema, API contract, money, auth, live-DB migration) / rebuild cap hit (config.rebuild_cap)** → write the full Block template (see §4), move card Review → Blocked. A clean PR that only *touches* money, auth or schema is not a blocker — run the merge protocol; the gate's `merge_policy` routes it to a human (exit 7 → 🙋 Blocked).
 8. Write the **Reviewer report** on every exit from step 3b on — bounce, block, human gate, merge (a Gate 1 thread bounce reviews nothing and writes none). It is ONE comment per PR, **edited in place** each round: find it by the marker (step 3b's lookup, plus `.url` — the number after `#issuecomment-` is its id) and `gh api -X PATCH repos/<owner>/<repo>/issues/comments/<id> -F body=@<file>`; post a new comment only when none exists. It is what step 3b reads next time, so the first line is the stable marker and every finding keeps its id (writing-standard.md § 4):
 
@@ -503,11 +506,38 @@ on the base branch**.
           verifies their permission and the head before resuming Review. For exits
           7 and 8, copy the gate's `approval-request:` line into the canonical issue
           block; link it from the PR without duplicating the request.
+     Exits 20–22 come only when the config has `ci_required_checks` (fork F1, "CI-green gate" below):
+     20 → CI failed on $HEAD. Stdout has `ci-failed: <check> (<conclusion>)` lines. **Build
+          pass**, not Blocked: `gh pr ready --undo <PR>`, label the issue `loop:ci-fix-N`,
+          move the card Review → Ready, comment on the PR with the failing check names and
+          run links. A rebase pass (exit 2/5) does not count toward N. At
+          `config.ci_fix_cap` (default 3) → Blocked with the 🙋 template.
+     21 → CI pending, including a required check that has not reported (missing or SKIPPED).
+          Stdout has `ci-pending:` lines. Leave the card in **Review** and the PR as it is. End the
+          Reviewer report with `pinned head: <sha>` and `ci-pending since <time>` (first
+          seen for that head). Past `config.ci_pending_timeout_min` (default 45) → Blocked
+          🙋, reason "CI never finished".
+     22 → CI cannot start (`ci-cannot-start:` — STARTUP_FAILURE, e.g. exhausted Actions
+          budget). Card → **Blocked** with the 🙋 template; `To unblock` = fix the runner or
+          budget, then comment `done`. Never merge on local evidence.
    → do NOT leave a card in Review on exit 2, 3, 5, 7 or 8. A card left in Review is
      re-picked next tick and re-reviewed forever, which is the re-dispatch waste
      tracked in issue #10. Exits 4 and 6 are the exceptions: 4 simply queued, and
      6 needs a fresh review of a commit nobody has reviewed yet.
+   → fork F1: the same holds for exits 20 and 22. Exit 21 is a third exception: it
+     waits on CI in Review.
 ```
+
+**CI-green gate (fork F1).** On only when the config has `ci_required_checks`. Then:
+
+- **Gate-only re-ask.** The last Reviewer report on the PR (step 3b's lookup) ends with
+  `pinned head: <sha>` and `ci-pending since <time>`, and the PR head is still that sha → this
+  pass only re-runs the gate with `--expect-head <pinned head>` and routes its exit. No new
+  review, no evidence push, no worktree.
+- **Draft on the way back.** A Reviewer bounce to Ready or QA, a rebase pass (exit 2 or 5)
+  and a CI fix (exit 20) run `gh pr ready --undo <PR>` first, so a project whose CI skips
+  drafts starts no CI run for the pass that follows. Exits 6, 7, 21 and 22 leave the PR's
+  state as it is.
 
 **Ordering invariant.** `Done` means "merged" — or closed as not planned on purpose, with a 🤷
 comment (there is no Skipped column). If step 3 cannot be satisfied, the card goes to Blocked,

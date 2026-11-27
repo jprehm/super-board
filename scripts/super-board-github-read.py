@@ -46,6 +46,7 @@ FORMS = {
              'if you pushed in between, re-take the metadata'),
     'state': 'issue view <N> --json state --jq .state',
     'merge-state': 'pr view <N> --json state,headRefOid,mergeCommit',
+    'checks': 'pr view <N> --json headRefOid,statusCheckRollup',
     'prs-open': 'pr list --state open --json number,title,body,url,headRefName,files',
     'prs-merged': 'pr list --state merged --json number,title,body,url',
     'issues-closed': 'issue list --state closed --json number,title,body,stateReason',
@@ -284,6 +285,8 @@ def validate(text, kind, meta=None):
         require(value.get('state') in ('OPEN', 'CLOSED', 'MERGED') and re.fullmatch(r'[0-9a-f]{40}', value.get('headRefOid', '')), 'merge outcome unreadable')
         if value['state'] == 'MERGED':
             require(re.fullmatch(r'[0-9a-f]{40}', (value.get('mergeCommit') or {}).get('oid', '')), 'merged commit missing')
+    elif kind == 'checks':
+        require(re.fullmatch(r'[0-9a-f]{40}', value.get('headRefOid', '')) and isinstance(value.get('statusCheckRollup'), list), 'check rollup/head unreadable')
     elif kind == 'body':
         require(isinstance(value.get('body'), str) and re.fullmatch(r'[0-9a-f]{40}', value.get('headRefOid', '')), 'PR body/head missing')
     elif kind == 'dedupe':
@@ -368,7 +371,7 @@ def read(args, kind='json', meta=None, recovering=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--kind', choices=('json','scalar','issue-number','head','state','diff','metadata','items','issues','issue-history','quota','projects','project','fields','status-field','permission','comments','approval','merge-state','body','dedupe','prs-open','prs-merged','issues-closed','issue','object','array'))
+    parser.add_argument('--kind', choices=('json','scalar','issue-number','head','state','diff','metadata','items','issues','issue-history','quota','projects','project','fields','status-field','permission','comments','approval','merge-state','body','dedupe','prs-open','prs-merged','issues-closed','issue','object','array','checks'))
     parser.add_argument('--issue-history', help='complete paginated all-state issue history for owner/name')
     parser.add_argument('--meta')
     parser.add_argument('--check', action='store_true')

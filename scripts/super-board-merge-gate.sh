@@ -84,6 +84,17 @@
 #      the gate, which then skips the policy check and merges.
 #   9  verification-readiness: repair config.verify_commands and restart; preserve
 #      card/worktree/approval state. Never bounce to Build or retry a rebase.
+#   20 CI failed on the pinned head (fork F1; only with `ci_required_checks`) —
+#      at least one check failed. Nothing ran, nothing merged. Stdout lists
+#      `ci-failed: <check>` lines. Card → Ready with `loop:ci-fix-N` (a Build
+#      pass, not Blocked) until `ci_fix_cap`.
+#   21 CI pending, including a required check that has not reported: a check
+#      is still running, none has reported yet, or a required check is missing
+#      or SKIPPED (a draft's checks are all SKIPPED). Stdout lists
+#      `ci-pending: <check>` lines. Leave the card in Review; the next wave
+#      re-asks the gate alone. After `ci_pending_timeout_min` → Blocked 🙋.
+#   22 CI cannot start (a check hit STARTUP_FAILURE — e.g. exhausted Actions
+#      budget). Stdout lists `ci-cannot-start: <check>`. Card → Blocked 🙋.
 #   79 required GitHub evidence unavailable: local run halt; preserve card and
 #      approval state, stop dispatch, and explicitly restart after diagnosis.
 #   8  🙋 needs you — the PR has migrations for a database the robot may not
@@ -93,6 +104,20 @@
 #      `needs-you: <command>` lines. Card → Blocked with the 🙋 template; once the
 #      current request has verified trusted-human approval, the gate re-runs and
 #      merges.
+#
+# CI MUST BE GREEN (fork F1; on only when the config has `ci_required_checks`)
+#
+#   Every check on the pinned head must be SUCCESS, SKIPPED or NEUTRAL (GitHub's
+#   own "passing" set), and CI must actually have run. CI may skip a draft PR:
+#   its jobs report SKIPPED, which GitHub calls passing. So:
+#
+#     ci_required_checks: ["checks", "browser"]
+#
+#   names → each named check must be on the head, and a SKIPPED latest attempt is
+#   pending, not green. `[]` → a head whose checks are ALL SKIPPED is pending.
+#   Zero checks is pending too, except when every changed file is under
+#   `paths.runs_dir` (a workflow that ignores those paths never reports).
+#   Local verify_commands never replace the remote checks.
 #
 # MERGE POLICY AND MIGRATIONS (config, all optional — defaults shown in
 # references/config-schema.json)
@@ -164,6 +189,8 @@ python3 "$GITHUB_READ" --check
 
 LOCK_DIR="${REPO_PATH}/.claude/super-board/inflight/merge.lock"
 mkdir -p "$(dirname "$LOCK_DIR")"
+# Fork F8: prune kept verify logs (gate-<PR>-<sha>.log, below) older than 14 days.
+find "$(dirname "$LOCK_DIR")" -maxdepth 1 -type f -name 'gate-*.log' -mmin +20160 -delete 2>/dev/null || true
 
 say() { echo "[merge-gate #${PR}] $*" >&2; }
 
@@ -266,6 +293,92 @@ if [ -n "$HUMAN" ] && [ "$APPROVED" != true ]; then
   say "merge policy: waiting for a trusted human to approve this exact head"; exit 7
 fi
 
+# ---- CI must be green (fork F1) ------------------------------------------
+# Only when the config has `ci_required_checks`. Checked before the build proof
+# and the migrations so a red PR spends neither. Precedence: red > cannot-start >
+# runs_dir-only (zero checks, every file under paths.runs_dir: green) > pending >
+# green. Pending covers a running check, an empty rollup ("no evidence" must not
+# read as "all passed"), a required check that is missing or SKIPPED, and, with
+# an empty list, a head whose every check is SKIPPED.
+if [ "$(echo "$CONFIG_JSON" | jq -r 'has("ci_required_checks")')" = true ]; then
+  CHECKS=$(python3 "$GITHUB_READ" --kind checks -- pr view "$PR" ${REPO:+--repo "$REPO"} --json headRefOid,statusCheckRollup) || exit $?
+  CI_HEAD=$(echo "$CHECKS" | jq -r .headRefOid)
+  if [ "$CI_HEAD" != "$HEAD_SHA" ]; then
+    say "head moved while reading CI: pinned ${HEAD_SHA}, PR head is now ${CI_HEAD}"
+    say "the review evidence is void — send the card back to Review"
+    exit 6
+  fi
+  # A re-run keeps its earlier attempts in the rollup under the same name, so keep
+  # only the latest attempt of each check: a still-running attempt first, then the
+  # latest completedAt, then the highest job id.
+  CI_LATEST=$(echo "$CHECKS" | jq -c '
+    .statusCheckRollup
+    | group_by([.workflowName // "", .name // .context // "unnamed"])
+    | map(max_by([
+        (if (.__typename != "StatusContext" and .status != "COMPLETED") then 1 else 0 end),
+        (.completedAt // .createdAt // ""),
+        ((.detailsUrl // .targetUrl // "") | (capture("/job/(?<id>[0-9]+)").id // "0") | tonumber)
+      ]))')
+  CI_CLASSIFIED=$(echo "$CI_LATEST" | jq -r '
+    .[] |
+    (.name // .context // "unnamed") as $n |
+    if .__typename == "StatusContext" then
+      (if .state == "SUCCESS" then empty
+       elif (.state == "PENDING" or .state == "EXPECTED") then "pending\t\($n)"
+       else "failed\t\($n)" end)
+    else
+      (if .status != "COMPLETED" then "pending\t\($n)"
+       elif (.conclusion == "SUCCESS" or .conclusion == "SKIPPED" or .conclusion == "NEUTRAL") then empty
+       elif .conclusion == "STARTUP_FAILURE" then "cannot-start\t\($n)"
+       else "failed\t\($n) (\(.conclusion // "unknown"))" end)
+    end')
+  CI_TOTAL=$(echo "$CI_LATEST" | jq 'length')
+  # One line per required name missing from the rollup or whose latest attempt
+  # was SKIPPED. Matched on the check name alone, in any workflow.
+  CI_REQUIRED=$(echo "$CONFIG_JSON" | jq -c '.ci_required_checks // [] | map(select(type == "string"))')
+  CI_REQUIRED_GAPS=$(echo "$CI_LATEST" | jq -r --argjson req "$CI_REQUIRED" '
+    . as $latest | $req[] | . as $want |
+    ([$latest[] | select((.name // .context) == $want)] | first) as $c |
+    if $c == null then "\($want) (required, missing)"
+    elif ($c.__typename != "StatusContext" and $c.status == "COMPLETED" and $c.conclusion == "SKIPPED")
+      then "\($want) (required, skipped)"
+    else empty end')
+  CI_ALL_SKIPPED=$(echo "$CI_LATEST" | jq -r 'length > 0 and all(.[];
+    .__typename != "StatusContext" and .status == "COMPLETED" and .conclusion == "SKIPPED")')
+  # Same default as merge-policy (an empty value falls back too).
+  RUNS_DIR=$(echo "$CONFIG_JSON" | jq -r '(.paths.runs_dir // "" | if . == "" then "docs/super-board/runs" else . end) | sub("/+$"; "")')
+  CI_RUNS_ONLY=false
+  if [ -n "$RUNS_DIR" ]; then
+    CI_RUNS_ONLY=$(jq -r --arg dir "$RUNS_DIR/" '(.files | length) > 0 and all(.files[]; .path | startswith($dir))' "$META")
+  fi
+  ci_emit() { echo "$CI_CLASSIFIED" | awk -F'\t' -v k="$1" -v p="$2" '$1==k {print p ": " $2}'; }
+  ci_gaps() { echo "$CI_REQUIRED_GAPS" | awk 'NF {print "ci-pending: " $0}'; }
+  CI_CODE=0
+  if echo "$CI_CLASSIFIED" | grep -q '^failed'; then
+    ci_emit failed ci-failed; say "CI failed on ${HEAD_SHA} — a Build pass must fix it"; CI_CODE=20
+  elif echo "$CI_CLASSIFIED" | grep -q '^cannot-start'; then
+    ci_emit cannot-start ci-cannot-start; say "CI cannot start on ${HEAD_SHA} — a human must fix the runner or budget"; CI_CODE=22
+  elif [ "$CI_TOTAL" -eq 0 ] && [ "$CI_RUNS_ONLY" = true ]; then
+    say "CI green on ${HEAD_SHA}: no checks, and every changed file is under ${RUNS_DIR}/"
+  elif [ "$CI_TOTAL" -eq 0 ]; then
+    echo "ci-pending: no checks reported yet"; say "no CI check reported on ${HEAD_SHA} yet"; CI_CODE=21
+  elif echo "$CI_CLASSIFIED" | grep -q '^pending'; then
+    ci_emit pending ci-pending; ci_gaps
+    say "CI is still running on ${HEAD_SHA}"; CI_CODE=21
+  elif [ -n "$CI_REQUIRED_GAPS" ]; then
+    ci_gaps
+    say "a required check has not run on ${HEAD_SHA} (a draft may skip every job; mark it ready for review)"; CI_CODE=21
+  elif [ "$CI_REQUIRED" = '[]' ] && [ "$CI_ALL_SKIPPED" = true ]; then
+    echo "ci-pending: every check SKIPPED (ci_required_checks is empty)"
+    say "every check on ${HEAD_SHA} was SKIPPED: CI has not run (a draft?), which is not green"; CI_CODE=21
+  else
+    say "CI green on ${HEAD_SHA} (${CI_TOTAL} check(s))"
+  fi
+  if [ "$CI_CODE" -ne 0 ]; then
+    if [ "$DRY" -eq 1 ]; then say "dry run: a real run would exit ${CI_CODE} here"; else exit "$CI_CODE"; fi
+  fi
+fi
+
 git -C "$REPO_PATH" fetch origin "$HEAD_REF" "$BASE" --quiet
 
 git -C "$REPO_PATH" worktree add --detach "$SCRATCH" "$HEAD_SHA" --quiet 2>/dev/null || {
@@ -283,6 +396,10 @@ for cmd in "${VERIFY[@]}"; do
   if ! ( cd "$SCRATCH" && eval "$cmd" ) >"$SCRATCH/.verify.log" 2>&1; then
     say "FAILED: ${cmd}"
     tail -30 "$SCRATCH/.verify.log" >&2
+    # Keep the whole log (fork F8): cleanup deletes $SCRATCH, and the next pass
+    # needs it to tell a real failure from a load timeout. Pruned after 14 days.
+    KEPT_LOG="$(dirname "$LOCK_DIR")/gate-${PR}-${HEAD_SHA:0:7}.log"
+    cp "$SCRATCH/.verify.log" "$KEPT_LOG" 2>/dev/null && say "full verify log kept at ${KEPT_LOG}"
     say "the branch is stale against ${BASE} — send it back to Build for a rebase pass"
     exit 2
   fi

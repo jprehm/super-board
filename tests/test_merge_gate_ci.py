@@ -1,0 +1,236 @@
+"""Offline tests for the merge gate's CI-green check (fork F1, ported from keystone). Stdlib only.
+
+    python3 tests/test_merge_gate_ci.py
+
+The check is on only when the config has `ci_required_checks` (`[]` = on, no named
+checks). CI does not run on a draft PR, so its checks report SKIPPED, which GitHub
+counts as passing. These cases pin that the gate never reads that as green. Each case builds a
+throwaway repo with a bare origin (the green path fetches and merges the base for
+real), puts a fake `gh` on PATH that answers from a stubbed check list, and keeps the
+halt file and merge lock inside the temp dir. Pending cases run for real and stop at
+exit 21 before any git work; green cases run with --dry-run, which stops before the
+merge.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import tempfile
+import time
+import unittest
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
+GATE = os.path.join(ROOT, 'scripts', 'super-board-merge-gate.sh')
+BRANCH = 'issue-1-ci-ready'
+RUNS_DIR = 'docs/super-board/runs'
+REQUIRED = ['deploy-scripts', 'ci (8.5, 1)']
+
+FAKE_GH = r'''#!/usr/bin/env python3
+import json, os, sys
+d = os.path.dirname(os.path.abspath(__file__))
+args = sys.argv[1:]
+def out(name):
+    sys.stdout.write(open(os.path.join(d, name)).read())
+if args[:2] == ['pr', 'merge']:
+    sys.exit(0)
+if args[:2] == ['pr', 'diff']:
+    out('diff'); sys.exit(0)
+if args[:2] == ['pr', 'view'] and '--json' in args:
+    fields = args[args.index('--json') + 1]
+    sha = open(os.path.join(d, 'sha')).read().strip()
+    if fields == 'headRefName,headRefOid':
+        print(f'issue-1-ci-ready {sha}'); sys.exit(0)
+    if fields == 'state,mergeCommit,headRefOid':
+        print(json.dumps({'state': 'OPEN', 'mergeCommit': None, 'headRefOid': sha})); sys.exit(0)
+    if fields.startswith('labels,files'):
+        out('meta'); sys.exit(0)
+    if fields == 'headRefOid,statusCheckRollup':
+        print(json.dumps({'headRefOid': sha, 'statusCheckRollup': json.load(open(os.path.join(d, 'checks')))}))
+        sys.exit(0)
+sys.stderr.write('fake gh: unexpected call: ' + ' '.join(args) + '\n')
+sys.exit(1)
+'''
+
+
+def check(name, conclusion='SUCCESS', status='COMPLETED', job=1):
+    return {'__typename': 'CheckRun', 'name': name, 'workflowName': 'tests', 'status': status,
+            'conclusion': conclusion if status == 'COMPLETED' else None,
+            'completedAt': '2026-11-19T10:00:00Z' if status == 'COMPLETED' else None,
+            'detailsUrl': f'https://github.com/acme/app/actions/runs/1/job/{job}'}
+
+
+class MergeGateCiTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+        self.bin = os.path.join(self.dir, 'bin')
+        self.repo = os.path.join(self.dir, 'repo')
+        os.makedirs(self.bin)
+        gh = os.path.join(self.bin, 'gh')
+        with open(gh, 'w') as stream:
+            stream.write(FAKE_GH)
+        os.chmod(gh, 0o755)
+        self.git_env = {**os.environ, 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@example.com',
+                        'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@example.com'}
+        origin = os.path.join(self.dir, 'origin.git')
+        self.git('init', '--bare', '-q', '-b', 'main', origin, cwd=self.dir)
+        self.git('clone', '-q', origin, self.repo, cwd=self.dir)
+        self.commit('README.md', 'base\n')
+        self.git('push', '-q', 'origin', 'HEAD:main')
+        self.git('checkout', '-q', '-b', BRANCH)
+        self.sha = self.commit('app.txt', 'change\n')
+        self.git('push', '-q', 'origin', BRANCH)
+        self.write('sha', self.sha)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def git(self, *args, cwd=None):
+        result = subprocess.run(['git', *args], cwd=cwd or self.repo, env=self.git_env,
+                                capture_output=True, text=True, check=True)
+        return result.stdout.strip()
+
+    def commit(self, path, text):
+        with open(os.path.join(self.repo, path), 'w') as stream:
+            stream.write(text)
+        self.git('add', path)
+        self.git('commit', '-q', '-m', path)
+        return self.git('rev-parse', 'HEAD')
+
+    def write(self, name, text):
+        with open(os.path.join(self.bin, name), 'w') as stream:
+            stream.write(text)
+
+    def gate(self, checks, files=('app/Http/Kernel.php',), required=(), dry_run=False, verify=('git diff --check',),
+             runs_dir=RUNS_DIR):
+        config = {'base_branch': 'main', 'repo': {'path': self.repo, 'remote': 'https://github.com/acme/app'},
+                  'verify_commands': list(verify)}
+        if runs_dir is not None:
+            config['paths'] = {'runs_dir': runs_dir}
+        if required is not None:
+            config['ci_required_checks'] = list(required)
+        config_path = os.path.join(self.dir, 'config.json')
+        with open(config_path, 'w') as stream:
+            json.dump(config, stream)
+        self.write('checks', json.dumps(checks))
+        self.write('meta', json.dumps({'labels': [], 'files': [{'path': f} for f in files], 'body': '',
+                                       'additions': len(files), 'deletions': 0, 'changedFiles': len(files)}))
+        self.write('diff', ''.join(f'diff --git a/{f} b/{f}\n--- a/{f}\n+++ b/{f}\n@@ -0,0 +1 @@\n+x\n' for f in files))
+        env = {**self.git_env, 'PATH': f'{self.bin}:{os.environ["PATH"]}',
+               'SB_GITHUB_HALT_FILE': os.path.join(self.dir, 'github-halt.json'), 'SB_GITHUB_RETRY_DELAY': '0'}
+        env.pop('SB_REPO_PATH', None)
+        command = ['bash', GATE, '--config', config_path, '--pr', '7', '--expect-head', self.sha, '--lock-timeout', '5']
+        if dry_run:
+            command.append('--dry-run')
+        return subprocess.run(command, capture_output=True, text=True, env=env, timeout=120, cwd=self.repo)
+
+    def assert_pending(self, result, line):
+        self.assertEqual(result.returncode, 21, result.stderr)
+        self.assertIn(f'ci-pending: {line}', result.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, 'github-halt.json')))
+
+    def assert_green(self, result):
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('CI green on', result.stderr)
+        self.assertNotIn('a real run would exit', result.stderr)
+        self.assertEqual(result.stdout.strip(), '')
+
+    def test_all_skipped_without_a_required_list_is_pending(self):
+        checks = [check('deploy-scripts', 'SKIPPED', job=1), check('ci', 'SKIPPED', job=2), check('lint', 'SKIPPED', job=3)]
+        self.assert_pending(self.gate(checks), 'every check SKIPPED')
+
+    def test_skipped_beside_success_without_a_required_list_is_green(self):
+        checks = [check('deploy-scripts', job=1), check('browser', 'SKIPPED', job=2)]
+        self.assert_green(self.gate(checks, dry_run=True))
+
+    def test_a_required_check_skipped_is_pending(self):
+        checks = [check('deploy-scripts', 'SKIPPED', job=1), check('ci (8.5, 1)', job=2)]
+        self.assert_pending(self.gate(checks, required=REQUIRED), 'deploy-scripts (required, skipped)')
+
+    def test_a_required_check_missing_is_pending(self):
+        checks = [check('deploy-scripts', job=1), check('browser', 'SKIPPED', job=2)]
+        self.assert_pending(self.gate(checks, required=REQUIRED), 'ci (8.5, 1) (required, missing)')
+
+    def test_every_required_check_success_is_green(self):
+        checks = [check('deploy-scripts', job=1), check('ci (8.5, 1)', job=2), check('browser', 'SKIPPED', job=3)]
+        self.assert_green(self.gate(checks, required=REQUIRED, dry_run=True))
+
+    def test_a_skipped_draft_attempt_superseded_by_a_success_is_green(self):
+        draft = check('deploy-scripts', 'SKIPPED', job=1)
+        draft['completedAt'] = '2026-11-19T09:00:00Z'
+        checks = [draft, check('deploy-scripts', job=5), check('ci (8.5, 1)', job=6)]
+        self.assert_green(self.gate(checks, required=REQUIRED, dry_run=True))
+
+    def test_zero_checks_with_only_runs_dir_files_is_green(self):
+        files = (f'{RUNS_DIR}/issue-1-qa-v1/desktop.png', f'{RUNS_DIR}/2026-11-19-keystone-api.md')
+        self.assert_green(self.gate([], files=files, required=REQUIRED, dry_run=True))
+
+    def test_zero_checks_with_runs_dir_unset_uses_the_merge_policy_default(self):
+        # merge-policy reads paths.runs_dir with the default docs/super-board/runs.
+        files = ('docs/super-board/runs/issue-1-qa-v1/desktop.png',)
+        self.assert_green(self.gate([], files=files, required=REQUIRED, dry_run=True, runs_dir=None))
+        self.assert_green(self.gate([], files=files, required=REQUIRED, dry_run=True, runs_dir=''))
+
+    def test_zero_checks_with_other_files_is_pending(self):
+        files = (f'{RUNS_DIR}/2026-11-19-keystone-api.md', 'app/Http/Kernel.php')
+        self.assert_pending(self.gate([], files=files, required=REQUIRED), 'no checks reported yet')
+
+    def test_zero_checks_beside_a_lookalike_dir_is_pending(self):
+        self.assert_pending(self.gate([], files=(f'{RUNS_DIR}-old/notes.md',)), 'no checks reported yet')
+
+    def test_a_running_check_is_still_pending(self):
+        checks = [check('deploy-scripts', job=1), check('ci (8.5, 1)', status='IN_PROGRESS', job=2)]
+        self.assert_pending(self.gate(checks, required=REQUIRED), 'ci (8.5, 1)')
+
+    def test_a_failed_check_is_still_red_before_pending(self):
+        checks = [check('deploy-scripts', 'FAILURE', job=1)]
+        result = self.gate(checks, required=REQUIRED)
+        self.assertEqual(result.returncode, 20, result.stderr)
+        self.assertIn('ci-failed: deploy-scripts (FAILURE)', result.stdout)
+
+    def test_a_startup_failure_cannot_start(self):
+        checks = [check('deploy-scripts', 'STARTUP_FAILURE', job=1)]
+        result = self.gate(checks, required=REQUIRED)
+        self.assertEqual(result.returncode, 22, result.stderr)
+        self.assertIn('ci-cannot-start: deploy-scripts', result.stdout)
+
+    def test_no_ci_required_checks_key_skips_the_ci_read(self):
+        # Upstream behaviour: without the key the gate never reads the rollup, so a
+        # red check does not stop a dry run.
+        checks = [check('deploy-scripts', 'FAILURE', job=1)]
+        result = self.gate(checks, required=None, dry_run=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('CI green on', result.stderr)
+        self.assertNotIn('ci-failed', result.stdout)
+
+    def test_a_failed_verify_keeps_the_full_log(self):
+        result = self.gate([check('deploy-scripts', job=1)], dry_run=True, verify=['seq 1 50; false'])
+        self.assertEqual(result.returncode, 2, result.stderr)
+        kept = os.path.join(self.repo, '.claude', 'super-board', 'inflight', f'gate-7-{self.sha[:7]}.log')
+        self.assertIn(f'full verify log kept at {kept}', result.stderr)
+        with open(kept) as stream:
+            self.assertEqual(stream.read().split(), [str(n) for n in range(1, 51)])
+
+    def test_gate_start_prunes_kept_logs_older_than_14_days(self):
+        # Fork F8: kept verify logs are pruned when the gate starts.
+        inflight = os.path.join(self.repo, '.claude', 'super-board', 'inflight')
+        os.makedirs(inflight)
+        old = os.path.join(inflight, 'gate-3-abcdef1.log')
+        fresh = os.path.join(inflight, 'gate-4-abcdef2.log')
+        other = os.path.join(inflight, 'notes-old.log')
+        for path in (old, fresh, other):
+            with open(path, 'w') as stream:
+                stream.write('x')
+        now = time.time()
+        os.utime(old, (now - 15 * 86400, now - 15 * 86400))
+        os.utime(fresh, (now - 13 * 86400, now - 13 * 86400))
+        os.utime(other, (now - 30 * 86400, now - 30 * 86400))
+        self.assert_green(self.gate([check('deploy-scripts', job=1)], dry_run=True))
+        self.assertFalse(os.path.exists(old))
+        self.assertTrue(os.path.exists(fresh))
+        self.assertTrue(os.path.exists(other))
+
+
+if __name__ == '__main__':
+    unittest.main()

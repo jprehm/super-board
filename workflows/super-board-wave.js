@@ -124,6 +124,8 @@ const REVIEW_MEMORY = [
   // Merge policy + migrations live in the gate (run.md → Merge protocol step 5).
   `Merge only via super-board-merge-gate.sh. Exit 7 = merge_policy says a human merges (money/auth/schema/size): Blocked with the 🙋 template quoting its human-gate lines; To unblock = merge it yourself, or comment done to approve.`,
   `Exit 8 = 🙋 needs you (migration for a DB the robot may not touch, failed migrate, declared human step): Blocked with the 🙋 template, exact commands from its needs-you lines, label needs-you.`,
+  // Fork F1 (run.md → "CI-green gate"): only when the config has ci_required_checks.
+  `CI gate (config ci_required_checks): Exit 20 = CI failed: gh pr ready --undo, label loop:ci-fix-N, Review → Ready (Blocked 🙋 at ci_fix_cap). Exit 21 = CI pending (including a required check that has not reported): stay in Review, end the report with "pinned head: <sha>" and "ci-pending since <time>"; if prior_report has both and the head is unchanged, only re-run the gate (no new review); Blocked 🙋 past ci_pending_timeout_min. Exit 22 = CI cannot start: Blocked 🙋.`,
 ]
 
 // GitHub budget (rate-limit-etiquette.md → "Price list"). Measured 2026-10-04: a

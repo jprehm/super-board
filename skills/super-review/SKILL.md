@@ -356,6 +356,15 @@ two complete builds. In order, no shortcuts:
    leave the card in **Review** with a `[reviewer]` comment naming both shas.
    The gate owns the merge decision (config `merge_policy`, `migrations`):
    - **Exit 9 — verification-readiness.** Halt the run; preserve card, approval, claims, and worktree. Configure `verify_commands` with the owning project's real checks and restart explicitly. No bounce to Build, rebase retry, approval request, or bare merge.
+   - **Exits 20–22 — CI-green gate** (fork F1; only when the config has `ci_required_checks`).
+     **20** (CI failed) → `gh pr ready --undo <PR>`, then Review → Ready with `loop:ci-fix-N`,
+     comment the failing checks (at `config.ci_fix_cap`, default 3 → Blocked 🙋). **21**
+     (CI pending, including a required check that has not reported) → stay in Review, end
+     the report with `pinned head: <sha>` and `ci-pending since <time>`; the next wave does a
+     **gate-only re-ask** (the gate again with the pinned head, no new review, no evidence
+     push). Past `config.ci_pending_timeout_min` (default 45) → Blocked 🙋. **22** (CI cannot
+     start, e.g. Actions budget) → Blocked 🙋. No bypass. With the gate on, a bounce or
+     rebase pass (exit 2/5) runs `gh pr ready --undo <PR>` first (run.md → "CI-green gate").
    - **Exit 7 — a human merges.** `merge_policy` matched (money / auth / schema label,
      path or added-line keyword; a diff over `auto_max_lines`, default 400 — "big PR — please
      review"; `default: "human"`). `schema` means destructive only (DROP / TRUNCATE / RENAME);

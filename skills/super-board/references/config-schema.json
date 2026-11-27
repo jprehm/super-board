@@ -319,6 +319,25 @@
   // defined in §7 Halt gates.
   "rebuild_cap": 2,
 
+  // Fork F1: CI must be green on the reviewed head before the merge gate merges.
+  // The gate reads the PR's check rollup only when this key is present; `[]`
+  // turns the check on with no named checks. Names are as the rollup shows them
+  // (e.g. "checks"). A named check missing from the rollup, or whose latest
+  // attempt is SKIPPED (CI may skip a draft PR), is pending. With `[]`, a head
+  // whose every check is SKIPPED is pending, never green. Zero checks is green
+  // only when every changed file is under `paths.runs_dir`. Gate exits: 20 = CI
+  // failed, 21 = CI pending (including a required check that has not reported),
+  // 22 = CI cannot start. Default: absent (no CI check).
+  "ci_required_checks": [],
+
+  // Fork F1: Build passes a red CI (gate exit 20, `loop:ci-fix-N`) may take
+  // before the card goes to Blocked 🙋. A rebase pass does not count. Default `3`.
+  "ci_fix_cap": 3,
+
+  // Fork F1: minutes a card may wait in Review for pending CI (gate exit 21) on
+  // one pinned head before it goes to Blocked 🙋 "CI never finished". Default `45`.
+  "ci_pending_timeout_min": 45,
+
   // When the count of Blocked cards exceeds this percent of the initial Ready
   // count, post a mid-run breakdown in the run report. Default `30`. Set to `0`
   // to disable.
