@@ -241,7 +241,7 @@ const preflightPrompt = (batch) => [
   `Builder pre-flight for issues ${batch.map((c) => `#${c.number} ("${c.title}")`).join(', ')}. Config: ${input.configPath}.`,
   `Read .claude/skills/super-board/references/run.md → "Builder pre-flight" and follow it EXACTLY. You write no code.`,
   `Other cards in this wave: ${JSON.stringify(input.cards.map(({ number, status, title }) => ({ number, status, title })))}`,
-  `Run .claude/bin/super-board-preflight.sh once for the whole batch, then judge its candidates semantically.`,
+  `Run .claude/bin/super-board-preflight.sh --config ${input.configPath} --issues ${batch.map((c) => c.number).join(',')} --inflight <file> once for the whole batch, then judge its candidates semantically. Pass --config, never --repo with config.repo (it is an object).`,
   `hold / sequence-behind → post the Block template (block-template.md) and move the card to Blocked yourself.`,
   `Two Ready cards overlapping each other with no open PR: the lower-numbered one proceeds; sequence only the other, blockedBy [the lower]. Never both.`,
   `A sequence with nothing to wait on (empty blockedBy) leaves the card in Ready: return column Ready and it builds.`,

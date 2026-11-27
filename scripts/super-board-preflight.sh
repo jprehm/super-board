@@ -31,7 +31,10 @@
 # view` per issue. The worker gh guard runs first when it is installed alongside.
 #
 # Usage:
-#   super-board-preflight.sh --repo <owner/name> --issues <N[,M…]>
+#   super-board-preflight.sh (--config <cfg.json> | --repo <owner/name>) --issues <N[,M…]>
+#     --config reads the repo from config.repo.remote (preferred: config.repo is an
+#     object, so never pass it to --repo). --repo also takes a github.com URL.
+#     Anything that is not owner/name exits 64 before any GitHub read (fork F4).
 #                            [--inflight <cards.json>]   # [{number,title,status}] board cards
 #                            [--files a/b.ts,c/d.ts]     # paths the card will touch (else: parsed from body)
 #                            [--threshold 0.6]           # title Jaccard for a duplicate
@@ -48,10 +51,11 @@ set -euo pipefail
 # Fixed read commands: a malformed payload is GitHub's, so it halts (#32).
 export SB_GITHUB_READ_STRICT=1
 
-REPO=""; ISSUES=""; INFLIGHT=""; FILES=""; THRESHOLD="0.6"
+REPO=""; CONFIG=""; ISSUES=""; INFLIGHT=""; FILES=""; THRESHOLD="0.6"
 while [ $# -gt 0 ]; do
   case "$1" in
     --repo)      REPO="$2"; shift 2 ;;
+    --config)    CONFIG="$2"; shift 2 ;;
     --issues|--issue) ISSUES="$2"; shift 2 ;;
     --inflight)  INFLIGHT="$2"; shift 2 ;;
     --files)     FILES="$2"; shift 2 ;;
@@ -59,7 +63,14 @@ while [ $# -gt 0 ]; do
     *) echo "unknown arg: $1" >&2; exit 64 ;;
   esac
 done
-[ -n "$REPO" ] && [ -n "$ISSUES" ] || { echo "usage: --repo <owner/name> --issues <N[,M…]>" >&2; exit 64; }
+if [ -z "$REPO" ] && [ -n "$CONFIG" ]; then
+  [ -f "$CONFIG" ] || { echo "--config not found: $CONFIG" >&2; exit 64; }
+  REPO=$(jq -r '.repo.remote // ""' "$CONFIG")
+fi
+# Twin of slug_of in super-board-wave-plan.sh: keep the two sed scripts identical.
+REPO=$(printf '%s' "$REPO" | sed -E 's#^(https?://)?github\.com/##; s#/+$##; s#\.git$##')
+[ -n "$REPO" ] && [ -n "$ISSUES" ] || { echo "usage: (--config <cfg.json> | --repo <owner/name>) --issues <N[,M…]>" >&2; exit 64; }
+echo "$REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' || { echo "--repo must be owner/name (use --config <cfg.json>): $REPO" >&2; exit 64; }
 echo "$ISSUES" | grep -Eq '^[0-9]+(,[0-9]+)*$' || { echo "--issues must be numbers: $ISSUES" >&2; exit 64; }
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -78,11 +89,22 @@ CARDS="[]"
 TARGETS="[]"
 for n in ${ISSUES//,/ }; do
   one=$(python3 "$HERE/super-board-github-read.py" --kind issue -- issue view "$n" --repo "$REPO" --json number,title,body ) || exit $?
-  TARGETS=$(jq -c --argjson one "$one" '. + [$one]' <<<"$TARGETS")
+  TARGETS=$(printf '%s\n%s\n' "$TARGETS" "$one" | jq -c -s '.[0] + [.[1]]')
 done
 
-jq -n --argjson targets "$TARGETS" --argjson merged "$MERGED" --argjson open "$OPEN" \
-      --argjson closed "$CLOSED" --argjson cards "$CARDS" --arg files "$FILES" \
+# PR and issue lists go through files, not argv: 100 PR bodies easily pass the
+# kernel's 128 KB per-argument limit (jq: Argument list too long, rc 126).
+LISTS=$(mktemp -d)
+trap 'rm -rf "$LISTS"' EXIT
+printf '%s' "$TARGETS" > "$LISTS/targets.json"
+printf '%s' "$MERGED"  > "$LISTS/merged.json"
+printf '%s' "$OPEN"    > "$LISTS/open.json"
+printf '%s' "$CLOSED"  > "$LISTS/closed.json"
+printf '%s' "$CARDS"   > "$LISTS/cards.json"
+
+jq -n --slurpfile targets "$LISTS/targets.json" --slurpfile merged "$LISTS/merged.json" \
+      --slurpfile open "$LISTS/open.json" --slurpfile closed "$LISTS/closed.json" \
+      --slurpfile cards "$LISTS/cards.json" --arg files "$FILES" \
       --argjson th "$THRESHOLD" '
   def stop: ["the","and","for","with","from","into","when","that","this","add","fix","make","use","should","not","are","can","new"];
   def toks: ascii_downcase | [scan("[a-z0-9]+")] | map(select(length > 2)) | . - stop | unique;
@@ -102,7 +124,10 @@ jq -n --argjson targets "$TARGETS" --argjson merged "$MERGED" --argjson open "$O
         | ([ $t | to_entries[] | select(.value | test("^##[ \t]")) | .key ] | first) as $e
         | (if $e == null then $t else $t[:$e] end) | any(.[]; test("^[ \t]*[-*][ \t]+\\S")) end;
 
-  [ $targets[] | . as $i | $i.number as $n
+  # --slurpfile wraps each file in an array; unwrap once.
+  $targets[0] as $targets | $merged[0] as $merged | $open[0] as $open
+  | $closed[0] as $closed | $cards[0] as $cards
+  | [ $targets[] | . as $i | $i.number as $n
     | ($i | fps) as $myfp
     | (if $files == "" then ($i | paths) else ($files / ",") end) as $mine
     # Own branch = this card coming back (rebuild, rebase); never its own duplicate.
