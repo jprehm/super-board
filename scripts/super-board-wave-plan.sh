@@ -148,6 +148,23 @@ echo "$ITEMS" | jq --argjson cols "$COLUMNS" --argjson cap "$MAX_WORKERS" --argj
   # Unknown to the graph (closed, or beyond the fetch limit) is not "free".
   def free($n): (dep($n) | if . == null then false else .runnable end);
 
+  # Fork F5: a `blocked-by: -` Block comment gates a card only while it sits in
+  # Blocked. Nothing rewrites the old comment once a person drags the card back to
+  # Ready, so there the issue body governs again (`body` in the graph). A 🙋 card
+  # stays gated until the gate is answered (`needsYouCleared`); clearing frees the
+  # build only, the merge gate still needs its own pinned approval.
+  def stale_gate($s; $n):
+    $s == "Ready" and (dep($n) | . != null and (.humanGated // false)
+                                 and (((.needsYou // false) and ((.needsYouCleared // false) | not)) | not)
+                                 and .body != null);
+  # A stale-gated card is human-gated, so free($n) never admits it: this adds only those.
+  def stale_free($n):
+    stale_gate("Ready"; $n) and (dep($n) | .body.parseable and ((.body.openBlockers | length) == 0));
+  def unreadable($s; $n):
+    dep($n) | if . == null then null
+              elif stale_gate($s; $n) then (if .body.parseable then null else .body.why end)
+              elif .parseable then null else .why end;
+
   [ .items[]
     | select(.content.type == "Issue")
     | select((.content.assignees // []) | length == 0)
@@ -162,6 +179,8 @@ echo "$ITEMS" | jq --argjson cols "$COLUMNS" --argjson cap "$MAX_WORKERS" --argj
 
   # Ready: only the ones the graph says are actually free.
   | [ $all[] | select(.status == "Ready") | select(free(.number)) ] as $ready
+  # Fork F5: plus Ready cards whose stale `blocked-by: -` defers to a free body.
+  | [ $all[] | select(.status == "Ready") | select(free(.number) or stale_free(.number)) ] as $ready
 
   # Downstream-first, so work already begun finishes before new work starts.
   | ($flight + $ready) as $picked
@@ -192,8 +211,9 @@ echo "$ITEMS" | jq --argjson cols "$COLUMNS" --argjson cap "$MAX_WORKERS" --argj
       # orchestrator can ask for the line to be fixed.
       flag:  [ $all[]
                | select(.status as $s | ["Ready","Blocked"] | index($s))
-               | select(dep(.number) != null and (dep(.number).parseable | not))
-               | { number, title, why: (dep(.number) | .why) } ],
+               | unreadable(.status; .number) as $why
+               | select($why != null)
+               | { number, title, why: $why } ],
 
       # Building with no claim between waves = no live worker. Back to Ready.
       stranded: [ $all[] | select(.status == "Building") | { number, title } ] }'

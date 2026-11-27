@@ -59,7 +59,10 @@ same rule: **prose above for the human, one parseable line below for the loop.**
 
 - `blocked-by: 32, 91` — this card returns to `Ready` the moment both close. The sweep does it.
 - `blocked-by: -` — nothing on this board clears it. It waits for a person, and the sweep leaves it
-  alone. Use this for every `🔐`, `💳`, `🔑`, `🧑`, `🎨` and `🙋` block.
+  alone. Use this for every `🔐`, `💳`, `🔑`, `🧑`, `🎨` and `🙋` block. The line gates the card only
+  while it sits in `Blocked`: once a person drags it back to `Ready`, the planner reads the issue
+  body's `## Blocked by` section again. A `🙋` card stays held until its gate is answered (a
+  trusted `done`, or a newer non-🙋 Block comment); that frees the build, never the merge.
 
 Write the numbers alone. **Never `blocked-by: none — but #26 must merge first`**: a line that says
 none and then names an issue is read as *no blocker* by the sweep and as *one blocker* by a human,
