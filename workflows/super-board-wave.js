@@ -17,6 +17,8 @@ export const meta = {
 //     lane: 'build' | 'qa' | 'review' — a Ready card labelled `qa` has lane 'qa'
 //     and skips the Builder; every other Ready card is built first (v3.0.0).
 //   tier: 'low' | 'medium' | 'high' (optional, default 'medium'),  // run model ladder
+//   operator: '<login>' (optional, fork F7) — who claimed this run; lanes write
+//     @<login> wherever a template says @<operator>
 // }
 // The harness can deliver `args` as a JSON-encoded string (the tool param is
 // untyped) — normalize before validating.
@@ -35,6 +37,15 @@ if (input.variant && input.variant !== 'full') {
 // Lane for a card entering at Ready: the planner's `lane`, else its labels.
 const labelsOf = (card) => (card.labels || []).map((l) => String(l).toLowerCase())
 const readyLane = (card) => card.lane || (labelsOf(card).includes('qa') ? 'qa' : 'build')
+// Fork F7: the person who claimed the run gets the @-mention. A GitHub login only:
+// it is pasted into every lane prompt.
+const operator = input.operator ? String(input.operator).replace(/^@/, '') : ''
+if (operator && !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(operator)) {
+  throw new Error(`super-board-wave: operator "${input.operator}" is not a GitHub login`)
+}
+const OPERATOR = operator
+  ? `Operator: @${operator} claimed this run. Write @${operator} wherever a template says @<operator> (Owner, Next, needs); only where they act next.`
+  : `Operator: write the claim login (gh api user --jq .login, the person running this board) as @<login> wherever a template says @<operator>; only where they act next.`
 if (input.tier && !['low', 'medium', 'high'].includes(input.tier)) {
   throw new Error(`super-board-wave: unknown tier "${input.tier}" — use low | medium | high`)
 }
@@ -154,6 +165,7 @@ const lanePrompt = (lane, card) => [
   `move the project card yourself, clean up the worktree on exit. Config: ${input.configPath}.`,
   BOARD_IO(),
   `Commits, PR title, PR body blocks, comments: .claude/skills/super-board/references/writing-standard.md. Rewrite only your own PR body blocks, with .claude/bin/super-board-pr-body.sh.`,
+  OPERATOR,
   ...(lane === 'review' ? REVIEW_MEMORY : []),
   ...(lane === 'qa' && card.status === 'Ready'
     ? [`This card is labelled qa: it skips Building. Move it Ready → QA yourself, create the issue branch from the base branch, and test what is already there (run.md → "qa cards").`]
@@ -243,6 +255,7 @@ const preflightPrompt = (batch) => [
   `Other cards in this wave: ${JSON.stringify(input.cards.map(({ number, status, title }) => ({ number, status, title })))}`,
   `Run .claude/bin/super-board-preflight.sh --config ${input.configPath} --issues ${batch.map((c) => c.number).join(',')} --inflight <file> once for the whole batch, then judge its candidates semantically. Pass --config, never --repo with config.repo (it is an object).`,
   `hold / sequence-behind → post the Block template (block-template.md) and move the card to Blocked yourself.`,
+  OPERATOR,
   `Two Ready cards overlapping each other with no open PR: the lower-numbered one proceeds; sequence only the other, blockedBy [the lower]. Never both.`,
   `A sequence with nothing to wait on (empty blockedBy) leaves the card in Ready: return column Ready and it builds.`,
   BOARD_IO(),

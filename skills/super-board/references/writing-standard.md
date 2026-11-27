@@ -113,7 +113,7 @@ Each block closes with `<!-- /sb:<name> -->`.
 |---|---|---|
 | building, in QA, in review | `> [!NOTE]` | `⏳ In review · round 1 · ✅ 2/3 AC · Closes #790 · head \`3f9c2a1\`` |
 | merged | `> [!TIP]` | `✅ Merged · \`9c41e07\`` |
-| blocked, red check | `> [!WARNING]` | `🛑 Blocked · needs Eric` |
+| blocked, red check | `> [!WARNING]` | `🛑 Blocked · needs @<operator>` |
 
 A partial PR writes `Refs #N`, never `Closes #N`. A human-only step can ride inside the
 alert, one `> needs-you: <command>` line each; the merge gate reads it there or under Risk:
@@ -160,7 +160,7 @@ goes in Before | After.
 - [x] No request over 10 MB\
   ↳ spec asserts 0 calls · HAR in `runs/issue-790-qa-v2/`
 - [ ] No new Sentry events after deploy\
-  ↳ not verified: needs prod deploy · Eric
+  ↳ not verified: needs prod deploy · @<operator>
 ```
 
 **Iteration history** — folded in `<details>`, so the reader sees Problem to Risk first.
@@ -344,7 +344,13 @@ Next: <owner>
 | role (who writes it) | `builder` · `qa` · `reviewer` · `collect` · `orchestrator` |
 | label | `blocker` · `issue` · `suggestion` · `nit` · `question` · `praise` · `report` |
 | status emoji | ✅ pass/done · ❌ fail · ⏳ in progress · 🛑 blocked · 🙋 needs you · ↩️ moved back · ⚠️ warning |
-| Next | `builder` · `qa` · `reviewer` · `Eric` · `none` |
+| Next | `builder` · `qa` · `reviewer` · `@<operator>` · `none` |
+
+`@<operator>` (fork F7) is the GitHub login of the person who claimed the run: the wave passes it
+in as `operator`; otherwise `gh api user --jq .login`. The @ notifies them, so write it only where
+they act next.
+The default is whoever gh is signed in as. If gh runs as a bot or machine account, pass
+`operator` explicitly, or the @-mention notifies the bot.
 
 Header regex: `^\[(builder|qa|reviewer|collect|orchestrator)\] \[(blocker|issue|suggestion|nit|question|praise|report)\] \S`
 
