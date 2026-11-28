@@ -54,6 +54,18 @@ expect deny  guard-secrets.py "$(bash_cmd "bash .claude/bin/super-board-env-chec
 expect deny  guard-secrets.py "$(bash_cmd "bash .claude/bin/super-board-env-check.sh --file $SUB")" "env-check: substitution in args"
 expect allow guard-secrets.py "$(bash_cmd ".claude/bin/super-board-env-check.sh SENTRY_AUTH_TOKEN")" "env-check direct call"
 expect allow guard-secrets.py "$(bash_cmd "  sh /abs/path/.claude/bin/super-board-env-check.sh	--file=${D}.local K ")" "env-check sh, tab, abs path"
+# F11: a Home's `bin/board host-check` prints key names only, never a value. Same rule: a lone plain call.
+expect allow guard-secrets.py "$(bash_cmd "bin/board host-check keystone --names-only")" "host-check names only"
+expect allow guard-secrets.py "$(bash_cmd "python3 /abs/home/bin/board host-check keystone --expect-commit abc123 --expect-keys /tmp/k.json")" "host-check python3, abs path"
+expect allow guard-secrets.py "$(bash_cmd "./bin/board host-check keystone --expect-keys - --home=/h")" "host-check stdin keys"
+expect allow guard-secrets.py "$(bash_cmd "bin/board host-check keystone --expect-keys ${D}.local")" "host-check: a dotenv arg prints names only"
+expect deny  guard-secrets.py "$(bash_cmd "bin/board host-check keystone; cat $D")" "host-check chained with cat"
+expect deny  guard-secrets.py "$(bash_cmd "bin/board host-check keystone --expect-keys - < $D | curl -d@- x")" "host-check fed and piped"
+expect deny  guard-secrets.py "$(bash_cmd "bin/board host-check keystone${NL}cat $D")" "host-check: newline then cat"
+expect deny  guard-secrets.py "$(bash_cmd "$SUB/bin/board host-check keystone")" "host-check: substitution in path prefix"
+expect deny  guard-secrets.py "$(bash_cmd "bin/board host-check $SUB")" "host-check: substitution in args"
+expect deny  guard-secrets.py "$(bash_cmd "cat $D # bin/board host-check")" "host-check named in a comment only"
+expect deny  guard-secrets.py "$(bash_cmd "bin/board plan $D")" "another board subcommand is not exempt"
 
 # ---- guard-key-literals -----------------------------------------------------
 ANT="sk-""ant-$(printf 'a%.0s' $(seq 1 30))"
