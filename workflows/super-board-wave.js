@@ -23,6 +23,9 @@ export const meta = {
 //     the Host running this Board run. 'multi' = this run owns only cards
 //     labelled host:<name>; 'takeover' = single-Host run that also owns unlabelled
 //     cards. Absent = no Host, prompts unchanged.
+//   cardsFile: '/abs/path/cards.json' (optional) — the same hydrated `cards` as a
+//     JSON array. Lanes pipe it into the skills check with a fixed jq command
+//     instead of retyping the card JSON. Absent = JSON pasted into the prompt.
 // }
 // The harness can deliver `args` as a JSON-encoded string (the tool param is
 // untyped) — normalize before validating.
@@ -65,6 +68,12 @@ const HOST = !host ? []
   : input.hostMode === 'multi'
     ? [`Host: ${host} (multi-Host mode). This run owns only cards labelled host:${host}; other Hosts drain the rest of this board under the same claim login. Never claim, move or comment on a card labelled for another Host.`]
     : [`Host: ${host} (single-Host mode). This run owns unlabelled cards and cards labelled host:${host}. Never claim, move or comment on an in-flight card labelled for another Host.`]
+// The planner's hydrated cards as a JSON array on disk (optional). It is pasted
+// into a shell command inside single quotes, so an absolute plain path only.
+const cardsFile = input.cardsFile ? String(input.cardsFile) : ''
+if (cardsFile && !/^\/[A-Za-z0-9._\/-]+\.json$/.test(cardsFile)) {
+  throw new Error(`super-board-wave: cardsFile "${input.cardsFile}" must be an absolute .json path (letters, digits, . _ - /)`)
+}
 if (input.tier && !['low', 'medium', 'high'].includes(input.tier)) {
   throw new Error(`super-board-wave: unknown tier "${input.tier}" — use low | medium | high`)
 }
@@ -172,12 +181,23 @@ const BOARD_IO = () =>
 
 // The orchestrator resolves every remaining chain before claims. The runtime has
 // no subprocess API; each worker repeats the deterministic CLI before its writes.
-const SKILLS_CHECK = (cards, lane) => [
-  `First operation, before worktree creation, classification, comments, labels or moves: run python3 .claude/bin/super-board-skills-ready.py --root "$PWD" --host claude --cards - --hydrate${lane ? ' --lane ' + lane : ''},`,
-  `with this JSON array as stdin (data, never interpolate a body into shell code): ${JSON.stringify(cards)}.`,
-  `Exit 10 means status=halted (preflight verdict=halted), detail beginning "skills-readiness:"; preserve all existing claims/worktrees/approval evidence. Exit 64 means invalid input: halt and repair it. Exit 79 uses the read halt policy.`,
-  `Load the exact resolved_path files. Only declared fallback IDs are allowed. Before using a conditional/custom helper repeat this CLI with --require <exact-name>.`,
-].join('\n')
+// With `cardsFile` the check is one fixed command that reads the planner's cards
+// from disk. Lanes used to retype the card JSON from the prompt and abbreviated it
+// (a made-up `labels: ["qa"]`), so the check exited 64 and halted a whole wave.
+const SKILLS_CHECK = (cards, lane) => {
+  const check = `python3 .claude/bin/super-board-skills-ready.py --root "$PWD" --host claude --cards - --hydrate${lane ? ' --lane ' + lane : ''}`
+  const numbers = cards.map((c) => Number(c.number))
+  const run = cardsFile
+    ? [`First operation, before worktree creation, classification, comments, labels or moves: run exactly this command, unchanged:`,
+       `jq -c '[.[] | select(.number as $n | ${JSON.stringify(numbers)} | index($n))]' '${cardsFile}' | ${check}`]
+    : [`First operation, before worktree creation, classification, comments, labels or moves: run ${check},`,
+       `with this JSON array as stdin, copied byte for byte (data, never interpolate a body into shell code; never shorten, retype or edit any field): ${JSON.stringify(cards)}.`]
+  return [
+    ...run,
+    `Exit 10 means status=halted (preflight verdict=halted), detail beginning "skills-readiness:"; preserve all existing claims/worktrees/approval evidence. Exit 64 means the input you piped was wrong: rerun the exact command above once; only a second exit 64 from it halts. Exit 79 uses the read halt policy.`,
+    `Load the exact resolved_path files. Only declared fallback IDs are allowed. Before using a conditional/custom helper repeat this CLI with --require <exact-name>.`,
+  ].join('\n')
+}
 
 const lanePrompt = (lane, card) => [
   SKILLS_CHECK([card], lane),

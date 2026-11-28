@@ -90,4 +90,15 @@ RC=0; plan --takeover >/dev/null 2>&1 || RC=$?; [ "$RC" -eq 64 ] || fail "--take
 RC=0; plan --host 'a b;rm' >/dev/null 2>&1 || RC=$?; [ "$RC" -eq 64 ] || fail "a bad Host name must exit 64, got $RC"
 RC=0; plan --host >/dev/null 2>&1 || RC=$?; [ "$RC" -eq 64 ] || fail "--host with no name must exit 64, got $RC"
 
-echo "PASS: test-wave-plan-host.sh (7 scenarios)"
+# 8 — the flag: value joins unreadable cards and two-Host cards with `+`. Older jq
+#     (Mac mini) refused a bare `+` inside the output object and exited 3, so the
+#     plan must exit 0 and carry both kinds of flagged entry.
+DEPS_BAD=$(echo "$DEPS" | jq '."1" = {runnable:false, parseable:false, why:"bad blocked-by line", blockers:[]}')
+RC=0
+F=$("$PLAN" --config <(echo "$CFG") --items <(echo "$ITEMS") --deps <(echo "$DEPS_BAD") --host a) || RC=$?
+[ "$RC" -eq 0 ] || fail "a plan whose flag: list has both kinds of entry must exit 0, got $RC"
+echo "$F" | jq -e '.flag == [{number:1, title:"a ready", why:"bad blocked-by line"},
+                             {number:14, title:"two hosts", why:"labelled for more than one Host: host:a, host:b"}]' >/dev/null \
+  || fail "flag: must list the unreadable card then the two-Host card: $(echo "$F" | jq -c .flag)"
+
+echo "PASS: test-wave-plan-host.sh (8 scenarios)"

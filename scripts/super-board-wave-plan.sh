@@ -384,7 +384,7 @@ echo "$ITEMS" | jq --argjson cols "$COLUMNS" --argjson cap "$MAX_WORKERS" --argj
 
       # Cards the graph could not read. Left where they are, reported so the
       # orchestrator can ask for the line to be fixed.
-      flag:  [ $all[]
+      flag:  ([ $all[]
                | select(.status as $s | ["Ready","Blocked"] | index($s))
                | unreadable(.status; .number) as $why
                | select($why != null)
@@ -397,7 +397,7 @@ echo "$ITEMS" | jq --argjson cols "$COLUMNS" --argjson cap "$MAX_WORKERS" --argj
                    | select(owned and (foreign | length > 0))
                    | { number: .content.number, title: .content.title,
                        why: ("labelled for more than one Host: " + (host_labels | join(", "))) } ]
-               else [] end),
+               else [] end)),
 
       # Building with no claim between waves = no live worker. Back to Ready.
       stranded: [ $all[] | select(.status == "Building") | { number, title } ],
