@@ -290,8 +290,11 @@ Repeat until a done condition or halt gate fires:
    "Codex runs" above. The host check printing `claude` uses the Workflow tool; exit 65 or
    `opencode` never reaches Launch (see "Unknown host halts"). Workflow tool with
    `scriptPath: .claude/workflows/super-board-wave.js` and
-   `args: { configPath, cards, humanApprovesMerge, tier }` (`cards` hydrated after the planner: each
-   carries `lane` and `labels`, and a `qa` card skips the Builder). Runs in the background; the
+   `args: { configPath, cards, cardsFile, humanApprovesMerge, tier }` (`cards` hydrated after the planner: each
+   carries `lane` and `labels`, and a `qa` card skips the Builder). `cardsFile` is the same array
+   written to `<repo>/.claude/super-board/inflight/wave-cards-<UTC yyyymmddThhmmss>.json`, given as an
+   absolute path: every lane pipes it into its skills check with one fixed command, so no worker
+   retypes card JSON (a retyped card once halted a wave on exit 64). Delete it at reconcile. Runs in the background; the
    orchestrator stays responsive. `humanApprovesMerge` comes from the config; when false the workflow serializes Review-lane agents (merge-race guard, execution side).
    Fork F7: `args` also takes `operator`, the claim login (the person who claimed this run).
    Fork F9: with `--host <name>`, `args` also takes `host: "<name>"` and `hostMode`: `"multi"`, or
