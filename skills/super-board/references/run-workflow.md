@@ -125,11 +125,38 @@ Run the same preconditions as `run.md` §Preconditions, minus PID checks:
    (`gh issue edit <n> --remove-assignee <bot_identity>`). A crashed
    orchestrator releases nothing — leaked assignees make the planner skip
    those cards forever and the board silently stops draining.
+   With `--host` (fork F9; "Hosts" below), run the planner once with the run's Host flags and
+   strip `bot_identity` only from its `releaseClaims` cards. Every Host claims with the
+   same login, so a full sweep would release another Host's live claims.
 7. Database reach: for every env in `migrations.allowed_envs` with a command, run its read-only
    `migrations.checks[env]` (e.g. `supabase migration list --db-url …`). A failure halts the run
    with the check's error — a broken URL caught here costs nothing; caught at merge time it
    strands a wave of reviewed PRs. An env with a command and no check: say so once, then go on.
    The URL resolves from the project's `.env`, never the session (config-schema → `migrations`).
+
+## Hosts (fork F9)
+
+A Host is a machine running Board runs (ADR-0004). `/super-board run <slug> --host <name>` splits a
+board between Hosts by the label `host:<name>`. Each mode changes only what the planner selects:
+
+| Run | Plans, resumes, strands, sweeps | Crash sweep releases |
+|---|---|---|
+| no `--host` | every card, as before | every card |
+| `--host a` (multi-Host) | only cards labelled `host:a` | only `host:a` cards |
+| `--host a --takeover` (single-Host) | unlabelled + `host:a` cards, plus Ready cards labelled for another Host | unlabelled + `host:a` cards |
+
+With `--host`, the planner adds four lists (wave-plan.sh header). Act on them with the wave-start sweep:
+- **`releaseClaims`**: the crash sweep's only targets (Preconditions step 6).
+- **`relabel`** (takeover): before Claim, for each card remove every label in `from` and add `to`
+  (`gh issue edit <n> --remove-label <from> --add-label <to>`; create the label first if missing).
+- **`otherHost`** (takeover): another Host's Building/QA/Review cards. Never claim, move or release
+  them; the wave report adds one line, `🖥 <n> cards in flight on other Hosts: #5 host:b Review, …`.
+- **`doneHostLabels`**: Done cards still labelled `host:*`. Remove each label in `labels`. No comment.
+
+In multi-Host mode a card labelled for two Hosts is not planned by either: it arrives in `flag`,
+so comment asking for one `host:*` label. The open-PR cap, `prQueue` and `staleNeedsYou` stay
+board-wide. `bot_identity` is shared by every Host, so the label is the only thing that tells two
+runs' claims apart.
 
 ## The wave loop
 
@@ -178,7 +205,8 @@ Repeat until a done condition or halt gate fires:
    backstop — the guard exists so a wave does not start that the limit would
    cut off mid-lane. The legacy `claude-p` dispatcher does not run this guard.
 2. **Plan the wave** —
-   `bash .claude/bin/super-board-wave-plan.sh --config <config-path>` →
+   `bash .claude/bin/super-board-wave-plan.sh --config <config-path> [--host <name> [--takeover]]` →
+   (pass the run's Host flags every time, "Hosts" below)
    Exit 9 is a verification-readiness halt: preserve work and claims, repair the
    owning project's `verify_commands`, then restart explicitly. No GitHub recovery probe,
    rebase, Build bounce, or automatic retry.
@@ -246,7 +274,8 @@ Repeat until a done condition or halt gate fires:
    first (Review → QA → Ready), cut to `max_workers` when it is set (0 or
    absent = no cap). `max_workers` is the GitHub-limit valve: step 5 lowers it
    after a wave that hit the hourly limit. If `cards` is empty and
-   Building/QA/Review counts are 0 → done. If empty but cards sit in Blocked
+   Building/QA/Review counts are 0 → done (with `--host`: count only cards in this run's scope,
+   never `otherHost` cards). If empty but cards sit in Blocked
    only → report and stop. This is unfinished work, not a completed-run calibration trigger.
 3. **Claim** — for each card, `gh issue edit <n> --add-assignee <bot_identity>`,
    then VERIFY: re-read assignees (`gh issue view <n> --json assignees`) and
@@ -265,6 +294,8 @@ Repeat until a done condition or halt gate fires:
    carries `lane` and `labels`, and a `qa` card skips the Builder). Runs in the background; the
    orchestrator stays responsive. `humanApprovesMerge` comes from the config; when false the workflow serializes Review-lane agents (merge-race guard, execution side).
    Fork F7: `args` also takes `operator`, the claim login (the person who claimed this run).
+   Fork F9: with `--host <name>`, `args` also takes `host: "<name>"` and `hostMode`: `"multi"`, or
+   `"takeover"` with `--takeover`. Without `--host` leave both out.
    Resolve it once at run start with `gh api user --jq .login`; lanes @-mention it where
    templates say `@<operator>`.
    `tier` is the run's model ladder: `'low'` when the user invoked
@@ -305,7 +336,7 @@ Repeat until a done condition or halt gate fires:
    `block_rate_alert_pct` of initial Ready; or the user says stop. The halt
    note is four lines: `🛑 halted — <gate>` · the evidence (counts, the cards
    that kept bouncing) · what is left in flight or claimed · `Resume:
-   /super-board run <slug> [--codex[=<model>]] [--low|--high]` (retain the run's choice) and who must act first.
+   /super-board run <slug> [--host <name> [--takeover]] [--codex[=<model>]] [--low|--high]` (retain the run's choice) and who must act first.
 8. Loop to 1. For unattended cadence, the user may wrap this loop in /loop;
    the orchestrator must still stop at halt gates.
 

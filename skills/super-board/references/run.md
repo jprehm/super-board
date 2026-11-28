@@ -763,6 +763,12 @@ and `capped` (fresh Ready cards the cap held back):
 - **`staleNeedsYou`** — `Done` cards still labelled `needs-you`. Remove the label from the issue
   and from every PR in `prs`. No comment.
 
+With `--host <name>` (fork F9; run-workflow.md → "Hosts"), every list above covers only this
+run's cards, and four more arrive: `releaseClaims` (the crash sweep's only targets), `relabel`
+(takeover: remove `from`, add `to` before Claim), `otherHost` (takeover: another Host's in-flight
+cards, report only, reason `other-host`) and `doneHostLabels` (remove the `host:*` labels from
+Done cards, no comment).
+
 **Why the sweep exists.** `Blocked` used to be terminal. A card parked naming the issue it waited
 for, that issue later merged, and nothing ever read the note back — the run's own done-condition
 ("only Blocked/Done cards remain") meant a closing blocker could not wake anything. Five
