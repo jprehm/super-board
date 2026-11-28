@@ -33,14 +33,18 @@ const refused = async (extra, re) => { try { await run(extra) } catch (e) { retu
     const p = multi[l]
     if (!p || !p.includes('Host: mac-mini') || !p.includes('host:mac-mini') || !/multi-Host/.test(p)) throw Error(l + ' must name the Host and mode: ' + (p || '').slice(0, 300))
   }
+  const mixed = await run({ host: 'Mac-Mini', hostMode: 'multi' })
+  if (!mixed['review:#2'].includes('--host mac-mini ') || mixed['review:#2'].includes('Mac-Mini')) throw Error('the merge-gate line must carry the lower-cased Host: ' + mixed['review:#2'].slice(0, 300))
+  if (multi['build:#1'].includes('--host mac-mini')) throw Error('only the Reviewer is told to pass --host to the merge gate')
   const take = await run({ host: 'ironman', hostMode: 'takeover' })
   if (!/single-Host/.test(take['build:#1']) || !take['build:#1'].includes('host:ironman')) throw Error('takeover prompt must say single-Host')
+  if (take['review:#2'].includes('--host ironman')) throw Error('a takeover run keeps the local merge lock only')
   const none = await run({})
   for (const l of labels) if (/Host: |host:[a-z]/.test(none[l])) throw Error(l + ' must not mention a Host without one: ' + none[l].slice(0, 300))
   if (!(await refused({ host: 'bad name; rm', hostMode: 'multi' }, /host/))) throw Error('a malformed Host name must be refused')
   if (!(await refused({ host: 'a', hostMode: 'both' }, /hostMode/))) throw Error('an unknown hostMode must be refused')
   if (!(await refused({ hostMode: 'multi' }, /hostMode/))) throw Error('hostMode without host must be refused')
   if (!(await refused({ host: 'a' }, /hostMode/))) throw Error('host without hostMode must be refused')
-  console.log('PASS: test-wave-host.sh (6 scenarios)')
+  console.log('PASS: test-wave-host.sh (8 scenarios)')
 })().catch(e => { console.error(e); process.exit(1) })
 JS

@@ -69,7 +69,7 @@
 # exactly the merge it was waiting politely for.
 #
 # `--host <name>` (fork F10) is passed only in a multi-Host Board run (ADR-0004).
-# The local directory lock cannot be seen from another machine, so with it the
+# The local directory lock cannot be seen from another Host, so with it the
 # gate also holds a GitHub lock: the ref refs/heads/super-board-lock/<base>,
 # created through the refs API (creation fails with 422 while it exists). It
 # points at a parentless commit on the base's tree whose message records the

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fork F9: `--host <name>` limits a run to its Host's cards (labels `host:<name>`),
-# so two Board runs can drain one board from two machines. `--takeover` is the
+# so two Board runs can drain one board from two Hosts. `--takeover` is the
 # single-Host run with labels: it also works unlabelled cards and takes over Ready
 # cards labelled for other Hosts, but never touches their in-flight cards.
 # No --host = the planner's output is unchanged. Offline: --items/--deps only.
