@@ -31,6 +31,13 @@ ENV_CHECK = re.compile(
     r"^[ \t]*(?:(?:bash|sh)[ \t]+)?(?:[A-Za-z0-9_./-]*/)?super-board-env-check\.sh"
     r"(?:[ \t]+[A-Za-z0-9_./=-]+)*[ \t]*\Z")
 
+# F11: a super-board Home's `bin/board host-check` reads dotenv and .NET user-secrets
+# files itself and prints key names and present/missing/empty only, never a value.
+# Same rule as ENV_CHECK: a single plain call, nothing riding along.
+HOST_CHECK = re.compile(
+    r"^[ \t]*(?:python3?[ \t]+)?(?:[A-Za-z0-9_./-]*/)?bin/board[ \t]+host-check"
+    r"(?:[ \t]+[A-Za-z0-9_./=-]+)*[ \t]*\Z")
+
 REASON = ("Blocked by guard-secrets: this touches a secret file. Read the checked-in example env "
           "file (.env.example) for the key names, or ask the user to run the command themselves "
           "with the ! prefix.")
@@ -53,7 +60,7 @@ def main():
     try:
         payload = json.loads(sys.stdin.read() or "{}")
         text = subject(payload)
-        if payload.get("tool_name") == "Bash" and ENV_CHECK.match(text):
+        if payload.get("tool_name") == "Bash" and (ENV_CHECK.match(text) or HOST_CHECK.match(text)):
             return
         if text and SECRET_RE.search(text):
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
