@@ -126,9 +126,10 @@ printf '%s\n' "$*" >> "$GH_LOG"
 # sha; $LOCK_STATE/commit-<sha> holds that commit's JSON.
 REF_PATH="repos/x/y/git/ref/heads/super-board-lock/staging"
 case "$*" in
-  "api repos/x/y/commits/staging")
-    echo '{"sha":"basesha","commit":{"tree":{"sha":"treesha"}}}'; exit 0 ;;
+  "api repos/x/y/commits/staging --jq .commit.tree.sha")
+    echo treesha; exit 0 ;;
   "api -X POST repos/x/y/git/commits --input -")
+    [ "${STUB_REFS_FAIL:-0}" = 0 ] || { echo 'gh: Resource not accessible (HTTP 403)' >&2; exit 1; }
     n=$(ls "$LOCK_STATE" | grep -c '^commit-' || true); sha="lock$((n + 1))"
     jq -c --arg sha "$sha" '{sha:$sha, message:.message}' > "$LOCK_STATE/commit-$sha"
     cat "$LOCK_STATE/commit-$sha"; exit 0 ;;
@@ -242,6 +243,8 @@ RC=0; OUT=$(STUB_OID="$SHA" gate --expect-head "$SHA" --host ironman --stale-aft
 [ "$RC" -eq 4 ] || fail "a held GitHub lock should exit 4, got $RC: $OUT"
 grep -q '^pr merge' "$GH_LOG" && fail "no merge may happen while another Host holds the lock"
 [ "$(cat "$LOCK_STATE/ref" 2>/dev/null)" = held1 ] || fail "the loser must not delete the other Host's lock ref"
+grep -q 'POST repos/x/y/git/refs' "$GH_LOG" && fail "a held lock is polled with GETs, never a rejected create"
+[ "$(grep -c 'git/commits/held1' "$GH_LOG")" -eq 1 ] || fail "the holder's commit is read once per distinct sha"
 [ ! -d "$LOCK" ] || fail "the local lock must be released after a GitHub lock timeout"
 teardown
 
@@ -274,6 +277,25 @@ chmod +x "$TMP/bin/takeover-verify"
 jq --arg c "$TMP/bin/takeover-verify" '.verify_commands = [$c]' "$TMP/c.json" > "$TMP/f.json" && mv "$TMP/f.json" "$TMP/c.json"
 RC=0; STUB_OID="$SHA" gate --expect-head "$SHA" --host ironman >/dev/null 2>&1 || RC=$?
 [ "$(cat "$LOCK_STATE/ref" 2>/dev/null)" = other9 ] || fail "release must leave another holder's lock ref alone"
+teardown
+
+# 9h — the lock commit is stamped when the lock is taken, not when waiting began.
+head_setup; hold_lock 30
+START=$(date +%s)
+( sleep 4; rm -f "$LOCK_STATE/ref" ) &
+RC=0; STUB_OID="$SHA" gate --expect-head "$SHA" --host ironman --stale-after 9999 --lock-timeout 30 >/dev/null 2>&1 || RC=$?
+wait
+[ "$RC" -eq 0 ] || fail "a lock released while waiting should be taken and merged, got $RC"
+E=$(jq -r .message "$LOCK_STATE"/commit-lock* | sed -nE 's/.*epoch=([0-9]+).*/\1/p' | tail -1)
+[ -n "$E" ] && [ "$E" -ge $(( START + 4 )) ] || fail "lock epoch $E must be at acquisition (>= $(( START + 4 )))"
+teardown
+
+# 9i — a token that cannot write refs halts the run (79, halt recorded); no merge.
+head_setup
+RC=0; STUB_REFS_FAIL=1 STUB_OID="$SHA" gate --expect-head "$SHA" --host ironman --lock-timeout 30 >/dev/null 2>&1 || RC=$?
+[ "$RC" -eq 79 ] || fail "repeated lock write failures should halt with 79, got $RC"
+[ -f "$TMP/halt.json" ] || fail "the halt must be recorded"
+grep -q '^pr merge' "$GH_LOG" && fail "no merge after a lock halt"
 teardown
 
 # --host needs a GitHub repo to lock on.

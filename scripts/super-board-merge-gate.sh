@@ -237,48 +237,67 @@ acquire() {
 # exactly one caller. GH_LOCK_SHA is set only while this gate holds the ref.
 GH_LOCK_REF="super-board-lock/${BASE}"
 GH_LOCK_SHA=""
-gh_lock_holder() {  # prints "<sha>" of the current lock ref, or nothing
-  gh api "repos/${REPO}/git/ref/heads/${GH_LOCK_REF}" 2>/dev/null | jq -r '.object.sha // empty' 2>/dev/null || true
+gh_lock_holder() {  # prints the lock ref's commit sha; empty = no lock (404); exit 1 = unreadable
+  local out err
+  err=$(mktemp)
+  if out=$(gh api "repos/${REPO}/git/ref/heads/${GH_LOCK_REF}" 2>"$err"); then
+    rm -f "$err"; printf '%s' "$out" | jq -r '.object.sha // empty' 2>/dev/null; return 0
+  fi
+  if grep -q 'HTTP 404' "$err"; then rm -f "$err"; return 0; fi
+  rm -f "$err"; return 1
 }
-gh_lock_age() {  # $1 = lock commit sha; prints its age in seconds, or nothing
-  local msg epoch
-  msg=$(gh api "repos/${REPO}/git/commits/$1" 2>/dev/null | jq -r '.message // empty' 2>/dev/null) || return 0
-  epoch=$(printf '%s' "$msg" | sed -nE 's/.*epoch=([0-9]+).*/\1/p')
-  [ -n "$epoch" ] && echo $(( $(date +%s) - epoch ))
-  return 0
+gh_lock_epoch() {  # $1 = lock commit sha; prints the epoch it was taken at, or nothing
+  gh api "repos/${REPO}/git/commits/$1" 2>/dev/null | jq -r '.message // empty' 2>/dev/null \
+    | sed -nE 's/.*epoch=([0-9]+).*/\1/p' || true
 }
+# Polls with one GET per turn; the holder's commit is read once per distinct sha,
+# and a create is attempted only while no lock ref exists. The lock commit is
+# stamped right before each create, so its age counts from acquisition, not from
+# when this caller started waiting.
 gh_acquire() {
-  local waited=0 tree commit holder age
-  python3 "$GITHUB_READ" --check
-  tree=$(gh api "repos/${REPO}/commits/${BASE}" | jq -r '.commit.tree.sha // empty') || tree=""
-  [ -n "$tree" ] || { say "could not read ${BASE}'s tree for the GitHub merge lock"; return 2; }
-  commit=$(jq -n --arg m "super-board merge lock host=${HOST} at=$(date -u +%Y-%m-%dT%H:%M:%SZ) epoch=$(date +%s)" \
-             --arg t "$tree" '{message:$m, tree:$t, parents:[]}' \
-           | gh api -X POST "repos/${REPO}/git/commits" --input - | jq -r '.sha // empty') || commit=""
-  [ -n "$commit" ] || { say "could not create the GitHub merge lock commit"; return 2; }
-  while ! gh api -X POST "repos/${REPO}/git/refs" -f "ref=refs/heads/${GH_LOCK_REF}" -f "sha=${commit}" >/dev/null 2>&1; do
-    holder=$(gh_lock_holder)
-    if [ -n "$holder" ]; then
-      age=$(gh_lock_age "$holder")
-      # Unreadable age = not stale: a lock is only ever stolen on evidence.
-      if [ -n "$age" ] && [ "$age" -gt "$STALE_AFTER" ]; then
-        say "taking over a GitHub merge lock abandoned ${age}s ago (stale-after ${STALE_AFTER}s)"
-        # Re-check right before deleting so a lock re-taken meanwhile survives.
-        [ "$(gh_lock_holder)" = "$holder" ] && gh api -X DELETE "repos/${REPO}/git/refs/heads/${GH_LOCK_REF}" >/dev/null 2>&1 || true
-        continue
+  local waited=0 tree commit holder seen="" epoch="" failures=0
+  python3 "$GITHUB_READ" --check || return $?
+  tree=$(python3 "$GITHUB_READ" --kind scalar -- api "repos/${REPO}/commits/${BASE}" --jq .commit.tree.sha) || return $?
+  while :; do
+    if holder=$(gh_lock_holder); then
+      if [ -z "$holder" ]; then
+        commit=$(jq -n --arg m "super-board merge lock host=${HOST} at=$(date -u +%Y-%m-%dT%H:%M:%SZ) epoch=$(date +%s)" \
+                   --arg t "$tree" '{message:$m, tree:$t, parents:[]}' \
+                 | gh api -X POST "repos/${REPO}/git/commits" --input - 2>/dev/null | jq -r '.sha // empty' 2>/dev/null) || commit=""
+        if [ -n "$commit" ] && gh api -X POST "repos/${REPO}/git/refs" -f "ref=refs/heads/${GH_LOCK_REF}" -f "sha=${commit}" >/dev/null 2>&1; then
+          GH_LOCK_SHA="$commit"
+          say "GitHub merge lock ${GH_LOCK_REF} taken for host ${HOST}"
+          return 0
+        fi
+        # No lock existed and none could be made: a lost race once, a broken token if it repeats.
+        failures=$(( failures + 1 ))
+      else
+        failures=0
+        if [ "$holder" != "$seen" ]; then seen="$holder"; epoch=$(gh_lock_epoch "$holder"); fi
+        # Unreadable age = not stale: a lock is only ever stolen on evidence.
+        if [ -n "$epoch" ] && [ $(( $(date +%s) - epoch )) -gt "$STALE_AFTER" ]; then
+          say "taking over a GitHub merge lock abandoned $(( $(date +%s) - epoch ))s ago (stale-after ${STALE_AFTER}s)"
+          gh api -X DELETE "repos/${REPO}/git/refs/heads/${GH_LOCK_REF}" >/dev/null 2>&1 || true
+          continue
+        fi
       fi
+    else
+      failures=$(( failures + 1 ))
+    fi
+    if [ "$failures" -ge 3 ]; then
+      python3 "$GITHUB_READ" --halt "GitHub merge lock ${GH_LOCK_REF} could not be read or created 3 times; check the token can write refs on ${REPO}, then restart. Nothing was merged." || return $?
     fi
     [ "$waited" -ge "$LOCK_TIMEOUT" ] && return 1
     sleep 5; waited=$(( waited + 5 ))
   done
-  GH_LOCK_SHA="$commit"
-  say "GitHub merge lock ${GH_LOCK_REF} taken for host ${HOST}"
-  return 0
 }
 gh_release() {
   [ -n "$GH_LOCK_SHA" ] || return 0
+  local holder
   # Never delete a lock that another Host took over after presuming this one stale.
-  if [ "$(gh_lock_holder)" = "$GH_LOCK_SHA" ]; then
+  if ! holder=$(gh_lock_holder); then
+    say "WARNING: could not read GitHub merge lock ${GH_LOCK_REF} to release it; it expires after ${STALE_AFTER}s"
+  elif [ "$holder" = "$GH_LOCK_SHA" ]; then
     gh api -X DELETE "repos/${REPO}/git/refs/heads/${GH_LOCK_REF}" >/dev/null 2>&1 \
       || say "WARNING: could not delete GitHub merge lock ${GH_LOCK_REF}; it expires after ${STALE_AFTER}s"
   fi
@@ -293,7 +312,7 @@ if [ -n "$HOST" ]; then
   case "$GH_RC" in
     0) : ;;
     1) say "could not take the GitHub merge lock within ${LOCK_TIMEOUT}s"; exit 4 ;;
-    *) exit 79 ;;
+    *) exit "$GH_RC" ;;
   esac
 fi
 
