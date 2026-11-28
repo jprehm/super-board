@@ -474,6 +474,10 @@ on the base branch**.
      bash .claude/bin/super-board-merge-gate.sh --config <config> --pr <N> --expect-head "$HEAD" \
        --subject "<PR title>" --body-file <msg.md>
    <msg.md> = the PR's commit bullets, deduplicated, plus `Closes #<issue>` (writing-standard.md § 1).
+   Multi-Host mode only (`run <slug> --host <name>` without `--takeover`; fork F10): append
+   `--host <name>`. The gate then also holds the GitHub lock ref `super-board-lock/<base>` through
+   verify, migrations and merge, so two Hosts never merge or migrate at once. Takeover and no-host
+   runs pass no `--host` and keep the local lock only.
    The gate takes the merge mutex, checks the PR head is still $HEAD, merges the CURRENT
    base into a scratch worktree at $HEAD, runs `config.verify_commands`, and only then
    squash-merges with `--match-head-commit $HEAD`. After a merge it runs `cleanup-wt --post-merge`
