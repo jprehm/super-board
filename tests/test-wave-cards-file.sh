@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Lanes read their skills-check cards from `cardsFile` (keystone #969). With a valid
+# Lanes read their skills-check cards from `cardsFile` (wuit-ea-wusm/wusm-elentra-1x-api#969). With a valid
 # absolute .json path every lane prompt carries one fixed jq command for that lane's
 # card numbers, piped into the skills-ready check; any other path is refused. Without
 # `cardsFile` the card JSON is pasted into the prompt as before. Exit 64 retries once.
