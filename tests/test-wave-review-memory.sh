@@ -57,6 +57,15 @@ const base = { configPath: 'c.json' }
   const c = await run({ ...base, cards: [{ number: 11, status: 'Review', title: 't' }] },
     () => ({ status: 'advanced', column: 'Done', detail: 'merged' }))
   c.out.cards[0].priorFindings === null || fail('first review must report priorFindings: null')
+
+  // 4 — fork F10: only a multi-Host run tells the Reviewer to pass --host to the merge gate.
+  const advanced = () => ({ status: 'advanced', column: 'Done', detail: 'merged' })
+  const m = await run({ ...base, host: 'ironman', hostMode: 'multi', cards: [{ number: 12, status: 'Review', title: 't' }] }, advanced)
+  m.prompts['review:#12'].includes('--host ironman') || fail('multi-Host review prompt must pass --host to the gate')
+  for (const extra of [{}, { host: 'ironman', hostMode: 'takeover' }]) {
+    const t = await run({ ...base, ...extra, cards: [{ number: 13, status: 'Review', title: 't' }] }, advanced)
+    t.prompts['review:#13'].includes('Multi-Host run') && fail(`no --host for the gate outside multi-Host mode (${JSON.stringify(extra)})`)
+  }
 })().catch((e) => fail(e.stack))
 JS
-echo "PASS: test-wave-review-memory.sh (3 scenarios)"
+echo "PASS: test-wave-review-memory.sh (4 scenarios)"

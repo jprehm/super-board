@@ -474,6 +474,10 @@ on the base branch**.
      bash .claude/bin/super-board-merge-gate.sh --config <config> --pr <N> --expect-head "$HEAD" \
        --subject "<PR title>" --body-file <msg.md>
    <msg.md> = the PR's commit bullets, deduplicated, plus `Closes #<issue>` (writing-standard.md § 1).
+   Multi-Host mode only (`run <slug> --host <name>` without `--takeover`; fork F10): append
+   `--host <name>`. The gate then also holds the GitHub lock ref `super-board-lock/<base>` through
+   verify, migrations and merge, so two Hosts never merge or migrate at once. Takeover and no-host
+   runs pass no `--host` and keep the local lock only.
    The gate takes the merge mutex, checks the PR head is still $HEAD, merges the CURRENT
    base into a scratch worktree at $HEAD, runs `config.verify_commands`, and only then
    squash-merges with `--match-head-commit $HEAD`. After a merge it runs `cleanup-wt --post-merge`
@@ -762,6 +766,12 @@ and `capped` (fresh Ready cards the cap held back):
   `needs-you` from the issue and the PR. A PR that only says `Refs #N` never lands here.
 - **`staleNeedsYou`** — `Done` cards still labelled `needs-you`. Remove the label from the issue
   and from every PR in `prs`. No comment.
+
+With `--host <name>` (fork F9; run-workflow.md → "Hosts"), every list above covers only this
+run's cards, and four more arrive: `releaseClaims` (the crash sweep's only targets), `relabel`
+(takeover: remove `from`, add `to` before Claim), `otherHost` (takeover: another Host's in-flight
+cards, report only, reason `other-host`) and `doneHostLabels` (remove the `host:*` labels from
+Done cards, no comment).
 
 **Why the sweep exists.** `Blocked` used to be terminal. A card parked naming the issue it waited
 for, that issue later merged, and nothing ever read the note back — the run's own done-condition

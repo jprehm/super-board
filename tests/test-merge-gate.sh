@@ -118,9 +118,35 @@ head_setup() {
   git -C "$TMP" push -q origin feat; git -C "$TMP" checkout -q staging
   SHA=$(git -C "$TMP" rev-parse feat)
   mkdir -p "$TMP/bin"; export GH_LOG="$TMP/gh.log"; : > "$GH_LOG"
+  export LOCK_STATE="$TMP/ghlock"; mkdir -p "$LOCK_STATE"
   cat > "$TMP/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$GH_LOG"
+# Fork F10: a GitHub refs API stub. $LOCK_STATE/ref holds the lock ref's commit
+# sha; $LOCK_STATE/commit-<sha> holds that commit's JSON.
+REF_PATH="repos/x/y/git/ref/heads/super-board-lock/staging"
+case "$*" in
+  "api repos/x/y/commits/staging --jq .commit.tree.sha")
+    echo treesha; exit 0 ;;
+  "api -X POST repos/x/y/git/commits --input -")
+    [ "${STUB_REFS_FAIL:-0}" = 0 ] || { echo 'gh: Resource not accessible (HTTP 403)' >&2; exit 1; }
+    n=$(ls "$LOCK_STATE" | grep -c '^commit-' || true); sha="lock$((n + 1))"
+    jq -c --arg sha "$sha" '{sha:$sha, message:.message}' > "$LOCK_STATE/commit-$sha"
+    cat "$LOCK_STATE/commit-$sha"; exit 0 ;;
+  "api -X POST repos/x/y/git/refs"*)
+    if [ -f "$LOCK_STATE/ref" ]; then echo 'gh: Reference already exists (HTTP 422)' >&2; exit 1; fi
+    sha=$(printf '%s\n' "$*" | sed -E 's/.*sha=([^ ]+).*/\1/'); echo "$sha" > "$LOCK_STATE/ref"
+    jq -n --arg sha "$sha" '{object:{sha:$sha}}'; exit 0 ;;
+  "api $REF_PATH")
+    [ -f "$LOCK_STATE/ref" ] || { echo 'gh: Not Found (HTTP 404)' >&2; exit 1; }
+    jq -n --arg sha "$(cat "$LOCK_STATE/ref")" '{object:{sha:$sha}}'; exit 0 ;;
+  "api repos/x/y/git/commits/"*)
+    f="$LOCK_STATE/commit-${2##*/}"; [ -f "$f" ] || { echo 'gh: Not Found (HTTP 404)' >&2; exit 1; }
+    cat "$f"; exit 0 ;;
+  "api -X DELETE repos/x/y/git/refs/heads/super-board-lock/staging")
+    [ -f "$LOCK_STATE/ref" ] || { echo 'gh: Reference does not exist (HTTP 422)' >&2; exit 1; }
+    rm -f "$LOCK_STATE/ref"; exit 0 ;;
+esac
 case "$1 $2" in
   "pr view")
     case "$*" in *state,mergeCommit*)
@@ -183,6 +209,100 @@ head_setup
 RC=0; STUB_OID="$SHA" gate --expect-head "$SHA" >/dev/null 2>&1 || RC=$?
 [ "$RC" -eq 0 ] || fail "a matching head should merge (exit 0), got $RC"
 grep -q -- "--match-head-commit $SHA" "$GH_LOG" || fail "merge must pass --match-head-commit $SHA, got: $(cat "$GH_LOG")"
+# Fork F10: without --host the gate never touches the refs API.
+grep -q 'git/ref\|git/commits\|commits/staging' "$GH_LOG" && fail "no --host must make no refs API calls, got: $(cat "$GH_LOG")"
+teardown
+
+# ── GitHub merge lock (fork F10, 9c-9g). With --host the gate also holds
+#    refs/heads/super-board-lock/<base>, created through the refs API.
+lock_msg() {  # $1 = age in seconds
+  local e=$(( $(date +%s) - $1 ))
+  printf 'super-board merge lock host=other at=2026-01-01T00:00:00Z epoch=%s' "$e"
+}
+hold_lock() {  # $1 = age in seconds
+  jq -n --arg m "$(lock_msg "$1")" '{sha:"held1", message:$m}' > "$LOCK_STATE/commit-held1"
+  echo held1 > "$LOCK_STATE/ref"
+}
+line_of() { grep -n -- "$1" "$GH_LOG" | head -1 | cut -d: -f1; }
+last_line_of() { grep -n -- "$1" "$GH_LOG" | tail -1 | cut -d: -f1; }
+
+# 9c — a free lock: created before verify, held through the merge, deleted after.
+head_setup
+RC=0; OUT=$(STUB_OID="$SHA" gate --expect-head "$SHA" --host ironman 2>&1) || RC=$?
+[ "$RC" -eq 0 ] || fail "--host with a free lock should merge, got $RC: $OUT"
+[ ! -f "$LOCK_STATE/ref" ] || fail "the lock ref must be deleted after a merge"
+C=$(line_of 'POST repos/x/y/git/refs'); M=$(line_of '^pr merge'); D=$(last_line_of 'DELETE repos/x/y/git/refs')
+[ -n "$C" ] && [ -n "$M" ] && [ -n "$D" ] && [ "$C" -lt "$M" ] && [ "$M" -lt "$D" ] \
+  || fail "lock must be created before the merge and deleted after it, got: $(cat "$GH_LOG")"
+grep -q 'host=ironman' "$LOCK_STATE"/commit-lock1 || fail "the lock commit must name the holding Host"
+teardown
+
+# 9d — a held, fresh lock: wait, then the existing lock-timeout exit 4; no merge.
+head_setup; hold_lock 30
+RC=0; OUT=$(STUB_OID="$SHA" gate --expect-head "$SHA" --host ironman --stale-after 9999 2>&1) || RC=$?
+[ "$RC" -eq 4 ] || fail "a held GitHub lock should exit 4, got $RC: $OUT"
+grep -q '^pr merge' "$GH_LOG" && fail "no merge may happen while another Host holds the lock"
+[ "$(cat "$LOCK_STATE/ref" 2>/dev/null)" = held1 ] || fail "the loser must not delete the other Host's lock ref"
+grep -q 'POST repos/x/y/git/refs' "$GH_LOG" && fail "a held lock is polled with GETs, never a rejected create"
+[ "$(grep -c 'git/commits/held1' "$GH_LOG")" -eq 1 ] || fail "the holder's commit is read once per distinct sha"
+[ ! -d "$LOCK" ] || fail "the local lock must be released after a GitHub lock timeout"
+teardown
+
+# 9e — a lock older than the stale limit is taken over and the merge proceeds.
+head_setup; hold_lock 99999
+RC=0; OUT=$(STUB_OID="$SHA" gate --expect-head "$SHA" --host ironman --stale-after 60 2>&1) || RC=$?
+[ "$RC" -eq 0 ] || fail "a stale GitHub lock should be taken over and merged, got $RC: $OUT"
+echo "$OUT" | grep -q 'taking over' || fail "a takeover should be reported, got: $OUT"
+grep -q '^pr merge' "$GH_LOG" || fail "the merge must proceed after a takeover"
+[ ! -f "$LOCK_STATE/ref" ] || fail "the taken-over lock ref must be deleted after the merge"
+teardown
+
+# 9f — verify fails: exit 2, and the lock ref is deleted.
+head_setup
+jq '.verify_commands = ["git rev-parse --verify nonexistent-ref"]' "$TMP/c.json" > "$TMP/f.json" && mv "$TMP/f.json" "$TMP/c.json"
+RC=0; STUB_OID="$SHA" gate --expect-head "$SHA" --host ironman >/dev/null 2>&1 || RC=$?
+[ "$RC" -eq 2 ] || fail "a verify failure under --host should exit 2, got $RC"
+grep -q 'POST repos/x/y/git/refs' "$GH_LOG" || fail "the lock ref must have been taken"
+[ ! -f "$LOCK_STATE/ref" ] || fail "the lock ref must be deleted after a verify failure"
+teardown
+
+# 9g — release never deletes a lock ref that now points at another holder's commit.
+head_setup
+cat > "$TMP/bin/takeover-verify" <<'SH'
+#!/usr/bin/env bash
+jq -n '{sha:"other9", message:"super-board merge lock host=other at=x epoch=1"}' > "$LOCK_STATE/commit-other9"
+echo other9 > "$LOCK_STATE/ref"
+SH
+chmod +x "$TMP/bin/takeover-verify"
+jq --arg c "$TMP/bin/takeover-verify" '.verify_commands = [$c]' "$TMP/c.json" > "$TMP/f.json" && mv "$TMP/f.json" "$TMP/c.json"
+RC=0; STUB_OID="$SHA" gate --expect-head "$SHA" --host ironman >/dev/null 2>&1 || RC=$?
+[ "$(cat "$LOCK_STATE/ref" 2>/dev/null)" = other9 ] || fail "release must leave another holder's lock ref alone"
+teardown
+
+# 9h — the lock commit is stamped when the lock is taken, not when waiting began.
+head_setup; hold_lock 30
+START=$(date +%s)
+( sleep 4; rm -f "$LOCK_STATE/ref" ) &
+RC=0; STUB_OID="$SHA" gate --expect-head "$SHA" --host ironman --stale-after 9999 --lock-timeout 30 >/dev/null 2>&1 || RC=$?
+wait
+[ "$RC" -eq 0 ] || fail "a lock released while waiting should be taken and merged, got $RC"
+E=$(jq -r .message "$LOCK_STATE"/commit-lock* | sed -nE 's/.*epoch=([0-9]+).*/\1/p' | tail -1)
+[ -n "$E" ] && [ "$E" -ge $(( START + 4 )) ] || fail "lock epoch $E must be at acquisition (>= $(( START + 4 )))"
+teardown
+
+# 9i — a token that cannot write refs halts the run (79, halt recorded); no merge.
+head_setup
+RC=0; STUB_REFS_FAIL=1 STUB_OID="$SHA" gate --expect-head "$SHA" --host ironman --lock-timeout 30 >/dev/null 2>&1 || RC=$?
+[ "$RC" -eq 79 ] || fail "repeated lock write failures should halt with 79, got $RC"
+[ -f "$TMP/halt.json" ] || fail "the halt must be recorded"
+grep -q '^pr merge' "$GH_LOG" && fail "no merge after a lock halt"
+teardown
+
+# --host needs a GitHub repo to lock on.
+setup
+jq '.repo.remote = ""' "$TMP/c.json" > "$TMP/n.json"
+RC=0; "$GATE" --config "$TMP/n.json" --pr 1 --host ironman >/dev/null 2>&1 || RC=$?
+[ "$RC" -eq 64 ] || fail "--host without repo.remote should exit 64, got $RC"
 teardown
 
 # 9b — the squash message: --subject and --body-file reach `gh pr merge` (writing standard).

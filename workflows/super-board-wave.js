@@ -19,6 +19,10 @@ export const meta = {
 //   tier: 'low' | 'medium' | 'high' (optional, default 'medium'),  // run model ladder
 //   operator: '<login>' (optional, fork F7) — who claimed this run; lanes write
 //     @<login> wherever a template says @<operator>
+//   host: '<name>', hostMode: 'multi' | 'takeover' (optional together, fork F9) —
+//     the Host running this Board run. 'multi' = this run owns only cards
+//     labelled host:<name>; 'takeover' = single-Host run that also owns unlabelled
+//     cards. Absent = no Host, prompts unchanged.
 // }
 // The harness can deliver `args` as a JSON-encoded string (the tool param is
 // untyped) — normalize before validating.
@@ -46,6 +50,21 @@ if (operator && !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(operator)) {
 const OPERATOR = operator
   ? `Operator: @${operator} claimed this run. Write @${operator} wherever a template says @<operator> (Owner, Next, needs); only where they act next.`
   : `Operator: write the claim login (gh api user --jq .login, the person running this board) as @<login> wherever a template says @<operator>; only where they act next.`
+// Fork F9: the run's Host. Pasted into every lane prompt, so a label-safe name only.
+const host = input.host ? String(input.host).toLowerCase() : ''
+if (host && !/^[a-z0-9][a-z0-9._-]{0,62}$/.test(host)) {
+  throw new Error(`super-board-wave: host "${input.host}" is not a Host name (letters, digits, . _ -)`)
+}
+if (input.hostMode && !['multi', 'takeover'].includes(input.hostMode)) {
+  throw new Error(`super-board-wave: unknown hostMode "${input.hostMode}" — use multi | takeover`)
+}
+if (Boolean(host) !== Boolean(input.hostMode)) {
+  throw new Error('super-board-wave: host and hostMode go together (hostMode multi | takeover needs a host)')
+}
+const HOST = !host ? []
+  : input.hostMode === 'multi'
+    ? [`Host: ${host} (multi-Host mode). This run owns only cards labelled host:${host}; other Hosts drain the rest of this board under the same claim login. Never claim, move or comment on a card labelled for another Host.`]
+    : [`Host: ${host} (single-Host mode). This run owns unlabelled cards and cards labelled host:${host}. Never claim, move or comment on an in-flight card labelled for another Host.`]
 if (input.tier && !['low', 'medium', 'high'].includes(input.tier)) {
   throw new Error(`super-board-wave: unknown tier "${input.tier}" — use low | medium | high`)
 }
@@ -133,6 +152,10 @@ const REVIEW_MEMORY = [
   // Truth-check brief is fixed (super-review → Adversarial mode); a hand-written one once made over-building blocking.
   `Truth-check sub-agents get the fixed brief from super-review → "Adversarial mode", verbatim. After collecting, reclass any Over-engineering Blocker to Should fix; it never decides merge or bounce.`,
   // Merge policy + migrations live in the gate (run.md → Merge protocol step 5).
+  // Fork F10: multi-Host runs (host / hostMode from fork F9) add the GitHub merge lock.
+  ...(input.hostMode === 'multi' && host
+    ? [`Multi-Host run: append --host ${host} to every super-board-merge-gate.sh call (GitHub merge lock; exit 4 = another Host is merging, leave the card in Review).`]
+    : []),
   `Merge only via super-board-merge-gate.sh. Exit 7 = merge_policy says a human merges (money/auth/schema/size): Blocked with the 🙋 template quoting its human-gate lines; To unblock = merge it yourself, or comment done to approve.`,
   `Exit 8 = 🙋 needs you (migration for a DB the robot may not touch, failed migrate, declared human step): Blocked with the 🙋 template, exact commands from its needs-you lines, label needs-you.`,
   // Fork F1 (run.md → "CI-green gate"): only when the config has ci_required_checks.
@@ -166,6 +189,7 @@ const lanePrompt = (lane, card) => [
   BOARD_IO(),
   `Commits, PR title, PR body blocks, comments: .claude/skills/super-board/references/writing-standard.md. Rewrite only your own PR body blocks, with .claude/bin/super-board-pr-body.sh.`,
   OPERATOR,
+  ...HOST,
   ...(lane === 'review' ? REVIEW_MEMORY : []),
   ...(lane === 'qa' && card.status === 'Ready'
     ? [`This card is labelled qa: it skips Building. Move it Ready → QA yourself, create the issue branch from the base branch, and test what is already there (run.md → "qa cards").`]
@@ -256,6 +280,7 @@ const preflightPrompt = (batch) => [
   `Run .claude/bin/super-board-preflight.sh --config ${input.configPath} --issues ${batch.map((c) => c.number).join(',')} --inflight <file> once for the whole batch, then judge its candidates semantically. Pass --config, never --repo with config.repo (it is an object).`,
   `hold / sequence-behind → post the Block template (block-template.md) and move the card to Blocked yourself.`,
   OPERATOR,
+  ...HOST,
   `Two Ready cards overlapping each other with no open PR: the lower-numbered one proceeds; sequence only the other, blockedBy [the lower]. Never both.`,
   `A sequence with nothing to wait on (empty blockedBy) leaves the card in Ready: return column Ready and it builds.`,
   BOARD_IO(),
