@@ -72,10 +72,27 @@
 # - `staleNeedsYou`: Done cards still labelled `needs-you`, with the PRs to unlabel.
 # This script writes nothing; the orchestrator acts on the lists.
 #
+# HOSTS (fork F9; on only with --host). A Host is a machine running Board runs
+# (ADR-0004). Cards are split between Hosts by the label `host:<name>`, any case.
+# - `--host <name>` = multi-Host mode: plan, resume, refresh, strand and sweep only
+#   cards labelled `host:<name>`; unlabelled and other Hosts' cards are ignored.
+# - `--host <name> --takeover` = single-Host mode with labels: unlabelled and own
+#   cards as without --host, plus Ready cards labelled for another Host. Each of those
+#   that makes the final `cards` is listed in `relabel` (remove `from`, add `to`).
+#   Other Hosts' Building/QA/Review cards go to `otherHost` (reason `other-host`),
+#   never into `cards`; their Blocked cards are left alone.
+# - `releaseClaims`: the Ready/Building/QA/Review cards whose bot_identity claim this
+#   run's crash sweep may strip: own-labelled, plus unlabelled under --takeover. Every
+#   Host shares one bot_identity, so the label is the only thing telling claims apart.
+# - `doneHostLabels`: Done cards still wearing a `host:*` label, with the raw names
+#   to remove. The open-PR cap, `prQueue` and `staleNeedsYou` stay board-wide.
+# Without --host none of these keys appear and the output is unchanged.
+#
 # Usage:
 #   super-board-wave-plan.sh --config <config.json> [--items <project-items.json>]
 #                            [--deps <deps.json>] [--prs <open-prs.json>]
 #                            [--merged <merged-prs.json>]
+#                            [--host <name> [--takeover]]
 # Without --items, fetches live board state via super-board-card.sh items — the
 # item-list shape for ~1 GraphQL point per 100 cards, where `gh project item-list`
 # spends 101 per 100 (fieldValues x four nested connections).
@@ -94,12 +111,17 @@
 #     "openPrs": {"cap":8,"count":9,"room":0}, "capped": 12,       (fork F6; null/0/[] when off)
 #     "prQueue": [ {"number":303,"title":"…","prs":["https://…/pull/798"]} ],
 #     "humanMerged": [ {"number":303,"title":"…","status":"Blocked","pr":"…","mergeCommit":"…","mergedAt":"…"} ],
-#     "staleNeedsYou": [ {"number":561,"title":"…","prs":["…"]} ] }
+#     "staleNeedsYou": [ {"number":561,"title":"…","prs":["…"]} ],
+#     -- only with --host (fork F9):
+#     "releaseClaims": [ {"number":4,"title":"…","status":"Review"} ],
+#     "relabel": [ {"number":2,"title":"…","from":["host:b"],"to":"host:a"} ],     (takeover only)
+#     "otherHost": [ {"number":5,"title":"…","status":"Review","labels":["host:b"],"reason":"other-host"} ],
+#     "doneHostLabels": [ {"number":11,"title":"…","labels":["host:a"]} ] }
 set -euo pipefail
 # Fixed read commands (fork F3): a 404 or unknown field is a bug here, so it halts.
 export SB_GITHUB_READ_STRICT=1
 
-CONFIG=""; ITEMS_FILE=""; DEPS_FILE=""; PRS_FILE=""; MERGED_FILE=""
+CONFIG=""; ITEMS_FILE=""; DEPS_FILE=""; PRS_FILE=""; MERGED_FILE=""; HOST=""; TAKEOVER=false
 while [ $# -gt 0 ]; do
   case "$1" in
     --config) CONFIG="$2"; shift 2 ;;
@@ -107,9 +129,20 @@ while [ $# -gt 0 ]; do
     --deps)   DEPS_FILE="$2"; shift 2 ;;
     --prs)    PRS_FILE="$2"; shift 2 ;;
     --merged) MERGED_FILE="$2"; shift 2 ;;
+    --host)   [ $# -ge 2 ] || { echo "--host needs a Host name" >&2; exit 64; }
+              HOST="$2"; shift 2 ;;
+    --takeover) TAKEOVER=true; shift ;;
     *) echo "unknown arg: $1" >&2; exit 64 ;;
   esac
 done
+# Fork F9. A Host name becomes a label (`host:<name>`), so keep it label-safe.
+if [ -n "$HOST" ] && ! printf '%s' "$HOST" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$'; then
+  echo "invalid Host name: ${HOST} (letters, digits, . _ -)" >&2; exit 64
+fi
+[ "$TAKEOVER" = false ] || [ -n "$HOST" ] || { echo "--takeover needs --host <name>" >&2; exit 64; }
+HOST_MODE=""; [ -z "$HOST" ] || { [ "$TAKEOVER" = true ] && HOST_MODE=takeover || HOST_MODE=multi; }
+HOST=$(printf '%s' "$HOST" | tr '[:upper:]' '[:lower:]')
+
 [ -n "$CONFIG" ] && [ -e "$CONFIG" ] || { echo "config not found: ${CONFIG:-<unset>}" >&2; exit 66; }
 
 # Read the config ONCE — $CONFIG may be a process substitution (test mode),
@@ -207,8 +240,9 @@ printf '%s' "$MERGED" > "$PR_DIR/merged.json"
 # freshness gate re-verifies under it — so reviews may run in parallel here.
 echo "$ITEMS" | jq --argjson cols "$COLUMNS" --argjson cap "$MAX_WORKERS" --argjson deps "$DEPS" \
                   --argjson prcap "$MAX_OPEN_PRS" --argjson prsweep "$PR_SWEEP" \
+                  --arg host "$HOST" --arg hostmode "$HOST_MODE" \
                   --slurpfile prsf "$PR_DIR/prs.json" --slurpfile mergedf "$PR_DIR/merged.json" '
-  $prsf[0] as $prs | $mergedf[0] as $merged
+  $prsf[0] as $prs | $mergedf[0] as $merged | .items as $items0
   |
   def dep($n): $deps[($n | tostring)];
   # gh project item-list puts label names on the item (`labels`); some shapes put
@@ -222,6 +256,22 @@ echo "$ITEMS" | jq --argjson cols "$COLUMNS" --argjson cap "$MAX_WORKERS" --argj
     else "build" end;
   # Unknown to the graph (closed, or beyond the fetch limit) is not "free".
   def free($n): (dep($n) | if . == null then false else .runnable end);
+
+  # Fork F9. Raw `host:*` label names (kept for removal), matched in any case.
+  def host_labels: [ ((.labels // []) + (.content.labels // []))[]
+                     | (if type == "object" then .name else . end)
+                     | select(ascii_downcase | startswith("host:")) ] | unique;
+  def owned: host_labels | any(ascii_downcase == ("host:" + $host));
+  def foreign: [ host_labels[] | select(ascii_downcase != ("host:" + $host)) ];
+  # Cards this run plans: all (no --host), own (multi), or unlabelled + own +
+  # Ready cards of other Hosts (takeover).
+  def in_scope:
+    if $hostmode == "" then true
+    elif $hostmode == "multi" then owned and (foreign | length == 0)
+    else owned or (host_labels | length == 0) or (.status == "Ready") end;
+  # Claims this run may release: never those of another Host.
+  def release_scope:
+    owned or ($hostmode == "takeover" and (host_labels | length == 0));
 
   # Fork F5: a `blocked-by: -` Block comment gates a card only while it sits in
   # Blocked. Nothing rewrites the old comment once a person drags the card back to
@@ -272,10 +322,13 @@ echo "$ITEMS" | jq --argjson cols "$COLUMNS" --argjson cap "$MAX_WORKERS" --argj
   | [ .items[]
     | select(.content.type == "Issue")
     | select((.content.assignees // []) | length == 0)
+    | select(in_scope)
     | labels_of as $l
     | { number: .content.number, status: .status, title: .content.title,
         lane: lane_of(.status; $l), labels: $l,
-        hasPr: ($prmap[(.content.number | tostring)] != null) } ] as $all
+        hasPr: ($prmap[(.content.number | tostring)] != null) }
+      + (if $hostmode == "takeover" and (foreign | length > 0)
+         then { takeFrom: foreign } else {} end) ] as $all
 
   # In flight: already past preflight, so the graph does not gate them. Iterated
   # in $cols order (Review, then QA) rather than board order, so a throttled wave
@@ -294,8 +347,11 @@ echo "$ITEMS" | jq --argjson cols "$COLUMNS" --argjson cap "$MAX_WORKERS" --argj
   | (if $room == null then $fresh else $fresh[:$room] end) as $admitted
 
   # Downstream-first, so work already begun finishes before new work starts.
-  | ([ ($flight + $readyPr + $admitted)[] | del(.hasPr) ]) as $picked
-  | { cards: (if $cap > 0 then ($picked | .[:$cap]) else $picked end),
+  | ([ ($flight + $readyPr + $admitted)[] | del(.hasPr) ]) as $picked0
+  | (if $cap > 0 then ($picked0 | .[:$cap]) else $picked0 end) as $taken
+  | [ $taken[] | del(.takeFrom) ] as $picked
+  | [ $all[] | del(.takeFrom) ] as $all
+  | { cards: $picked,
       openPrs: { cap: $prcap, count: $prcount, room: $room },
       capped: (($fresh | length) - ($admitted | length)),
 
@@ -332,7 +388,16 @@ echo "$ITEMS" | jq --argjson cols "$COLUMNS" --argjson cap "$MAX_WORKERS" --argj
                | select(.status as $s | ["Ready","Blocked"] | index($s))
                | unreadable(.status; .number) as $why
                | select($why != null)
-               | { number, title, why: $why } ],
+               | { number, title, why: $why } ]
+             # Fork F9: two Host labels in multi-Host mode would be planned by both
+             # Hosts under one bot_identity. Neither plans it; ask for one label.
+             + (if $hostmode == "multi" then
+                 [ $items0[]
+                   | select(.content.type == "Issue" and .status != "Done")
+                   | select(owned and (foreign | length > 0))
+                   | { number: .content.number, title: .content.title,
+                       why: ("labelled for more than one Host: " + (host_labels | join(", "))) } ]
+               else [] end),
 
       # Building with no claim between waves = no live worker. Back to Ready.
       stranded: [ $all[] | select(.status == "Building") | { number, title } ],
@@ -355,4 +420,26 @@ echo "$ITEMS" | jq --argjson cols "$COLUMNS" --argjson cap "$MAX_WORKERS" --argj
                        | select(labels_of | index("needs-you"))
                        | { number: .content.number, title: .content.title,
                            prs: ((($branchmap[(.content.number | tostring)] // [])
-                                  + ($prmap[(.content.number | tostring)] // [])) | unique) } ] }'
+                                  + ($prmap[(.content.number | tostring)] // [])) | unique) } ] }
+  # Fork F9: Host lists, only with --host so the plan without it is unchanged.
+  + (if $hostmode == "" then {} else {
+      releaseClaims: [ .items[]
+                       | select(.content.type == "Issue")
+                       | select(.status as $s | ["Ready","Building","QA","Review"] | index($s))
+                       | select(release_scope)
+                       | { number: .content.number, title: .content.title, status } ],
+      relabel: [ $taken[] | select(.takeFrom != null)
+                 | { number, title, from: .takeFrom, to: ("host:" + $host) } ],
+      otherHost: (if $hostmode == "takeover" then
+                   [ .items[]
+                     | select(.content.type == "Issue")
+                     | select(.status as $s | ["Building","QA","Review"] | index($s))
+                     | select((owned | not) and (foreign | length > 0))
+                     | { number: .content.number, title: .content.title, status,
+                         labels: host_labels, reason: "other-host" } ]
+                 else [] end),
+      doneHostLabels: [ .items[]
+                        | select(.content.type == "Issue" and .status == "Done")
+                        | select(host_labels | length > 0)
+                        | { number: .content.number, title: .content.title, labels: host_labels } ]
+    } end)'
