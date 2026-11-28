@@ -49,6 +49,7 @@
 #   super-board-merge-gate.sh --config <config.json> --pr <number>
 #                             [--expect-head <sha>] [--subject <title>] [--body-file <md>]
 #                             [--lock-timeout 1800] [--stale-after 5400] [--dry-run]
+#                             [--host <name>]
 #
 # `--expect-head` is the PR head commit the Reviewer actually reviewed and
 # tested (its `headRefOid` when review passed). The gate pins everything to one
@@ -66,6 +67,17 @@
 # two numbers: collapsing them means a caller that waits 20 minutes will reap a
 # lock legitimately held for 20 minutes by a slow verification run — which is
 # exactly the merge it was waiting politely for.
+#
+# `--host <name>` (fork F10) is passed only in a multi-Host Board run (ADR-0004).
+# The local directory lock cannot be seen from another machine, so with it the
+# gate also holds a GitHub lock: the ref refs/heads/super-board-lock/<base>,
+# created through the refs API (creation fails with 422 while it exists). It
+# points at a parentless commit on the base's tree whose message records the
+# holder: `super-board merge lock host=<name> at=<ISO8601> epoch=<secs>`. The
+# ref is taken after the local lock and held through verify, migrations and the
+# merge; it is deleted on every exit (only while it still points at this gate's
+# commit). A ref older than --stale-after is deleted and re-created. Waiting past
+# --lock-timeout exits 4, like the local lock. Without --host: zero refs calls.
 #
 # Exit codes, all meaningful to the caller:
 #   0  merged
@@ -138,7 +150,7 @@ export SB_GITHUB_READ_STRICT=1
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 GITHUB_READ="$HERE/super-board-github-read.py"
 
-CONFIG=""; PR=""; LOCK_TIMEOUT=1800; STALE_AFTER=""; DRY=0; EXPECT_HEAD=""; SUBJECT=""; MSG_FILE=""
+CONFIG=""; PR=""; LOCK_TIMEOUT=1800; STALE_AFTER=""; DRY=0; EXPECT_HEAD=""; SUBJECT=""; MSG_FILE=""; HOST=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --config)        CONFIG="$2"; shift 2 ;;
@@ -149,6 +161,7 @@ while [ $# -gt 0 ]; do
     --lock-timeout)  LOCK_TIMEOUT="$2"; shift 2 ;;
     --stale-after)   STALE_AFTER="$2"; shift 2 ;;
     --dry-run)       DRY=1; shift ;;
+    --host)          HOST="$2"; shift 2 ;;
     *) echo "unknown arg: $1" >&2; exit 64 ;;
   esac
 done
@@ -172,6 +185,9 @@ printf '%s\n' "$CONFIG_JSON" | python3 "$HERE/super-board-verification-ready.py"
 BASE=$(echo "$CONFIG_JSON" | jq -r '.base_branch // "main"')
 REPO=$(echo "$CONFIG_JSON" | jq -r '.repo.remote // ""' | sed -E 's#^https?://github\.com/##; s#\.git$##')
 REPO_PATH=$(echo "$CONFIG_JSON" | jq -r '.repo.path // "."')
+if [ -n "$HOST" ] && [ -z "$REPO" ]; then
+  echo "--host needs repo.remote in the config: the GitHub merge lock lives on that repo" >&2; exit 64
+fi
 export SB_REPO_PATH="$REPO_PATH"
 # Read with a while-loop rather than `mapfile`: macOS ships bash 3.2 and every
 # other script in this repo runs there, so this one does too.
@@ -216,10 +232,70 @@ acquire() {
   date +%s > "$LOCK_DIR/at"; echo "$$" > "$LOCK_DIR/pid"; echo "$PR" > "$LOCK_DIR/pr"
   return 0
 }
-release() { rm -rf "$LOCK_DIR"; }
+# ---- the GitHub lock (fork F10, only with --host) -------------------------
+# Same shape as the directory lock, one level up: a ref creation succeeds for
+# exactly one caller. GH_LOCK_SHA is set only while this gate holds the ref.
+GH_LOCK_REF="super-board-lock/${BASE}"
+GH_LOCK_SHA=""
+gh_lock_holder() {  # prints "<sha>" of the current lock ref, or nothing
+  gh api "repos/${REPO}/git/ref/heads/${GH_LOCK_REF}" 2>/dev/null | jq -r '.object.sha // empty' 2>/dev/null || true
+}
+gh_lock_age() {  # $1 = lock commit sha; prints its age in seconds, or nothing
+  local msg epoch
+  msg=$(gh api "repos/${REPO}/git/commits/$1" 2>/dev/null | jq -r '.message // empty' 2>/dev/null) || return 0
+  epoch=$(printf '%s' "$msg" | sed -nE 's/.*epoch=([0-9]+).*/\1/p')
+  [ -n "$epoch" ] && echo $(( $(date +%s) - epoch ))
+  return 0
+}
+gh_acquire() {
+  local waited=0 tree commit holder age
+  python3 "$GITHUB_READ" --check
+  tree=$(gh api "repos/${REPO}/commits/${BASE}" | jq -r '.commit.tree.sha // empty') || tree=""
+  [ -n "$tree" ] || { say "could not read ${BASE}'s tree for the GitHub merge lock"; return 2; }
+  commit=$(jq -n --arg m "super-board merge lock host=${HOST} at=$(date -u +%Y-%m-%dT%H:%M:%SZ) epoch=$(date +%s)" \
+             --arg t "$tree" '{message:$m, tree:$t, parents:[]}' \
+           | gh api -X POST "repos/${REPO}/git/commits" --input - | jq -r '.sha // empty') || commit=""
+  [ -n "$commit" ] || { say "could not create the GitHub merge lock commit"; return 2; }
+  while ! gh api -X POST "repos/${REPO}/git/refs" -f "ref=refs/heads/${GH_LOCK_REF}" -f "sha=${commit}" >/dev/null 2>&1; do
+    holder=$(gh_lock_holder)
+    if [ -n "$holder" ]; then
+      age=$(gh_lock_age "$holder")
+      # Unreadable age = not stale: a lock is only ever stolen on evidence.
+      if [ -n "$age" ] && [ "$age" -gt "$STALE_AFTER" ]; then
+        say "taking over a GitHub merge lock abandoned ${age}s ago (stale-after ${STALE_AFTER}s)"
+        # Re-check right before deleting so a lock re-taken meanwhile survives.
+        [ "$(gh_lock_holder)" = "$holder" ] && gh api -X DELETE "repos/${REPO}/git/refs/heads/${GH_LOCK_REF}" >/dev/null 2>&1 || true
+        continue
+      fi
+    fi
+    [ "$waited" -ge "$LOCK_TIMEOUT" ] && return 1
+    sleep 5; waited=$(( waited + 5 ))
+  done
+  GH_LOCK_SHA="$commit"
+  say "GitHub merge lock ${GH_LOCK_REF} taken for host ${HOST}"
+  return 0
+}
+gh_release() {
+  [ -n "$GH_LOCK_SHA" ] || return 0
+  # Never delete a lock that another Host took over after presuming this one stale.
+  if [ "$(gh_lock_holder)" = "$GH_LOCK_SHA" ]; then
+    gh api -X DELETE "repos/${REPO}/git/refs/heads/${GH_LOCK_REF}" >/dev/null 2>&1 \
+      || say "WARNING: could not delete GitHub merge lock ${GH_LOCK_REF}; it expires after ${STALE_AFTER}s"
+  fi
+  GH_LOCK_SHA=""
+}
+release() { gh_release; rm -rf "$LOCK_DIR"; }
 
 acquire || { say "could not take the merge lock within ${LOCK_TIMEOUT}s"; exit 4; }
 trap release EXIT
+if [ -n "$HOST" ]; then
+  GH_RC=0; gh_acquire || GH_RC=$?
+  case "$GH_RC" in
+    0) : ;;
+    1) say "could not take the GitHub merge lock within ${LOCK_TIMEOUT}s"; exit 4 ;;
+    *) exit 79 ;;
+  esac
+fi
 
 say "lock taken; verifying against ${BASE} as it is now"
 

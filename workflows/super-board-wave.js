@@ -133,6 +133,10 @@ const REVIEW_MEMORY = [
   // Truth-check brief is fixed (super-review → Adversarial mode); a hand-written one once made over-building blocking.
   `Truth-check sub-agents get the fixed brief from super-review → "Adversarial mode", verbatim. After collecting, reclass any Over-engineering Blocker to Should fix; it never decides merge or bounce.`,
   // Merge policy + migrations live in the gate (run.md → Merge protocol step 5).
+  // Fork F10: multi-Host runs (#17's input.host / input.hostMode) add the GitHub merge lock.
+  ...(input.hostMode === 'multi' && input.host
+    ? [`Multi-Host run: append --host ${input.host} to every super-board-merge-gate.sh call (GitHub merge lock; exit 4 = another Host is merging, leave the card in Review).`]
+    : []),
   `Merge only via super-board-merge-gate.sh. Exit 7 = merge_policy says a human merges (money/auth/schema/size): Blocked with the 🙋 template quoting its human-gate lines; To unblock = merge it yourself, or comment done to approve.`,
   `Exit 8 = 🙋 needs you (migration for a DB the robot may not touch, failed migrate, declared human step): Blocked with the 🙋 template, exact commands from its needs-you lines, label needs-you.`,
   // Fork F1 (run.md → "CI-green gate"): only when the config has ci_required_checks.
