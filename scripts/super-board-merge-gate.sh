@@ -109,6 +109,8 @@
 #      budget). Stdout lists `ci-cannot-start: <check>`. Card → Blocked 🙋.
 #   79 required GitHub evidence unavailable: local run halt; preserve card and
 #      approval state, stop dispatch, and explicitly restart after diagnosis.
+#   77 a lane read halted this card alone (fork F12): nothing merged; leave the
+#      card where it is, the planner flags it until `--resume --card <N>`.
 #   8  🙋 needs you — the PR has migrations for a database the robot may not
 #      touch (merge_policy → migrations.allowed_envs), an allowed migrate command
 #      failed, or a human-only step is declared (`needs-you:` line in the PR body,
@@ -333,6 +335,10 @@ pr_head() { python3 "$GITHUB_READ" --kind head -- pr view "$PR" ${REPO:+--repo "
 HEAD=$(pr_head) || exit $?
 read -r HEAD_REF HEAD_SHA <<<"$HEAD"
 [ -n "${HEAD_SHA:-}" ] || { say "could not read the PR head from GitHub"; exit 1; }
+# Fork F12 (keystone #808): a lane read that halted this card alone (exit 77) means its
+# evidence is incomplete. The gate's own reads are STRICT and never write one.
+CARD=$(sed -nE 's/^issue-([1-9][0-9]*)-.*/\1/p' <<<"$HEAD_REF")
+[ -z "$CARD" ] || python3 "$GITHUB_READ" --check --card "$CARD" || exit $?
 pr_state() { python3 "$GITHUB_READ" --kind merge-state -- pr view "$PR" ${REPO:+--repo "$REPO"} --json state,mergeCommit,headRefOid; }
 STATE=$(pr_state) || exit $?
 if [ "$(echo "$STATE" | jq -r .state)" = MERGED ]; then
@@ -501,7 +507,7 @@ for cmd in "${VERIFY[@]}"; do
 done
 say "verified green against ${BASE} (${#VERIFY[@]} command(s))"
 
-python3 "$GITHUB_READ" --check
+python3 "$GITHUB_READ" --check ${CARD:+--card "$CARD"}
 
 # ---- migrations (inside the lock, after the build proof) -------------------
 # Run the configured migrate command for every allowed env, from the verified
@@ -515,7 +521,7 @@ if [ "$(echo "$PLAN" | jq '.migrations | length')" -gt 0 ]; then
     [ -n "$env" ] || continue
     if [ "$DRY" -eq 1 ]; then say "dry run: would migrate ${env}: ${cmd}"; continue; fi
     say "migrate ${env}: ${cmd}"
-    python3 "$GITHUB_READ" --check
+    python3 "$GITHUB_READ" --check ${CARD:+--card "$CARD"}
     if ! ( cd "$SCRATCH" && eval "$cmd" ) >"$SCRATCH/.migrate.log" 2>&1; then
       say "FAILED: migrate ${env}"; tail -20 "$SCRATCH/.migrate.log" >&2
       NEEDS+=("${cmd}   # ${env}: failed in the merge gate — fix, run it, then mark done")
@@ -557,7 +563,7 @@ fi
 
 # --match-head-commit makes GitHub refuse if anything was pushed after HEAD_SHA,
 # including during the verification run above.
-python3 "$GITHUB_READ" --check
+python3 "$GITHUB_READ" --check ${CARD:+--card "$CARD"}
 if gh pr merge "$PR" ${REPO:+--repo "$REPO"} --squash --delete-branch \
      ${SUBJECT:+--subject "$SUBJECT"} ${MSG_FILE:+--body-file "$MSG_FILE"} \
      --match-head-commit "$HEAD_SHA" 2>&1 | tail -3 >&2; then

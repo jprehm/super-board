@@ -224,7 +224,7 @@ dispatch_lane build 7
                                 env=self.env,cwd=self.root,capture_output=True)
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertFalse(self.halt.exists())
-        records = list(self.root.glob('github-halt-*.json'))
+        records = list(self.root.glob(f'{self.halt.stem}-*.json'))  # fork F12: archive keeps the marker's name
         self.assertEqual(len(records),1)
         self.assertEqual(records[0].read_text(),original)
 
