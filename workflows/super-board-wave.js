@@ -96,6 +96,9 @@ const READ_FAILURE = READ_SHAPES + '\n' + `Verification-readiness exit 9 means m
 // Fork F12 (keystone #808): a lane's reads name its card, so a lane-only read failure
 // (exit 77) stops that card and the wave goes on; the planner flags it next wave.
 // Classify has no failed status: it returns ok and the lane stops at its first --check.
+// The lane rule is CARD_SCOPE in super-board-github-read.py (--card <N> --prompt), which
+// the claude-p and Codex lanes print. This runtime cannot run it, so the text is repeated
+// here; tests/test_lane_prompts.py fails if the two drift (fork F13).
 const CARD_READS = (n, classify = false) => `Card scope: add --card ${n} (before --kind) to every super-board-github-read.py read and --check for this card. ` +
   `Exit 77 (from the helper or the merge gate) means only card #${n} halted: make no more GitHub calls for it, preserve worktree/card/approval/claims, ` +
   (classify

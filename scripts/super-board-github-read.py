@@ -25,6 +25,7 @@ planner flags the card. Auth, permission and rate-limit failures, `--halt`, and 
 SB_GITHUB_READ_STRICT=1 caller still write the board-wide marker and exit 79.
 `--resume --card <N>` rechecks that card's failed read and archives only its marker;
 `--card-halts` prints the live card markers as {"<N>": record}.
+`--card <N> --prompt` prints the card-scope rule every lane prompt carries (fork F13, keystone #1003).
 """
 from __future__ import annotations
 
@@ -39,6 +40,13 @@ import time
 
 HALTED = 79
 CARD_HALTED = 77
+# The one card-scope rule for lane prompts (fork F13, keystone #1003). The legacy claude-p runner and
+# the Codex lane print it with --prompt. The Workflow runtime cannot run a script,
+# so super-board-wave.js CARD_READS repeats it; tests/test_lane_prompts.py keeps them equal.
+CARD_SCOPE = ('Card scope: add --card {card} (before --kind) to every super-board-github-read.py read and --check '
+              'for this card. Exit {card_halted} (from the helper or the merge gate) means only card #{card} halted: '
+              'make no more GitHub calls for it, preserve worktree/card/approval/claims, and report status=failed '
+              'with detail beginning "card-halt:" (never halted); the run continues. Exit {halted} still halts the run.')
 
 
 class ReadHalted(Exception):
@@ -551,11 +559,17 @@ def main():
     parser.add_argument('--resume', action='store_true')
     parser.add_argument('--card', type=int, help='issue this lane works; a lane-only read failure halts just this card')
     parser.add_argument('--card-halts', action='store_true', help='print live card markers as JSON')
+    parser.add_argument('--prompt', action='store_true', help='print the card-scope rule lane prompts carry for --card <N>')
     parser.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ['--'] else args.command
     if args.card is not None and args.card < 1:
         parser.error('--card needs a positive issue number')
+    if args.prompt:
+        if args.card is None:
+            parser.error('--prompt needs --card <N>')
+        print(CARD_SCOPE.format(card=args.card, card_halted=CARD_HALTED, halted=HALTED))
+        return 0
     try:
         if args.halt:
             halt(args.halt, 1)

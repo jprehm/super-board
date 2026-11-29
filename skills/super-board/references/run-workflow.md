@@ -64,7 +64,20 @@ approval evidence. Do not move cards to Done/Blocked or release claims using an
 unavailable GitHub API. Report the local saved reason and what remains in flight.
 
 **Card halts (fork F12, keystone #808).** Lanes pass `--card <N>` on their reads and
-checks. A lane read that fails for that card only (timeout, server error, bad
+checks, on every backend:
+
+| Backend | Where the lane gets the rule |
+|---|---|
+| workflow (default) | `CARD_READS` in `super-board-wave.js`, in every lane and Classify prompt |
+| legacy `claude-p` | `lane_prompt` in `super-board-run.sh`; its card picker and run-start stranded sweep both skip a card-halted card |
+| Codex (`--codex`, usage fallback) | `super-board-lane.sh` (`super-board-codex-lane.sh` is its shim) |
+| standalone `/super-review` | merge-gate exit 77 (super-review → Merge protocol) |
+
+One copy of the rule: `super-board-github-read.py --card <N> --prompt` prints it and the
+two shell backends render that. The Workflow runtime cannot run a script, so the wave
+repeats the text; `tests/test_lane_prompts.py` fails if they drift. Pre-flight batches
+and the Codex grade router read without `--card`, so their failures stay board-wide.
+A lane read that fails for that card only (timeout, server error, bad
 query, incomplete evidence) writes `github-halt-card-<N>.json` beside the shared
 marker and exits **77**: that lane stops with no more GitHub calls for the card
 and reports `failed` with detail `card-halt: …`, and every other lane runs on.
