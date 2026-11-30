@@ -88,6 +88,12 @@
 #   to remove. The open-PR cap, `prQueue` and `staleNeedsYou` stay board-wide.
 # Without --host none of these keys appear and the output is unchanged.
 #
+# CARD HALTS (fork F12, keystone #808). A lane read that failed for that card only leaves
+# `github-halt-card-<N>.json` (super-board-github-read.py --card-halts lists them).
+# Such a card, in any column and claimed or not, is left out of `cards`, `sweep`,
+# `stranded` and the rest, and listed in `flag` with `cardHalt: true` and the saved
+# reason: a 🙋 for that card while the board runs on. `--resume --card <N>` clears it.
+#
 # Usage:
 #   super-board-wave-plan.sh --config <config.json> [--items <project-items.json>]
 #                            [--deps <deps.json>] [--prs <open-prs.json>]
@@ -152,6 +158,7 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 printf '%s\n' "$CONFIG_JSON" | python3 "$HERE/super-board-verification-ready.py" --config -
 export SB_REPO_PATH=$(echo "$CONFIG_JSON" | jq -r '.repo.path // "."')
 python3 "$HERE/super-board-github-read.py" --check
+CARD_HALTS=$(python3 "$HERE/super-board-github-read.py" --card-halts)
 VARIANT=$(echo "$CONFIG_JSON" | jq -r '.variant // ""')
 # 0 or absent = unlimited. A wave is sized by the dependency graph, not a knob.
 MAX_WORKERS=$(echo "$CONFIG_JSON" | jq -r '.max_workers // 0')
@@ -240,9 +247,12 @@ printf '%s' "$MERGED" > "$PR_DIR/merged.json"
 # freshness gate re-verifies under it — so reviews may run in parallel here.
 echo "$ITEMS" | jq --argjson cols "$COLUMNS" --argjson cap "$MAX_WORKERS" --argjson deps "$DEPS" \
                   --argjson prcap "$MAX_OPEN_PRS" --argjson prsweep "$PR_SWEEP" \
-                  --arg host "$HOST" --arg hostmode "$HOST_MODE" \
+                  --arg host "$HOST" --arg hostmode "$HOST_MODE" --argjson halts "$CARD_HALTS" \
                   --slurpfile prsf "$PR_DIR/prs.json" --slurpfile mergedf "$PR_DIR/merged.json" '
   $prsf[0] as $prs | $mergedf[0] as $merged | .items as $items0
+  # Fork F12: a card-halted card stays where it is; only `flag` names it.
+  | def halted_card: $halts[((.content.number // 0) | tostring)] != null;
+  .items |= map(select(halted_card | not))
   |
   def dep($n): $deps[($n | tostring)];
   # gh project item-list puts label names on the item (`labels`); some shapes put
@@ -312,8 +322,8 @@ echo "$ITEMS" | jq --argjson cols "$COLUMNS" --argjson cap "$MAX_WORKERS" --argj
               | ((.headRefName // "") | capture("^issue-(?<n>[0-9]+)-").n) as $n
               | {n: $n, url: $pr.url}) as $x
       ({}; .[$x.n] += [$x.url]) ) as $branchmap
-  # Every board card with an open PR counts toward the cap, claimed or not. Done never does.
-  | [ .items[]
+  # Every board card with an open PR counts toward the cap, claimed or card-halted or not. Done never does.
+  | [ $items0[]
       | select(.content.type == "Issue" and .status != "Done")
       | select($prmap[(.content.number | tostring)] != null) ] as $prItems
   | ($prItems | length) as $prcount
@@ -397,7 +407,14 @@ echo "$ITEMS" | jq --argjson cols "$COLUMNS" --argjson cap "$MAX_WORKERS" --argj
                    | select(owned and (foreign | length > 0))
                    | { number: .content.number, title: .content.title,
                        why: ("labelled for more than one Host: " + (host_labels | join(", "))) } ]
-               else [] end)),
+               else [] end)
+             # Fork F12: a lane read halted this card alone.
+             + [ $items0[]
+                 | select(.content.type == "Issue" and .status != "Done")
+                 | select(in_scope and halted_card)
+                 | { number: .content.number, title: .content.title, cardHalt: true,
+                     why: ("GitHub read halted this card: " + ($halts[(.content.number | tostring)].reason // "no saved reason")
+                           + " — fix it, then super-board-github-read.py --resume --card " + (.content.number | tostring)) } ]),
 
       # Building with no claim between waves = no live worker. Back to Ready.
       stranded: [ $all[] | select(.status == "Building") | { number, title } ],

@@ -63,6 +63,32 @@ instantaneous process-wide kill. Preserve worktrees, claims, card statuses, and
 approval evidence. Do not move cards to Done/Blocked or release claims using an
 unavailable GitHub API. Report the local saved reason and what remains in flight.
 
+**Card halts (fork F12, keystone #808).** Lanes pass `--card <N>` on their reads and
+checks, on every backend:
+
+| Backend | Where the lane gets the rule |
+|---|---|
+| workflow (default) | `CARD_READS` in `super-board-wave.js`, in every lane and Classify prompt |
+| legacy `claude-p` | `lane_prompt` in `super-board-run.sh`; its card picker and run-start stranded sweep both skip a card-halted card |
+| Codex (`--codex`, usage fallback) | `super-board-lane.sh` (`super-board-codex-lane.sh` is its shim) |
+| standalone `/super-review` | merge-gate exit 77 (super-review → Merge protocol) |
+
+One copy of the rule: `super-board-github-read.py --card <N> --prompt` prints it and the
+two shell backends render that. The Workflow runtime cannot run a script, so the wave
+repeats the text; `tests/test_lane_prompts.py` fails if they drift. Pre-flight batches
+and the Codex grade router read without `--card`, so their failures stay board-wide.
+A lane read that fails for that card only (timeout, server error, bad
+query, incomplete evidence) writes `github-halt-card-<N>.json` beside the shared
+marker and exits **77**: that lane stops with no more GitHub calls for the card
+and reports `failed` with detail `card-halt: …`, and every other lane runs on.
+The merge gate exits 77 too for a PR whose `issue-<N>-` card has a marker, so
+incomplete lane evidence never merges. Auth, permission and rate-limit failures,
+`--halt`, and every `SB_GITHUB_READ_STRICT=1` script still halt the board (79).
+The planner leaves a card-halted card out of every list but `flag`
+(`cardHalt: true`, the saved reason). Comment there as a 🙋 block (leave the card
+in its column), fix the read, then `--resume --card <N>`: it rechecks that read
+and archives only that card's marker. Plain `--resume` never touches card markers.
+
 After fixing access or the invalid query, explicitly resume with the helper's
 `--resume`. It rechecks the failed read before clearing the marker and archives
 the original reason. Failed recovery leaves the pause intact. When the caller's
@@ -235,7 +261,8 @@ Repeat until a done condition or halt gate fires:
    cards to `Review` solely to review the changed head and post a fresh human request;
    clear their stale `needs-you:done` display labels. They have no approval to merge.
    Comment on flagged cards asking for their
-   `## Blocked by` line to be fixed, and return every stranded Building card to
+   `## Blocked by` line to be fixed (a `cardHalt` flag instead gets the 🙋 card-halt
+   comment from "Card halts" above, and stays in its column), and return every stranded Building card to
    `Ready` (below). Swept, resumed, approval-refresh and stranded cards are NOT in this pass's
    `cards`; they join the next wave.
 

@@ -216,6 +216,7 @@ top_card_in_column() {
   while IFS=$'\t' read -r issue item_id; do
     [ -n "$issue" ] || continue
     issue_locked "$issue" && continue
+    card_halted "$issue" && continue
     local issue_rc=0
     issue_is_open "$issue" || issue_rc=$?
     [ "$issue_rc" -le 1 ] || exit "$issue_rc"
@@ -268,6 +269,17 @@ issue_locked() {
   return 1
 }
 
+card_halted() {
+  # Returns 0, and logs the skip, if a lane read halted issue $1 alone (fork F12, exit 77).
+  # Every card loop skips it: the reaper frees its claim, so the picker would redispatch it
+  # into the same halt, and the run-start sweep would move it, unclaim it and comment.
+  local rc=0
+  python3 "$SB_GITHUB_READ" --check --card "$1" >/dev/null 2>&1 || rc=$?
+  [ "$rc" -eq 77 ] || return 1
+  log "skip #${1} — card-halt: fix its read, then super-board-github-read.py --resume --card ${1}" || true
+  return 0
+}
+
 lane_idle() {
   local pid="${1:-}"
   [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null
@@ -307,6 +319,21 @@ try_claim_assignee() {
   return 0
 }
 
+lane_prompt() {
+  # $1 = lane (build|qa|review); $2 = issue number; $3 = card JSON array for the skills check.
+  # Prints the worker prompt; an unknown lane prints nothing and returns 1. The card-scope
+  # rule (fork F13) comes from the read helper, the copy every lane backend renders.
+  local lane="$1" issue="$2" card="$3" prompt scope
+  case "$lane" in
+    build)  prompt="Run super-build on issue #${issue} for super-board run. Read .claude/skills/super-board/references/run.md → Builder lifecycle. Config: ${CONFIG_PATH}." ;;
+    qa)     prompt="Run super-qa on issue #${issue} for super-board run. Read .claude/skills/super-board/references/run.md → Tester lifecycle. Config: ${CONFIG_PATH}." ;;
+    review) prompt="Run super-review on issue #${issue} for super-board run. Read .claude/skills/super-board/references/run.md → Reviewer lifecycle. Config: ${CONFIG_PATH}." ;;
+    *) return 1 ;;
+  esac
+  scope=$(python3 "$SB_GITHUB_READ" --card "$issue" --prompt) || return 1
+  printf '%s\n' "First operation: run .claude/bin/super-board-skills-ready.py --root '$PWD' --host claude --cards - --lane '$lane' --hydrate with $card as stdin. Halt on exit 10 before worktree creation or lifecycle writes; preserve claims and approval evidence. Load resolved paths and only declared fallbacks; recheck conditionals with --require before activation. $scope $prompt"
+}
+
 dispatch_lane() {
   # $1 = lane (build|qa|review); $2 = issue number
   local lane="$1" issue="$2" prompt pid
@@ -333,16 +360,10 @@ dispatch_lane() {
     log "skills-readiness: halt before claim lane=${lane} issue=#${issue}; ${skills_report}"
     exit "$skills_rc"
   fi
+  prompt=$(lane_prompt "$lane" "$issue" "$card") || { log "no prompt for lane=${lane} issue=#${issue}"; return 1; }
   if ! try_claim_assignee "$issue"; then
     return 0
   fi
-  case "$lane" in
-    build)  prompt="Run super-build on issue #${issue} for super-board run. Read .claude/skills/super-board/references/run.md → Builder lifecycle. Config: ${CONFIG_PATH}." ;;
-    qa)     prompt="Run super-qa on issue #${issue} for super-board run. Read .claude/skills/super-board/references/run.md → Tester lifecycle. Config: ${CONFIG_PATH}." ;;
-    review) prompt="Run super-review on issue #${issue} for super-board run. Read .claude/skills/super-board/references/run.md → Reviewer lifecycle. Config: ${CONFIG_PATH}." ;;
-    *) log "unknown lane: $lane"; return 1 ;;
-  esac
-  prompt="First operation: run .claude/bin/super-board-skills-ready.py --root '$PWD' --host claude --cards - --lane '$lane' --hydrate with $card as stdin. Halt on exit 10 before worktree creation or lifecycle writes; preserve claims and approval evidence. Load resolved paths and only declared fallbacks; recheck conditionals with --require before activation. $prompt"
   # Worker output goes to a per-worker log, not /dev/null (issue #13). Redirect at the
   # `claude` invocation itself — no wrapping subshell, no `exec` — so the wire to the
   # file survives and `$!` names the worker process rather than a bash stub.
@@ -529,15 +550,16 @@ cleanup_stale_worktrees() {
 
 reclaim_stranded_building() {
   # Run start only (no worker of ours is alive yet — the orphan guard proved it).
-  # A card in Building with no live in-flight lock and no assignee but ours was
-  # stranded by a run that stopped mid-build. No lane selects from Building, so
-  # left alone it sits there forever and the run can never reach "all columns
-  # empty". Move it back to Ready and say so; the issue branch is kept, so the
-  # next Builder continues on it instead of starting over.
+  # A card in Building with no live in-flight lock, no card-halt marker and no
+  # assignee but ours was stranded by a run that stopped mid-build. No lane
+  # selects from Building, so left alone it sits there forever and the run can
+  # never reach "all columns empty". Move it back to Ready and say so; the issue
+  # branch is kept, so the next Builder continues on it instead of starting over.
   local issue item_id branch wt wt_branch
   while IFS=$'\t' read -r issue item_id; do
     [ -n "$issue" ] || continue
     issue_locked "$issue" && continue
+    card_halted "$issue" && continue
     branch=$(git ls-remote --heads origin "issue-${issue}-*" 2>/dev/null | head -1 | sed 's#.*refs/heads/##')
     wt=".claude/worktrees/issue-${issue}-build"
     if [ -d "$wt" ]; then

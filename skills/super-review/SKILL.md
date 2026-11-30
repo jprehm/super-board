@@ -357,6 +357,11 @@ two complete builds. In order, no shortcuts:
    leave the card in **Review** with a `[reviewer]` comment naming both shas.
    The gate owns the merge decision (config `merge_policy`, `migrations`):
    - **Exit 9 — verification-readiness.** Halt the run; preserve card, approval, claims, and worktree. Configure `verify_commands` with the owning project's real checks and restart explicitly. No bounce to Build, rebase retry, approval request, or bare merge.
+   - **Exit 77 — card-halt** (fork F12). A lane read for this card failed, so its evidence is
+     incomplete; nothing merged. Leave the card in its column, make no more GitHub calls for it,
+     preserve worktree, approval and claims, and report `failed` with detail `card-halt: …`. The
+     run goes on. The card waits until its read is fixed and
+     `super-board-github-read.py --resume --card <N>` clears its marker; the planner flags it until then.
    - **Exits 20–22 — CI-green gate** (fork F1; only when the config has `ci_required_checks`).
      **20** (CI failed) → `gh pr ready --undo <PR>`, then Review → Ready with `loop:ci-fix-N`,
      comment the failing checks (at `config.ci_fix_cap`, default 3 → Blocked 🙋). **21**

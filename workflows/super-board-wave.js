@@ -93,6 +93,19 @@ const READ_SHAPES = [
 ].join('\n')
 const READ_FAILURE = READ_SHAPES + '\n' + `Verification-readiness exit 9 means missing/unusable config.verify_commands: preserve card/worktree/approval/claims, report status=halted (preflight verdict=halted), stop dispatch, repair project configuration before explicit restart; no Build bounce or automatic retries. ` + `Required GitHub reads use .claude/bin/super-board-github-read.py: three total attempts, exit 79 means run halted. Check --check before any GitHub write, migration, or merge. On exit 79 preserve worktree/card/approval/claims, make no more GitHub calls, and report status=halted (preflight verdict=halted). Never retry a mutation. Config: ${input.configPath}.`
 
+// Fork F12 (keystone #808): a lane's reads name its card, so a lane-only read failure
+// (exit 77) stops that card and the wave goes on; the planner flags it next wave.
+// Classify has no failed status: it returns ok and the lane stops at its first --check.
+// The lane rule is CARD_SCOPE in super-board-github-read.py (--card <N> --prompt), which
+// the claude-p and Codex lanes print. This runtime cannot run it, so the text is repeated
+// here; tests/test_lane_prompts.py fails if the two drift (fork F13).
+const CARD_READS = (n, classify = false) => `Card scope: add --card ${n} (before --kind) to every super-board-github-read.py read and --check for this card. ` +
+  `Exit 77 (from the helper or the merge gate) means only card #${n} halted: make no more GitHub calls for it, preserve worktree/card/approval/claims, ` +
+  (classify
+    ? `and return status=ok with the label's kind (else feature) and complexity low (never halted); the run continues. `
+    : `and report status=failed with detail beginning "card-halt:" (never halted); the run continues. `) +
+  `Exit 79 still halts the run.`
+
 const CLASSIFY_SCHEMA = {
   type: 'object',
   properties: {
@@ -202,6 +215,7 @@ const SKILLS_CHECK = (cards, lane) => {
 const lanePrompt = (lane, card) => [
   SKILLS_CHECK([card], lane),
   READ_FAILURE,
+  CARD_READS(card.number),
   `Run ${LANE[lane].skill} on issue #${card.number} ("${card.title}") for a super-board workflow wave.`,
   `Read .claude/skills/super-board/references/run.md → "${LANE[lane].section}" lifecycle and follow it EXACTLY:`,
   `create your own worktree under .claude/worktrees/, work on the issue branch, post the required PR/issue comments,`,
@@ -354,7 +368,7 @@ const results = await pipeline(
     const labels = labelsOf(card)
     const typed = ['qa', 'bug', 'feature'].find((l) => labels.includes(l))
     const cls = await agent(
-      SKILLS_CHECK([card]) + '\n' + READ_FAILURE + '\n' + `Read GitHub issue #${card.number} ("${card.title}") — body (--kind issue) and all comments (--kind comments) — with the read shapes above. ` +
+      SKILLS_CHECK([card]) + '\n' + READ_FAILURE + '\n' + CARD_READS(card.number, true) + '\n' + `Read GitHub issue #${card.number} ("${card.title}") — body (--kind issue) and all comments (--kind comments) — with the read shapes above. ` +
       `Classify it: kind (feature|bug|qa) and complexity (low|medium|high) judged by the scope of change required. ` +
       (typed
         ? `Its label says "${typed}": return kind "${typed}" — the label routes the card, you never override it.`
