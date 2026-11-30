@@ -65,7 +65,7 @@ teardown
 setup
 mkdir -p "$LOCK"; echo $(( $(date +%s) - 60 )) > "$LOCK/at"
 OUT=$("$GATE" --config "$TMP/c.json" --pr 1 --lock-timeout 6 2>&1 || true)
-echo "$OUT" | grep -q "reaping" && fail "a 60s-old lock must survive an impatient waiter (floor is 1800s)"
+echo "$OUT" | grep -q "reaping" && fail "a 60s-old lock must survive an impatient waiter (floor is 3600s)"
 echo "$OUT" | grep -q "could not take the merge lock" || fail "the impatient waiter should time out, got: $OUT"
 teardown
 
@@ -288,6 +288,38 @@ wait
 [ "$RC" -eq 0 ] || fail "a lock released while waiting should be taken and merged, got $RC"
 E=$(jq -r .message "$LOCK_STATE"/commit-lock* | sed -nE 's/.*epoch=([0-9]+).*/\1/p' | tail -1)
 [ -n "$E" ] && [ "$E" -ge $(( START + 4 )) ] || fail "lock epoch $E must be at acquisition (>= $(( START + 4 )))"
+teardown
+
+# 9j — two gates started together on one host both merge when the holder's
+#      verify run is shorter than the wait (fork F15, keystone-api 2026-11-30:
+#      a 30-minute Browser suite outlasted the old 1800s wait, so every queued
+#      gate exited 4). The wait comes from merge_gate.lock_timeout_s; no flag.
+head_setup
+jq '.verify_commands = ["sleep 8"] | .merge_gate = {lock_timeout_s: 30}' "$TMP/c.json" > "$TMP/f.json" && mv "$TMP/f.json" "$TMP/c.json"
+both() {
+  RC1=0; RC2=0
+  STUB_OID="$SHA" SB_GITHUB_RETRY_DELAY=0 "$GATE" --config "$TMP/c.json" --pr 1 --expect-head "$SHA" >"$TMP/g1.out" 2>&1 & P1=$!
+  STUB_OID="$SHA" SB_GITHUB_RETRY_DELAY=0 "$GATE" --config "$TMP/c.json" --pr 1 --expect-head "$SHA" >"$TMP/g2.out" 2>&1 & P2=$!
+  wait "$P1" || RC1=$?; wait "$P2" || RC2=$?
+}
+both
+[ "$RC1" -eq 0 ] && [ "$RC2" -eq 0 ] || fail "both gates should merge within merge_gate.lock_timeout_s, got $RC1 and $RC2: $(cat "$TMP/g1.out" "$TMP/g2.out")"
+[ "$(grep -c '^pr merge' "$GH_LOG")" -eq 2 ] || fail "each gate must merge once, got: $(cat "$GH_LOG")"
+# The same pair with a wait shorter than the holder's verify run: one gives up with 4.
+jq '.merge_gate.lock_timeout_s = 3' "$TMP/c.json" > "$TMP/f.json" && mv "$TMP/f.json" "$TMP/c.json"
+both
+[ $(( RC1 + RC2 )) -eq 4 ] || fail "with a 3s wait one gate should exit 4 and one merge, got $RC1 and $RC2"
+teardown
+
+# 9k — a lock timeout that is not a positive whole number is a usage error (64).
+setup
+for bad in '0' '"soon"' '-5'; do
+  jq --argjson v "$bad" '.merge_gate = {lock_timeout_s: $v}' "$TMP/c.json" > "$TMP/b.json"
+  RC=0; "$GATE" --config "$TMP/b.json" --pr 1 >/dev/null 2>&1 || RC=$?
+  [ "$RC" -eq 64 ] || fail "merge_gate.lock_timeout_s=$bad should exit 64, got $RC"
+done
+RC=0; "$GATE" --config "$TMP/c.json" --pr 1 --lock-timeout abc >/dev/null 2>&1 || RC=$?
+[ "$RC" -eq 64 ] || fail "--lock-timeout abc should exit 64, got $RC"
 teardown
 
 # 9i — a token that cannot write refs halts the run (79, halt recorded); no merge.

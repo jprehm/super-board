@@ -48,7 +48,7 @@
 # Usage:
 #   super-board-merge-gate.sh --config <config.json> --pr <number>
 #                             [--expect-head <sha>] [--subject <title>] [--body-file <md>]
-#                             [--lock-timeout 1800] [--stale-after 5400] [--dry-run]
+#                             [--lock-timeout 3600] [--stale-after 10800] [--dry-run]
 #                             [--host <name>]
 #
 # `--expect-head` is the PR head commit the Reviewer actually reviewed and
@@ -67,6 +67,13 @@
 # two numbers: collapsing them means a caller that waits 20 minutes will reap a
 # lock legitimately held for 20 minutes by a slow verification run — which is
 # exactly the merge it was waiting politely for.
+#
+# The wait defaults to 3600s (fork F15). Set `merge_gate.lock_timeout_s` in the
+# config to change it for every gate on the board; `--lock-timeout` overrides
+# both. The wait must cover at least one whole gate run of the holder: the holder
+# runs every verify_commands entry inside the lock. A Browser suite takes 30
+# minutes or more, and on keystone-api on 2026-11-30 a 1800s wait timed out on
+# every queued gate (exit 4) in waves 1, 2 and 3. Stale-after stays 3x the wait.
 #
 # `--host <name>` (fork F10) is passed only in a multi-Host Board run (ADR-0004).
 # The local directory lock cannot be seen from another Host, so with it the
@@ -152,7 +159,7 @@ export SB_GITHUB_READ_STRICT=1
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 GITHUB_READ="$HERE/super-board-github-read.py"
 
-CONFIG=""; PR=""; LOCK_TIMEOUT=1800; STALE_AFTER=""; DRY=0; EXPECT_HEAD=""; SUBJECT=""; MSG_FILE=""; HOST=""
+CONFIG=""; PR=""; LOCK_TIMEOUT=""; STALE_AFTER=""; DRY=0; EXPECT_HEAD=""; SUBJECT=""; MSG_FILE=""; HOST=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --config)        CONFIG="$2"; shift 2 ;;
@@ -170,19 +177,23 @@ done
 [ -n "$CONFIG" ] && [ -e "$CONFIG" ] || { echo "config not found: ${CONFIG:-<unset>}" >&2; exit 66; }
 [ -n "$PR" ] || { echo "--pr <number> is required" >&2; exit 64; }
 [ -z "$MSG_FILE" ] || [ -r "$MSG_FILE" ] || { echo "--body-file not readable: $MSG_FILE" >&2; exit 66; }
+CONFIG_JSON=$(cat "$CONFIG")
+# The wait: --lock-timeout, else merge_gate.lock_timeout_s, else 3600s (fork F15).
+if [ -z "$LOCK_TIMEOUT" ]; then
+  LOCK_TIMEOUT=$(echo "$CONFIG_JSON" | jq -r '.merge_gate.lock_timeout_s // 3600')
+fi
+[[ "$LOCK_TIMEOUT" =~ ^[1-9][0-9]*$ ]] || { echo "lock timeout must be a positive whole number of seconds, got: $LOCK_TIMEOUT" >&2; exit 64; }
 # A lock is presumed abandoned only well past the point a caller stops waiting,
 # so a slow-but-alive merge is never stolen from. The floor matters as much as
 # the multiple: an impatient caller (say --lock-timeout 6 in a test) would
 # otherwise outlive 3x its own wait and reap a lock that was never abandoned.
-# Nothing this gate does legitimately exceeds half an hour, so half an hour is
-# the earliest anything may be presumed dead.
-STALE_FLOOR=1800
+# A gate with a Browser suite in verify_commands legitimately holds the lock for
+# 30 minutes or more, so nothing is presumed dead before an hour.
+STALE_FLOOR=3600
 if [ -z "$STALE_AFTER" ]; then
   STALE_AFTER=$(( LOCK_TIMEOUT * 3 ))
   [ "$STALE_AFTER" -lt "$STALE_FLOOR" ] && STALE_AFTER="$STALE_FLOOR"
 fi
-
-CONFIG_JSON=$(cat "$CONFIG")
 printf '%s\n' "$CONFIG_JSON" | python3 "$HERE/super-board-verification-ready.py" --config -
 BASE=$(echo "$CONFIG_JSON" | jq -r '.base_branch // "main"')
 REPO=$(echo "$CONFIG_JSON" | jq -r '.repo.remote // ""' | sed -E 's#^https?://github\.com/##; s#\.git$##')

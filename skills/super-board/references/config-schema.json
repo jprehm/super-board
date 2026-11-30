@@ -181,6 +181,14 @@
     "allow_auto_on_production": false
   },
 
+  // Merge gate timing (fork F15). Optional. `lock_timeout_s` is how long a gate
+  // waits for the merge lock (local, and the GitHub lock in a multi-Host run)
+  // before it gives up with exit 4. Default 3600. Set it above the longest whole
+  // gate run: the holder runs every verify_commands entry inside the lock, and a
+  // Browser suite alone can take 30 minutes. A lock is presumed abandoned at 3x
+  // this value, never before 3600s. `--lock-timeout` on the gate overrides it.
+  "merge_gate": { "lock_timeout_s": 3600 },
+
   // Database migrations at merge time (v2.6.0). A PR touching `globs` is a
   // migration PR. Inside the merge lock, after verify_commands pass, the gate
   // runs commands[env] for every env in allowed_envs, then merges. It exits 8
