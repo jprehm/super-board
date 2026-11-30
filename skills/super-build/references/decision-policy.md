@@ -32,7 +32,6 @@ column is the skill to invoke.
 | Break a spec into tracer-bullet tickets | `mattpocock-skills:to-tickets` |
 | Design a module interface / find deepening opportunities | `mattpocock-skills:codebase-design` |
 | Pin domain terminology or record an ADR | `mattpocock-skills:domain-modeling` |
-| Resolve an in-progress merge/rebase conflict | `mattpocock-skills:resolving-merge-conflicts` |
 | Prove a claim before calling work done | `verification-before-completion` |
 | Decide *which kind* of test a change needs | `testing-strategy` |
 | Write a unit or integration test (TS/JS) | `vitest` |
@@ -118,7 +117,6 @@ implement against the spec before you reach for design vocabulary.
   ladder, never by label. A `ux` ticket whose defect reproduces in a pure
   function gets a unit test.
 - `testing-strategy` — when the issue leaves coverage scope open.
-- `mattpocock-skills:resolving-merge-conflicts` — on an in-progress conflict.
 - `mattpocock-skills:domain-modeling` — when the change names a concept the
   domain glossary does not have.
 

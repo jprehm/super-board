@@ -31,11 +31,11 @@ REGISTRY = {
         'review': ['mattpocock-skills:code-review', 'mattpocock-skills:codebase-design']},
     'conditional': {
         'build': ['vitest', 'playwright-best-practices', 'testing-strategy',
-                  'mattpocock-skills:resolving-merge-conflicts', 'mattpocock-skills:domain-modeling'],
+                  'mattpocock-skills:domain-modeling'],
         'qa': ['mattpocock-skills:ask-matt', 'vitest', 'playwright-best-practices'], 'review': []},
     'optional': {'build': [], 'qa': ['security-audit'], 'review': ['ponytail:ponytail-review']},
     'aliases': {'mattpocock-skills': ['diagnosing-bugs', 'tdd', 'implement', 'codebase-design', 'code-review',
-                                   'resolving-merge-conflicts', 'domain-modeling', 'ask-matt', 'to-spec', 'to-tickets', 'implement-spec', 'improve-codebase-architecture'],
+                                   'domain-modeling', 'ask-matt', 'to-spec', 'to-tickets', 'implement-spec', 'improve-codebase-architecture'],
                 'ponytail': ['ponytail', 'ponytail-review']},
     'fallbacks': {'ponytail:ponytail': {'id': 'simplest-solution-first', 'source': POLICY + '#simplest-solution-first'},
                   'ponytail:ponytail-review': {'id': 'over-engineering-ladder', 'source': 'skills/super-review/SKILL.md#over-engineering'}},

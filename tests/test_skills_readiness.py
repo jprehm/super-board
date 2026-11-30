@@ -127,6 +127,17 @@ class Readiness(unittest.TestCase):
         self.card['body'] = 'Skills: nonexistent'
         self.run_cli(expected=10)
 
+    def test_merge_conflicts_need_no_dedicated_skill(self):
+        # mattpocock-skills dropped resolving-merge-conflicts; a loop:rebase pass must not ask for it.
+        self.full()
+        self.card.update(status='Ready', labels=['bug', 'loop:rebase'])
+        names = [e['name'] for e in self.run_cli()['entries']]
+        self.assertEqual([n for n in names if 'merge-conflicts' in n], [])
+        pack = [KIT / 'scripts/super-board-skills-ready.py',
+                *(KIT / 'skills' / skill for skill in ('super-board', 'super-build'))]
+        files = [f for p in pack for f in (p.rglob('*.md') if p.is_dir() else [p])]
+        self.assertEqual([str(f.relative_to(KIT)) for f in files if 'resolving-merge-conflicts' in f.read_text()], [])
+
     def test_bad_override_and_missing_body_are_input_errors(self):
         self.full()
         for body in ['Skills: tdd,', 'Skills: ../tdd', 'Skills: /tdd', 'Skills: tdd\nSkills: implement',
