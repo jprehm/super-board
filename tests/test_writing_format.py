@@ -27,7 +27,8 @@ SUBJECT = re.compile(
     r"[a-z0-9][a-z0-9._/-]*: \S"
 )
 COMMENT_HEADER = re.compile(
-    r"^\[(builder|qa|reviewer|collect|orchestrator)\] \[(blocker|issue|suggestion|nit|question|praise|report)\] \S"
+    r"^\[(builder|qa|reviewer|collect|orchestrator)\] (?:\[reviewer:gemini\] )?"
+    r"\[(blocker|issue|suggestion|nit|question|praise|report)\] \S"
 )
 TICKET_SECTIONS = ["Problem", "Context", "Fix", "Acceptance Criteria", "Risk", "Blocked by"]
 EVIDENCE_ROWS = [
@@ -160,6 +161,19 @@ def test_comment_header_regex():
     assert not COMMENT_HEADER.match("🔍 super-board · QA fail · v1")
     assert not COMMENT_HEADER.match("[QA] [report] ❌ failing")
     assert not COMMENT_HEADER.match("[qa] [fyi] ❌ failing")
+    # A Gemini finding (Adversarial reviewer) adds the source label after the owner.
+    assert COMMENT_HEADER.match("[builder] [reviewer:gemini] [blocker] add() subtracts — calc.py:2")
+    assert COMMENT_HEADER.match("[reviewer] [reviewer:gemini] [blocker] add() subtracts — disputed: calc.py:2")
+    assert not COMMENT_HEADER.match("[builder] [reviewer:gpt] [blocker] add() subtracts")
+    assert not COMMENT_HEADER.match("[reviewer:gemini] [blocker] add() subtracts")
+    assert not COMMENT_HEADER.match("[builder] [reviewer:gemini] add() subtracts")
+
+
+def test_gemini_source_label_example_matches_the_header():
+    examples = re.findall(r"`(\[builder\] \[reviewer:gemini\] [^`]+)`", STANDARD)
+    assert examples, "writing-standard.md lost its [reviewer:gemini] example"
+    for example in examples:
+        assert COMMENT_HEADER.match(example), example
 
 
 def test_comment_examples_follow_the_header():
