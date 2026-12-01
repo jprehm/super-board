@@ -520,6 +520,12 @@ JSON (exit 6, 64, 66, 77, 79) → keep the previous `super-review:adversarial` l
   A dispute never clears the finding or the status; only a later Gemini pass or a human does.
 - Non-blocking (Nit, Deepening, Over-engineering) → report rows, never a bounce.
 
+**Deviations from the spec** (#42), on purpose:
+- Story 13 asks for every Gemini finding as a line thread. Non-blocking ones (Nit, Over-engineering,
+  Deepening) are report rows instead: an open nit thread would bounce the card at Gate 1.
+- With `backend: t3`, read-only rests on the task's instruction and plan mode only; T3 has no
+  tool-less runtime like agy's strict mode. Accepted risk.
+
 **Never set the `super-review/adversarial` status yourself**. `--from-result` only with `backend: t3`,
 and only with the T3 child's own answer (the runner refuses it under `agy-cli`, exit 64: a
 hand-made clean payload would clear it). The only

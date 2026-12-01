@@ -114,6 +114,11 @@ class ReviewerActsOnTheAdversarialReview(unittest.TestCase):
         self.assertNotIn("the gate's own 🙋 request counts", self.step)
         self.assertIn('merge-policy', self.step)
 
+    def test_deviations_from_the_spec_are_written_down(self):
+        self.assertIn('Deviations from the spec', self.step)
+        self.assertRegex(self.step, r'(?i)story 13.*Gate 1')
+        self.assertRegex(self.step, r'(?i)backend: t3.*plan mode.*accepted risk')
+
     def test_only_the_human_override_sets_the_status(self):
         self.assertIn('--human-override', self.step)
         self.assertIn('"human override"', self.step)
