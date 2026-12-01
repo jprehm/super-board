@@ -23,6 +23,9 @@ export const meta = {
 //     the Host running this Board run. 'multi' = this run owns only cards
 //     labelled host:<name>; 'takeover' = single-Host run that also owns unlabelled
 //     cards. Absent = no Host, prompts unchanged.
+//   adversarialReviewer: true | false (optional, fork F16) — the config's
+//     adversarial_reviewer.enabled. true adds the Adversarial step (Gemini) to the
+//     Review lane prompt; absent or false = prompts unchanged. A JSON boolean only.
 //   cardsFile: '/abs/path/cards.json' (optional) — the same hydrated `cards` as a
 //     JSON array. Lanes pipe it into the skills check with a fixed jq command
 //     instead of retyping the card JSON. Absent = JSON pasted into the prompt.
@@ -74,6 +77,12 @@ const cardsFile = input.cardsFile ? String(input.cardsFile) : ''
 if (cardsFile && !/^\/[A-Za-z0-9._\/-]+\.json$/.test(cardsFile)) {
   throw new Error(`super-board-wave: cardsFile "${input.cardsFile}" must be an absolute .json path (letters, digits, . _ - /)`)
 }
+// Fork F16: this runtime cannot read the config, so the orchestrator passes
+// adversarial_reviewer.enabled. A string "false" is truthy in JS: booleans only.
+if (input.adversarialReviewer !== undefined && typeof input.adversarialReviewer !== 'boolean') {
+  throw new Error(`super-board-wave: adversarialReviewer must be true or false (the config's adversarial_reviewer.enabled), got ${JSON.stringify(input.adversarialReviewer)}`)
+}
+const adversarialReviewer = input.adversarialReviewer === true
 if (input.tier && !['low', 'medium', 'high'].includes(input.tier)) {
   throw new Error(`super-board-wave: unknown tier "${input.tier}" — use low | medium | high`)
 }
@@ -105,6 +114,12 @@ const CARD_READS = (n, classify = false) => `Card scope: add --card ${n} (before
     ? `and return status=ok with the label's kind (else feature) and complexity low (never halted); the run continues. `
     : `and report status=failed with detail beginning "card-halt:" (never halted); the run continues. `) +
   `Exit 79 still halts the run.`
+
+// Fork F16 (ADR-0005): the Review lane's Adversarial step. The one copy is LANE_RULE in
+// super-board-adversarial-review.py (--prompt), which the claude-p and Codex lanes print.
+// This runtime cannot run it, so the text is repeated here word for word;
+// tests/test_lane_prompts.py fails if the two drift (the F13 pattern).
+const ADVERSARIAL_STEP = `Adversarial reviewer (Gemini; not the Truth-check), on (adversarial_reviewer.enabled): follow super-review → "Adversarial reviewer (Gemini)". Every Review round, start python3 .claude/bin/super-board-adversarial-review.py --config <config> --pr <PR> --head <head sha you review> --card <N> --prior <prior_report body file> in the background alongside your own review, and wait for it before you route, report or exit. It sees its own earlier findings (the report's super-review:adversarial line) and never your current findings. Exit 0 clean, 10 blocking, 11 failed open (report ⚠️ "Adversarial review skipped — Claude reviewed alone"), 12 status write failed (run it once more, else Blocked 🙋), 6 head moved (review the new head), 77/79 card-halt/run-halt as above. Post each new Gemini finding as a line thread "<owner> [reviewer:gemini] <label>", give it its own R-id with source gemini G<n> in the report, and route an undisputed blocking one like your own ([builder] → Ready, [qa] → QA). Dispute one only with file:line proof: mark it disputed and send the card to Blocked 🙋 needs-you (when nothing undisputed blocks); a dispute never clears it. Never set the super-review/adversarial status yourself, and never with --from-result; the only exception is --human-override, which sets success "human override" after a trusted human done on this head. Exit 23 = no passing Adversarial review on this head: run the Adversarial step on the pinned head, route its findings, re-run the gate once; the card stays in Review.`
 
 const CLASSIFY_SCHEMA = {
   type: 'object',
@@ -171,8 +186,8 @@ const REVIEW_MEMORY = [
   `Class every finding Gap / Bug / Verification miss / Scope drift / Over-engineering, and list what you verified correct.`,
   // Simplest-solution pass (super-review step 3): Should fix at most, never a bounce on its own.
   `Run ponytail:ponytail-review on the merge-base diff (inline ladder if the plugin is absent); Over-engineering never blocks merge alone.`,
-  // Truth-check brief is fixed (super-review → Adversarial mode); a hand-written one once made over-building blocking.
-  `Truth-check sub-agents get the fixed brief from super-review → "Adversarial mode", verbatim. After collecting, reclass any Over-engineering Blocker to Should fix; it never decides merge or bounce.`,
+  // Truth-check brief is fixed (super-review → Truth-check); a hand-written one once made over-building blocking.
+  `Truth-check sub-agents get the fixed brief from super-review → "Truth-check", verbatim. After collecting, reclass any Over-engineering Blocker to Should fix; it never decides merge or bounce.`,
   // Merge policy + migrations live in the gate (run.md → Merge protocol step 5).
   // Fork F10: multi-Host runs (host / hostMode from fork F9) add the GitHub merge lock.
   ...(input.hostMode === 'multi' && host
@@ -182,8 +197,8 @@ const REVIEW_MEMORY = [
   `Exit 8 = 🙋 needs you (migration for a DB the robot may not touch, failed migrate, declared human step): Blocked with the 🙋 template, exact commands from its needs-you lines, label needs-you.`,
   // Fork F1 (run.md → "CI-green gate"): only when the config has ci_required_checks.
   `CI gate (config ci_required_checks): Exit 20 = CI failed: gh pr ready --undo, label loop:ci-fix-N, Review → Ready (Blocked 🙋 at ci_fix_cap). Exit 21 = CI pending (including a required check that has not reported): stay in Review, end the report with "pinned head: <sha>" and "ci-pending since <time>"; if prior_report has both and the head is unchanged, only re-run the gate (no new review); Blocked 🙋 past ci_pending_timeout_min. Exit 22 = CI cannot start: Blocked 🙋.`,
-  // Fork F16 (ADR-0005): only when the config has adversarial_reviewer.enabled.
-  `Exit 23 = no passing Adversarial review on this head: run the Adversarial step on the pinned head, route its findings, re-run the gate; the card stays in Review. Never set the super-review/adversarial status yourself, except to success "human override" after a verified human done on this head.`,
+  // Fork F16 (ADR-0005): only when the orchestrator passes adversarialReviewer: true.
+  ...(adversarialReviewer ? [ADVERSARIAL_STEP] : []),
 ]
 
 // GitHub budget (rate-limit-etiquette.md → "Price list"). Measured 2026-10-04: a

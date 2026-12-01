@@ -2,7 +2,9 @@
 """Adversarial review runner (fork F16, ADR-0005): Gemini reviews one pinned PR head, read-only.
 
     super-board-adversarial-review.py --config <file> --pr <N> --head <40-hex sha>
-        [--prior <findings.json>] [--card <N>] [--from-result <payload.json>] [--no-status]
+        [--prior <findings.json | report.md>] [--card <N>] [--from-result <payload.json>] [--no-status]
+    super-board-adversarial-review.py --config <file> --pr <N> --head <40-hex sha> --human-override [--card <N>]
+    super-board-adversarial-review.py --prompt
 
 It collects the review context itself, read-only (PR metadata and body, the linked issues
 and their acceptance criteria, the diff of the expected head, the earlier Adversarial
@@ -39,11 +41,25 @@ on its own (super-review), or an earlier blocking finding re-checked as "not fix
 payload (e.g. a T3 child task's answer) through the same check, status and output.
 --no-status computes everything but sets no status (smoke checks).
 
+Between rounds (fork F16, #44): the output's "report_line" is one hidden HTML-comment line
+(`<!-- super-review:adversarial {...} -->`, `>` escaped as \\u003e) that the Reviewer puts in its
+report comment. The next round passes that report body as --prior; a report without the line
+is a first round. A failed-open round's line keeps the earlier findings.
+
+--human-override (#44) is the only way the Reviewer sets this status itself: it reads the newest
+trusted 🙋 approval-request pinned to this exact head with super-board-approval.py (no scope, so
+the gate's own request counts too) and, only after an unedited trusted human `done` on it, sets
+success "human override — @<login> …". No agy call, no findings input. Refused (13), it
+prints the `approval-request:` marker for this head that the Reviewer's 🙋 dispute block carries.
+
+--prompt prints LANE_RULE, the Review lane's Adversarial step, for the lane backends.
+
 Exit codes:
   0   clean: status success, nothing blocking (Nit, Deepening, Over-engineering only is clean)
   10  blocking: status failure, a Blocker or Should-fix finding
   11  failed open: status success, "agy unavailable — Claude reviewed alone"
   12  the verdict stands but the status write failed (the merge gate will refuse)
+  13  --human-override refused: no trusted human `done` on a request for this head (no status)
   6   the PR head is not --head (moved): no review, no status
   64  usage, bad config value, or a malformed GitHub read
   66  a named file (config, --prior, --from-result) is missing or unreadable
@@ -66,10 +82,17 @@ import tempfile
 _reader_spec = importlib.util.spec_from_file_location("github_read", Path(__file__).with_name("super-board-github-read.py"))
 github_read = importlib.util.module_from_spec(_reader_spec)
 _reader_spec.loader.exec_module(github_read)
+_approval_spec = importlib.util.spec_from_file_location("approval", Path(__file__).with_name("super-board-approval.py"))
+approval = importlib.util.module_from_spec(_approval_spec)
+_approval_spec.loader.exec_module(approval)
 
-CLEAN, BLOCKING, FAILED_OPEN, STATUS_FAILED, HEAD_MOVED, USAGE, NO_INPUT = 0, 10, 11, 12, 6, 64, 66
+CLEAN, BLOCKING, FAILED_OPEN, STATUS_FAILED, OVERRIDE_REFUSED, HEAD_MOVED, USAGE, NO_INPUT = 0, 10, 11, 12, 13, 6, 64, 66
 CONTEXT = "super-review/adversarial"
 FAIL_OPEN = "agy unavailable — Claude reviewed alone"
+# The report comment carries this round's Gemini findings on one hidden line, so the next round
+# (on any Host, after the worktree is gone) passes the report as --prior.
+REPORT_LINE = "<!-- super-review:adversarial "
+DISPUTE_PLAN = {"needs_you": ["Adversarial review dispute: a human done on this head overrides it"]}
 LEVELS = {"low": "Low", "medium": "Medium", "high": "High", "xhigh": "XHigh"}
 DEFAULTS = {"model": "Gemini 4 Neon", "thought_level": "high", "timeout": "20m"}
 CLASSES = ["Gap", "Bug", "Verification miss", "Scope drift", "Over-engineering"]
@@ -97,6 +120,28 @@ SCHEMA = {
                            "claim": {"type": "string"}, "evidence": {"type": "string"}}}},
     },
 }
+
+# The Review lane's Adversarial step (fork F16), one copy (the F13 pattern): the legacy claude-p runner
+# and the Codex lane print it with --prompt when adversarial_reviewer.enabled is true. The Workflow
+# runtime cannot run a script, so super-board-wave.js ADVERSARIAL_STEP repeats it word for word;
+# tests/test_lane_prompts.py fails if the two drift.
+LANE_RULE = (
+    'Adversarial reviewer (Gemini; not the Truth-check), on (adversarial_reviewer.enabled): follow super-review → '
+    '"Adversarial reviewer (Gemini)". Every Review round, start python3 .claude/bin/super-board-adversarial-review.py '
+    '--config <config> --pr <PR> --head <head sha you review> --card <N> --prior <prior_report body file> in the '
+    'background alongside your own review, and wait for it before you route, report or exit. It sees its own earlier '
+    'findings (the report\'s super-review:adversarial line) and never your current findings. Exit 0 clean, 10 blocking, '
+    '11 failed open (report ⚠️ "Adversarial review skipped — Claude reviewed alone"), 12 status write failed (run it '
+    'once more, else Blocked 🙋), 6 head moved (review the new head), 77/79 card-halt/run-halt as above. '
+    'Post each new Gemini finding as a line thread "<owner> [reviewer:gemini] <label>", give it its own R-id with '
+    'source gemini G<n> in the report, and route an undisputed blocking one like your own ([builder] → Ready, '
+    '[qa] → QA). Dispute one only with file:line proof: mark it disputed and send the card to Blocked 🙋 needs-you '
+    '(when nothing undisputed blocks); a dispute never clears it. '
+    'Never set the super-review/adversarial status yourself, and never with --from-result; the only exception is '
+    '--human-override, which sets success "human override" after a trusted human done on this head. '
+    'Exit 23 = no passing Adversarial review on this head: run the Adversarial step on the pinned head, route its '
+    'findings, re-run the gate once; the card stays in Review.'
+)
 
 PROMPT = """You are the Adversarial reviewer for one pull request: an independent second reviewer \
 next to a Claude Reviewer whose findings you do not see. You are read-only and you have NO tools. \
@@ -228,16 +273,67 @@ def load_prior(path):
     if not path:
         return []
     try:
-        value = json.loads(Path(path).read_text())
+        text = Path(path).read_text()
     except OSError as error:
         raise FileNotFoundError(f"--prior {path}: {error}")
-    except ValueError as error:
-        raise Usage(f"--prior {path} is not JSON: {error}")
+    try:
+        value = json.loads(text)
+    except ValueError:
+        value = from_report(text)
     findings = value.get("findings") if isinstance(value, dict) else value
     if not isinstance(findings, list) or not all(isinstance(f, dict) and isinstance(f.get("id"), str) and f["id"]
                                                  for f in findings):
         raise Usage("--prior must be a findings list (or this runner's output) where every finding has an id")
     return findings
+
+
+def report_line(findings, head):
+    """One HTML-comment line for the report. JSON has `>` only inside strings, so \\u003e escaping it
+    keeps `-->` (and `--!>`) out of the line while json.loads still reads the text back unchanged."""
+    data = json.dumps({"head": head, "findings": findings}, ensure_ascii=False, separators=(",", ":"))
+    return REPORT_LINE + data.replace(">", "\\u003e") + " -->"
+
+
+def from_report(text):
+    """The findings on a report comment's last super-review:adversarial line; none → first round."""
+    lines = [line.strip() for line in text.splitlines() if line.strip().startswith(REPORT_LINE)]
+    if not lines:
+        return []
+    body = lines[-1][len(REPORT_LINE):]
+    if not body.endswith(" -->"):
+        raise Usage("--prior: the report's super-review:adversarial line is cut short")
+    try:
+        return json.loads(body[:-4]).get("findings")
+    except (ValueError, AttributeError) as error:
+        raise Usage(f"--prior: the report's super-review:adversarial line is not JSON: {error}")
+
+
+def human_override(repo, pr, head, card):
+    """(exit code, output) for --human-override: success "human override" only after a trusted human
+    `done` on the newest 🙋 request pinned to this exact head (super-board-approval.py, no scope:
+    any trusted request for this head, so the gate's own 🙋 request and `done` count too)."""
+    try:
+        verdict = approval.GitHub(repo).check(pr, head)
+    except approval.github_read.ReadHalted:
+        raise github_read.ReadHalted("GitHub evidence for the human override is unavailable")
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
+        verdict = {"approved": False, "why": "approval evidence could not be verified"}
+    out = {"verdict": "override-refused", "pr": pr, "head": head, "reason": verdict.get("why", ""),
+           "approver": verdict.get("approver", ""), "status": {"context": CONTEXT, "set": False}}
+    if verdict.get("headChanged"):
+        print(f"head-moved: PR #{pr} head is no longer {head}; review the new head", file=sys.stderr)
+        return HEAD_MOVED, None
+    if not verdict.get("approved"):
+        # The marker the Reviewer's 🙋 dispute block carries, pinned to this head: the planner then
+        # sees the human's `done` and this check accepts it.
+        out["approval_request"] = approval.marker(approval.request_for(repo, pr, head, approval.scope_for(DISPUTE_PLAN)))
+        return OVERRIDE_REFUSED, out
+    github_read.check_halt(card)
+    description = f"human override — @{verdict['approver']} commented done on this head"[:140]
+    written = set_status(repo, head, "success", description)
+    out.update(verdict="human-override", reason=verdict["why"],
+               status={"context": CONTEXT, "state": "success", "description": description, "set": written})
+    return (CLEAN if written else STATUS_FAILED), out
 
 
 def gather(repo, pr, head, card):
@@ -382,21 +478,37 @@ def verdict_of(payload, reason, prior):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--config", required=True)
-    parser.add_argument("--pr", type=int, required=True)
-    parser.add_argument("--head", required=True, help="the 40-hex head SHA under review; the status goes on it")
+    parser.add_argument("--prompt", action="store_true", help="print the Review lane rule for this step and exit")
+    parser.add_argument("--config")
+    parser.add_argument("--pr", type=int)
+    parser.add_argument("--head", help="the 40-hex head SHA under review; the status goes on it")
     parser.add_argument("--prior", help="earlier Adversarial findings: a JSON list, or this runner's last output")
     parser.add_argument("--card", type=int, help="the card's issue, passed to super-board-github-read.py")
     parser.add_argument("--from-result", help="a bare schema payload to judge instead of calling agy (T3 backend)")
     parser.add_argument("--no-status", action="store_true", help="set no commit status")
+    parser.add_argument("--human-override", action="store_true",
+                        help="set success \"human override\" only after a trusted human done on this head")
     parser.error = lambda message: (print(f"usage error: {message}", file=sys.stderr), sys.exit(USAGE))
     args = parser.parse_args()
+    if args.prompt:
+        print(LANE_RULE)
+        return CLEAN
+    for flag in ("config", "pr", "head"):
+        if getattr(args, flag) is None:
+            parser.error(f"--{flag} is required")
     try:
         if not SHA.fullmatch(args.head):
             raise Usage("--head must be a full 40-character lowercase SHA")
         if args.pr < 1:
             raise Usage("--pr must be a positive PR number")
         repo, block = load_settings(args.config)
+        if args.human_override:
+            if args.prior or args.from_result or args.no_status:
+                raise Usage("--human-override takes no findings and always sets the status")
+            code, out = human_override(repo, args.pr, args.head, args.card)
+            if out is not None:
+                print(json.dumps(out, indent=1, ensure_ascii=False))
+            return code
         prior = load_prior(args.prior)
         if args.from_result:
             try:
@@ -431,6 +543,8 @@ def main():
         print(f"[github-read] {error}", file=sys.stderr)
         return USAGE
     outcome = verdict_of(payload, reason, prior)
+    # A failed-open round learned nothing new: keep the earlier findings for the next round.
+    kept = prior if outcome["verdict"] == "failed-open" else outcome["findings"]
     written = False if args.no_status else set_status(repo, args.head, outcome["state"], outcome["description"])
     print(json.dumps({"verdict": outcome["verdict"], "pr": args.pr, "head": args.head,
                       "model": model_label(block), "source": "result" if args.from_result else "agy",
@@ -438,7 +552,8 @@ def main():
                       "status": {"context": CONTEXT, "state": outcome["state"],
                                  "description": outcome["description"], "set": written},
                       "findings": outcome["findings"], "rechecks": outcome["rechecks"],
-                      "hypotheses": outcome["hypotheses"]}, indent=1))
+                      "hypotheses": outcome["hypotheses"],
+                      "report_line": report_line(kept, args.head)}, indent=1, ensure_ascii=False))
     if not args.no_status and not written:
         return STATUS_FAILED
     return {"clean": CLEAN, "blocking": BLOCKING, "failed-open": FAILED_OPEN}[outcome["verdict"]]

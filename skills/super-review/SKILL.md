@@ -148,15 +148,24 @@ Did: <scope reviewed · base · verification command + result>
 ✅ Done: <prior findings fixed, hypotheses that held — each with file:line or command>
 ❌ Not done: <open findings by id, or what you could not verify and why>   (omit when nothing)
 Next: <builder | qa | @<operator> | none>
+⚠️ Adversarial review skipped — Claude reviewed alone   (only when the Adversarial reviewer failed open, exit 11)
 
-| ID | Owner | Class | Where | Finding | Status |
-|---|---|---|---|---|---|
-| R1 | builder | Bug | `src/cart.py:12` | <finding> | ✅ fixed |
-| R2 | builder | Bug | `src/cart.py:31` | <finding> | ❌ not fixed |
-| R3 | qa | Verification miss | `tests/test_cart.py:8` | <finding> · blocker | open |
-| R4 | builder | Over-engineering | `src/fmt.py:1` | <what it builds> → <smaller thing> · should fix, never blocks alone | open |
+| ID | Owner | Source | Class | Where | Finding | Status |
+|---|---|---|---|---|---|---|
+| R1 | builder | reviewer | Bug | `src/cart.py:12` | <finding> | ✅ fixed |
+| R2 | builder | reviewer | Bug | `src/cart.py:31` | <finding> | ❌ not fixed |
+| R3 | qa | reviewer | Verification miss | `tests/test_cart.py:8` | <finding> · blocker | open |
+| R4 | builder | reviewer | Over-engineering | `src/fmt.py:1` | <what it builds> → <smaller thing> · should fix, never blocks alone | open |
+| R5 | builder | gemini G1 | Bug | `src/cart.py:40` | <Gemini's claim> · blocker | open |
+| R6 | @<operator> | gemini G2 | Gap | `src/cart.py:7` | <Gemini's claim> · should fix | disputed: <file:line proof> |
+
+<!-- super-review:adversarial {...} -->
 ```
 
+- Source: `reviewer` (yours, ponytail's or the Truth-check's) or `gemini G<n>` (the Adversarial
+  reviewer's finding id; it keeps its R-id while Gemini keeps its G-id). The last line is the
+  runner's `report_line`, copied verbatim, only when the Adversarial reviewer is on; see
+  "Adversarial reviewer (Gemini)". Without it, leave the Source column out.
 - Owner: `builder` (Super Build) · `qa` (Super QA) · `ui` (UI ticket; a human runs
   `/ui-refine-loop`) · `@<operator>` (human gate).
 - Mark `blocker` or `should fix` in the Finding cell. Over-engineering is always `should fix`.
@@ -314,6 +323,9 @@ See `.claude/skills/super-board/references/run.md` → Reviewer. Summary of the 
    - `[qa]` open → comment, move card Review → QA.
    - Both open → bounce to whichever is older.
    - Clean up worktree, exit.
+2b. **Adversarial reviewer (Gemini)** — only when `adversarial_reviewer.enabled`: start the
+   runner in the background now, before you read anything else, and wait for it before any
+   route, report or exit below. See "Adversarial reviewer (Gemini)".
 3. Read PR + spot-check Tester evidence + read CLAUDE.md / AGENTS.md.
    Check the Risk block against the diff: is the Door right (one-way: DROP, rename, data rewrite, public API, sent email) and the Blast radius honest? Fix it with `super-board-pr-body.sh --block risk`; a one-way door is never 🟢.
    **3b. Prior-report check** — load `prior_report` (see "Review remembers"); if present, round 1 checks each prior finding; any `not fixed` → re-open its thread, bounce by prefix, post the report, exit.
@@ -327,7 +339,7 @@ See `.claude/skills/super-board/references/run.md` → Reviewer. Summary of the 
      rerun the same scenario/config and pinned versions into new review evidence,
      check hashes/revisions and performance AC budgets. Never infer a speed win
      from exit 0 or an inconclusive result. Runtime checks supplement local tests.
-6. **Adversarial mode** (per `config.truth_gate` — `off` / `non-trivial` / `always`, default `non-trivial`): see section below.
+6. **Truth-check** (adversarial mode, per `config.truth_gate` — `off` / `non-trivial` / `always`, default `non-trivial`): see section below.
 7. Decide per finding. First apply the Over-engineering rule to every finding collected —
    yours, `ponytail:ponytail-review`'s and the truth-check sub-agents': Over-engineering is
    Should fix, never Blocker, and never on its own a reason to bounce or block. Then:
@@ -336,8 +348,11 @@ See `.claude/skills/super-board/references/run.md` → Reviewer. Summary of the 
    - **Over-engineering only** (from `ponytail:ponytail-review`, see super-review step 3) → list it in the report, open no thread, and carry on to the merge decision; it never bounces a card alone. When the card bounces for another finding anyway, open a `[builder]` thread for each Over-engineering finding too, so the rebuild trims it.
    - **Code-side new finding** → new `[builder]`-prefixed thread, move card Review → Ready (`loop:rebuild-N`).
    - **Test-side new finding** → new `[qa]`-prefixed thread, move card Review → QA (`loop:rebuild-N`).
+   - **Gemini findings** (Adversarial reviewer on) → undisputed blocking ones route exactly as
+     the two lines above; disputed ones go to 🙋 only when nothing undisputed blocks. See
+     "Adversarial reviewer (Gemini)" → Route.
    - **Blocker finding (destructive schema, contract, money, auth, live-DB migration) or rebuild cap hit** → full §4 Block template, move card Review → Blocked. A *clean* PR that merely touches money, auth or schema is not a finding: run the merge protocol, and the gate's `merge_policy` hands it to a human (exit 7 → 🙋 Blocked).
-8. Write the Reviewer report (marker `<!-- super-review:report -->`, ids on every finding) — edit the existing report comment in place, post a new one only on the first review. It is the next re-review's `prior_report`.
+8. Write the Reviewer report (marker `<!-- super-review:report -->`, ids on every finding; Gemini rows, the ⚠️ fail-open line and the `report_line` when the Adversarial reviewer is on) — edit the existing report comment in place, post a new one only on the first review. It is the next re-review's `prior_report`.
 9. Clean up worktree.
 
 ### Merge protocol — Done means merged
@@ -375,9 +390,10 @@ two complete builds. In order, no shortcuts:
      passing Adversarial review on this head: run the Adversarial step. Stdout has one
      `adversarial-missing:` / `adversarial-pending:` / `adversarial-failed:` line. Nothing
      merged; the card stays in Review. Run the Adversarial step on the pinned head (it sets
-     the `super-review/adversarial` status), route its findings, then re-run the gate. Never
-     set that status yourself, except to success "human override" after a verified human
-     `done` on this head.
+     the `super-review/adversarial` status), route its findings, then re-run the gate once
+     this round (a second exit 23 → stay in Review and report it). Never set that status
+     yourself, except with the runner's `--human-override` (success "human override" after a
+     verified human `done` on this head).
    - **Exit 7 — a human merges.** `merge_policy` matched (money / auth / schema label,
      path or added-line keyword; a diff over `auto_max_lines`, default 400 — "big PR — please
      review"; `default: "human"`). `schema` means destructive only (DROP / TRUNCATE / RENAME);
@@ -417,13 +433,80 @@ without a confirmed merge makes a runaway look like a healthy run.
 
 ### Prefix discipline
 - Every new review thread Reviewer writes MUST start with its owner lane — `[builder]`, `[qa]`, or `[reviewer]` — then a label: `[blocker]`, `[issue]`, `[suggestion]`, `[nit]`, `[question]`, `[praise]` (writing-standard.md § 4). Older PRs may carry `[QA]` / `[review]`; read them as `[qa]` / `[reviewer]`.
+- A Gemini finding (Adversarial reviewer, fork F16) adds the source label `[reviewer:gemini]` between the owner and the label: `[builder] [reviewer:gemini] [blocker] …`. It is a source, not an owner: the owner prefix still routes it. A disputed one is owned by `[reviewer]` (`[reviewer] [reviewer:gemini] [blocker] … disputed: <proof>`), so Gate 1 never bounces it.
 - Unprefixed **top-level** human PR comments → treat as 🧑 Block reason. Move card Review → Blocked with the full §4 template.
 - Inline human review-thread replies → context only, no Block.
 
-### `super-truth` is folded into super-review
-The standalone `super-truth` skill is removed (spec §10 item 8.9). The adversarial pattern is now built in — see next section.
+## Adversarial reviewer (Gemini)
 
-## Adversarial mode (folded from super-truth)
+Fork F16, ADR-0005; only when the config has `adversarial_reviewer.enabled: true`. A second
+model (Gemini, through `agy`) reviews the same pinned head, read-only, and its blocking
+findings stop the merge: the gate (exit 23) needs a `super-review/adversarial` success on the
+head. Gemini never writes to GitHub; you post, route and merge. It is not the Truth-check.
+
+**Start** (lifecycle step 2b, every review round after Gate 1; not on a gate-only re-ask after
+exit 21, 7 or 8 on an unchanged head). Save `prior_report`'s body to a file (empty file when there
+is none) and start, in the background, alongside your own review:
+
+```bash
+python3 .claude/bin/super-board-adversarial-review.py --config <cfg> --pr <PR> \
+  --head <head sha you review> --card <N> --prior <prior_report body file> > adversarial.json
+```
+
+`--prior` is the report comment because its `<!-- super-review:adversarial … -->` line (the
+runner's last `report_line`) holds Gemini's own findings from the last round; a report without
+one is a first round. Pass it never your current findings: Gemini's opinion stays independent. Wait for
+it before any route, report or exit, including a step 3b bounce.
+
+**Exit codes** (`adversarial.json` has the findings, G-ids, `rechecks` and `report_line`):
+- **0** clean · **10** blocking — post and route below.
+- **11** failed open (agy down, timed out, bad output) — it set success itself; you review
+  alone. Put `⚠️ Adversarial review skipped — Claude reviewed alone` in the report; the
+  `report_line` keeps the earlier findings for the next round.
+- **12** the status write failed — run it once more; still 12 → Blocked 🙋 (the gate would
+  refuse anyway). Never write the status by hand.
+- **6** head moved — your evidence is void too; leave the card in Review (as gate exit 6).
+- **77** / **79** card-halt / run-halt — the read-halt rules above, no status set.
+- **64** / **66** bad config or input — Blocked 🙋 quoting stderr; do not re-run the gate.
+
+**Post.** For each new G-id: a line thread on `file:line`, `<owner> [reviewer:gemini] <label>
+<claim> — <evidence>` (e.g. `[builder] [reviewer:gemini] [blocker] add() subtracts — calc.py:2`), owner `[builder]` (code) or `[qa]` (tests or evidence), the label from
+its severity (`[blocker]` Blocker/Should-fix, `[nit]`, `[suggestion]` Deepening). `line` 0, or a
+line GitHub rejects → a top-level PR comment with the same prefix and the path. A G-id Gemini
+re-reports keeps its thread: re-open it if it was resolved. Add each to the report as its own
+R-id, Source `gemini G<n>`, and copy `report_line` as the report's last line.
+
+**Route.** Gemini's blocking findings (`"blocking": true`) count like your own:
+- Undisputed → exactly your own routing: `[builder]` → Ready, `[qa]` → QA (`loop:rebuild-N`).
+  Any undisputed blocking finding from either source bounces before any dispute counts.
+- Disputed → only with file:line proof that the claim is false. Mark the row
+  `disputed: <proof>`, post the thread as `[reviewer] [reviewer:gemini] …`, and when nothing
+  undisputed blocks, send the card to Blocked 🙋 needs-you (block-template.md, label
+  `needs-you`). The block carries the `approval_request` line that `--human-override` (below)
+  prints when it refuses, so the planner sees the human's `done`.
+  A dispute never clears the finding or the status; only a later Gemini pass or a human does.
+- Non-blocking (Nit, Deepening, Over-engineering) → report rows, never a bounce.
+
+**Never set the `super-review/adversarial` status yourself**, and never pass `--from-result`
+under the default `agy-cli` backend (a hand-made clean payload would clear it). The only
+exception is the human override: when the only blocking items left are disputed Gemini
+findings, run, after this round's runner has exited,
+
+```bash
+python3 .claude/bin/super-board-adversarial-review.py --config <cfg> --pr <PR> --head <sha> --card <N> --human-override
+```
+
+It checks, in code, for an unedited trusted human `done` on the newest 🙋 `approval-request:`
+pinned to this exact head (super-board-approval.py; the gate's own 🙋 request counts), and only
+then sets success "human override" (description `human override — @<login> commented done on this head`). **0** → run the merge protocol (rows stay
+`disputed`, add `overridden by @<login>`). **13** → no such `done`: the 🙋 dispute block above,
+carrying the output's `approval_request` line.
+**6 / 77 / 79** as above.
+
+### `super-truth` is folded into super-review
+The standalone `super-truth` skill is removed (spec §10 item 8.9). The adversarial pattern is now built in as the Truth-check — see next section. It is not the Adversarial reviewer (Gemini, fork F16), which is a second model, not sub-agents.
+
+## Truth-check (adversarial mode, folded from super-truth)
 
 Activated per `config.truth_gate`:
 - `off` — never adversarial.

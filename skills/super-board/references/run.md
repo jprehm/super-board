@@ -228,7 +228,7 @@ so a merge never needs `redcheck`.
 
 ## PR review-comment threads — prefix + resolution protocol
 
-Reviewer findings use **line-level review comments** (resolvable threads). Each finding MUST start with the lane that owns the fix — `[builder]`, `[qa]` or `[reviewer]` — then a label (`[blocker]`, `[issue]`, `[suggestion]`, `[nit]`, `[question]`, `[praise]`; writing-standard.md § 4). Read `[QA]` and `[review]` on older PRs as `[qa]` and `[reviewer]`. [PR author notes](pr-author-notes.md) have their own format; read all replies before treating a thread as explanation only.
+Reviewer findings use **line-level review comments** (resolvable threads). Each finding MUST start with the lane that owns the fix — `[builder]`, `[qa]` or `[reviewer]` — then a label (`[blocker]`, `[issue]`, `[suggestion]`, `[nit]`, `[question]`, `[praise]`; writing-standard.md § 4). Read `[QA]` and `[review]` on older PRs as `[qa]` and `[reviewer]`. A Gemini finding (Adversarial reviewer, fork F16) puts the source label `[reviewer:gemini]` between owner and label (`[builder] [reviewer:gemini] [blocker] …`); the owner prefix still routes it, and a disputed one is owned by `[reviewer]` (super-review → "Adversarial reviewer (Gemini)"). [PR author notes](pr-author-notes.md) have their own format; read all replies before treating a thread as explanation only.
 
 Examples:
 
@@ -395,6 +395,7 @@ If a screenshot file is >5MB, downscale to ≤1920px wide before committing; Git
    - `[qa]` open → comment, move card Review → QA.
    - Both open → bounce to whichever is older; the other gets picked up later.
    - Clean up worktree, exit.
+2b. **Adversarial reviewer (Gemini, fork F16)** — only when `adversarial_reviewer.enabled`: start `.claude/bin/super-board-adversarial-review.py` in the background now (its `--prior` is `prior_report`'s body, never your current findings) and wait for it before any route, report or exit below. Post its findings as `[reviewer:gemini]` threads, add them to the report with Source `gemini G<n>`, route undisputed blocking ones like your own in step 7, send disputed ones to 🙋 needs-you, and never set the `super-review/adversarial` status yourself except with `--human-override`. Full step: super-review → "Adversarial reviewer (Gemini)".
 3. Read the issue ACs and the raw diff (code + test files) FIRST and write 2–4 hypotheses of your own — what must hold, where it would break. Only then read the PR description, the `[builder] [report]` comment and Tester's handoff, and check each claim like a hypothesis. Spot-check Tester's evidence (one screenshot at least), read CLAUDE.md / AGENTS.md.
 3b. **Prior-report check (review remembers — added 2.5.0).** Load the last Reviewer report on this PR as `prior_report`. One call:
    ```
@@ -412,11 +413,11 @@ If a screenshot file is >5MB, downscale to ≤1920px wide before committing; Git
    - Re-run the test command Tester used (recorded in Tester's PR handoff comment as `Local tests:` line).
    - Tests green → continue to step 6.
    - Tests red → open new `[qa]`-prefixed PR thread quoting the failure output, move card Review → QA with `loop:rebuild-N`, exit. Tester wrote a broken suite; QA owns the fix.
-6. **Adversarial mode** (per `truth_gate`): when triggered, spawn 2 sub-agents in parallel:
+6. **Truth-check** (adversarial mode, per `truth_gate`): when triggered, spawn 2 sub-agents in parallel:
    - **Code-grounder** — verify cited file:line still exists and matches claims.
    - **Historian** — `git blame` the changed lines, check for ADRs / prior incidents.
    - **Budget cap (added 2026-05-22): each sub-agent ≤50 gh calls.** Prefer local `git blame` / `git log` over `gh api graphql`. If a sub-agent needs >50 calls to reach confidence, it returns `confidence: "insufficient_data"` and the Reviewer flags the card as 🛡 truth-check inconclusive instead of burning the shared quota. See `rate-limit-etiquette.md`.
-   - **Brief:** use the fixed sub-agent brief in super-review → "Adversarial mode" verbatim. Never write your own. It states that Over-engineering is Should fix, never Blocker on its own, and never lowers confidence.
+   - **Brief:** use the fixed sub-agent brief in super-review → "Truth-check" verbatim. Never write your own. It states that Over-engineering is Should fix, never Blocker on its own, and never lowers confidence.
    - Aggregate into a confidence score (0-100). Compare against `config.truth_threshold` (default 70).
    - **Below threshold** — Reviewer MUST NOT approve. Open a `[reviewer]`-prefixed PR thread quoting the lowest-confidence sub-agent finding, write the full Block template comment (see §4 Block/Skip), move card Review → Blocked with reason tag 🛡 truth-check failed (confidence X/100). The card stays Blocked until human review; the bot's "Why I cannot decide" line names the specific sub-agent finding it could not confirm.
    - **Above threshold** — continue to step 7.
@@ -531,8 +532,8 @@ on the base branch**.
      23 → no passing Adversarial review on this head: run the Adversarial step. Stdout has
           one `adversarial-missing:` / `adversarial-pending:` / `adversarial-failed:` line.
           Leave the card in **Review**, run the Adversarial step on $HEAD (it sets the
-          `super-review/adversarial` status), route its findings, re-run the gate. Never set
-          the status yourself, except to success "human override" after a verified human
+          `super-review/adversarial` status), route its findings (step 2b), re-run the gate once this round. Never set
+          the status yourself, except with the runner's `--human-override` (success "human override") after a verified human
           `done` on this head.
    → do NOT leave a card in Review on exit 2, 3, 5, 7 or 8. A card left in Review is
      re-picked next tick and re-reviewed forever, which is the re-dispatch waste

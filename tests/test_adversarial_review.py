@@ -42,6 +42,14 @@ if args[:1] == ['api'] and '/statuses/' in ' '.join(args):
     with open(os.path.join(d, 'statuses.jsonl'), 'a') as log:
         log.write(json.dumps({'path': path, **fields}) + '\n')
     print('{}'); sys.exit(0)
+if args[:1] == ['api'] and 'graphql' in args:
+    sys.stdout.write(read('approval-pr')); sys.exit(0)
+if args[:1] == ['api'] and args[-1].endswith('/permission'):
+    print(json.dumps({'permission': 'admin'})); sys.exit(0)
+if args[:1] == ['api'] and '/comments' in args[-1]:
+    number = args[-1].split('/issues/')[1].split('/')[0]
+    path = os.path.join(d, 'comments-' + number)
+    sys.stdout.write(read('comments-' + number) if os.path.exists(path) else '[[]]'); sys.exit(0)
 if args[:2] == ['pr', 'diff']:
     sys.stdout.write(read('diff')); sys.exit(0)
 if args[:2] == ['pr', 'view'] and '--json' in args:
@@ -72,7 +80,7 @@ def payload(findings=(), rechecks=()):
                        'findings': list(findings)})
 
 
-class RunnerTest(unittest.TestCase):
+class RunnerBase(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -116,7 +124,7 @@ class RunnerTest(unittest.TestCase):
         with open(path) as stream:
             return [json.loads(line) for line in stream if line.strip()]
 
-    def run_runner(self, *extra, agy_mode='success', agy_payload=None, prior=None, env=None, head=SHA):
+    def run_runner(self, *extra, agy_mode='success', agy_payload=None, prior=None, env=None, head=SHA, prior_text=None):
         config_path = os.path.join(self.dir, 'config.json')
         with open(config_path, 'w') as stream:
             json.dump(self.config, stream)
@@ -125,6 +133,11 @@ class RunnerTest(unittest.TestCase):
             prior_path = os.path.join(self.dir, 'prior.json')
             with open(prior_path, 'w') as stream:
                 json.dump(prior, stream)
+            command += ['--prior', prior_path]
+        if prior_text is not None:
+            prior_path = os.path.join(self.dir, 'prior_report.md')
+            with open(prior_path, 'w') as stream:
+                stream.write(prior_text)
             command += ['--prior', prior_path]
         environment = {'PATH': f'{self.bin}:/usr/bin:/bin', 'HOME': self.dir,
                        'SB_AGY_TEST_LOG': os.path.join(self.bin, 'agy-calls.jsonl'),
@@ -160,6 +173,9 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(self.out['verdict'], 'failed-open')
         self.assertTrue(self.out['reason'])
         self.assertEqual(self.out['findings'], [])
+
+
+class RunnerTest(RunnerBase):
 
     # --- verdicts from a real agy call -------------------------------------------------
 
@@ -396,6 +412,145 @@ class RunnerTest(unittest.TestCase):
         self.write('meta', json.dumps({**meta, 'closingIssuesReferences': []}))
         self.assertEqual(self.run_runner(agy_payload=payload()), CLEAN, self.stderr)
         self.assertIn('no linked issue', json.loads(self.lines('agy-calls.jsonl')[0]['stdin'])['message']['content'])
+
+    # --- the report line: Gemini's findings kept between rounds in the report comment -----
+
+    def test_report_line_round_trips_as_the_next_rounds_prior(self):
+        tricky = dict(finding('Bug', 'Blocker'), evidence='`x --> y` and --!> and <!-- z -->')
+        self.assertEqual(self.run_runner(agy_payload=payload([tricky])), BLOCKING, self.stderr)
+        line = self.out['report_line']
+        self.assertTrue(line.startswith('<!-- super-review:adversarial ') and line.endswith(' -->'), line)
+        self.assertNotIn('>', line[:-3])
+        self.assertNotIn('\n', line)
+        report = ('<!-- super-review:report -->\n[reviewer] [report] ❌ bounced · round 1\n\n'
+                  '| ID | Owner | Source | Class | Where | Finding | Status |\n' + line + '\n')
+        os.remove(os.path.join(self.bin, 'statuses.jsonl'))
+        os.remove(os.path.join(self.bin, 'agy-calls.jsonl'))
+        code = self.run_runner(prior_text=report, agy_payload=payload(
+            [finding('Gap', 'Nit')], [{'id': 'G1', 'verdict': 'fixed', 'evidence': 'calc.py:2 a + b'}]))
+        self.assertEqual(code, CLEAN, self.stderr)
+        sent = json.loads(self.lines('agy-calls.jsonl')[0]['stdin'])['message']['content']
+        self.assertIn('`x --> y` and --!> and <!-- z -->', sent)
+        self.assertEqual([f['id'] for f in self.out['findings']], ['G2'])
+
+    def test_a_report_without_the_line_is_a_first_round(self):
+        code = self.run_runner(prior_text='<!-- super-review:report -->\nno Adversarial review yet\n',
+                               agy_payload=payload([finding('Gap', 'Nit')]))
+        self.assertEqual(code, CLEAN, self.stderr)
+        self.assertIn('(none: first round)', json.loads(self.lines('agy-calls.jsonl')[0]['stdin'])['message']['content'])
+        self.assertEqual(self.out['findings'][0]['id'], 'G1')
+
+    def test_a_failed_open_round_keeps_the_earlier_findings_in_the_report_line(self):
+        prior = [{'id': 'G2', 'class': 'Bug', 'severity': 'Blocker', 'file': 'calc.py', 'line': 2,
+                  'claim': 'subtracts', 'evidence': 'a - b'}]
+        self.assert_failed_open(self.run_runner(prior=prior, agy_mode='exit'))
+        os.remove(os.path.join(self.bin, 'statuses.jsonl'))
+        code = self.run_runner(prior_text=self.out['report_line'], agy_payload=payload(
+            [], [{'id': 'G2', 'verdict': 'not fixed', 'evidence': 'still a - b'}]))
+        self.assertEqual(code, BLOCKING, self.stderr)
+        self.assertEqual(self.out['findings'][0]['id'], 'G2')
+
+
+REQUEST_SCOPE = 'c' * 64
+
+
+def gh_comment(number, body, second, login='owner', actor='User'):
+    at = f'2026-11-30T00:00:{second:02d}Z'
+    return {'id': number * 100 + second, 'body': body, 'created_at': at, 'updated_at': at,
+            'user': {'login': login, 'type': actor}}
+
+
+def request_block(head=SHA):
+    marker = json.dumps({'head': head, 'pr': 7, 'repo': 'acme/app', 'scope': REQUEST_SCOPE},
+                        sort_keys=True, separators=(',', ':'))
+    return ('Reason tag: 🙋 needs you — the Reviewer disputes G1\napproval-request: ' + marker)
+
+
+class HumanOverrideTest(RunnerBase):
+    """--human-override: the one way the Reviewer sets super-review/adversarial to success itself."""
+
+    OVERRIDDEN, REFUSED = 0, 13
+
+    def setUp(self):
+        super().setUp()
+        self.pr_head(SHA)
+
+    def pr_head(self, head):
+        self.write('approval-pr', json.dumps([{'data': {'repository': {'defaultBranchRef': {'name': 'main'},
+            'pullRequest': {'headRefOid': head, 'state': 'OPEN', 'baseRefName': 'main', 'body': '',
+                            'closingIssuesReferences': {'pageInfo': {'hasNextPage': False, 'endCursor': None},
+                                                        'nodes': []}}}}}]))
+
+    def comments(self, *comments):
+        self.write('comments-7', json.dumps([list(comments)]))
+
+    def override(self, *extra, **kwargs):
+        return self.run_runner('--human-override', *extra, **kwargs)
+
+    def test_a_trusted_done_on_this_head_sets_success_human_override(self):
+        self.comments(gh_comment(7, request_block(), 1), gh_comment(7, 'done', 2))
+        self.assertEqual(self.override(), self.OVERRIDDEN, self.stderr)
+        status = self.assert_status('success', 'human override')
+        self.assertTrue(status['description'].startswith('human override'))
+        self.assertEqual(self.out['verdict'], 'human-override')
+        self.assertEqual(self.out['approver'], 'owner')
+        self.assertEqual(self.lines('agy-calls.jsonl'), [], 'an override never calls agy')
+
+    def test_no_done_sets_nothing(self):
+        self.comments(gh_comment(7, request_block(), 1))
+        self.assertEqual(self.override(), self.REFUSED, self.stderr)
+        self.assertEqual(self.lines('statuses.jsonl'), [])
+        self.assertEqual(self.out['verdict'], 'override-refused')
+        self.assertIn('done', self.out['reason'])
+        # The 🙋 dispute block carries this marker, so the planner and this check can see the human's done.
+        marker = self.out['approval_request']
+        self.assertTrue(marker.startswith('approval-request: '))
+        request = json.loads(marker[len('approval-request: '):])
+        self.assertEqual((request['repo'], request['pr'], request['head']), ('acme/app', 7, SHA))
+        self.assertRegex(request['scope'], r'^[0-9a-f]{64}$')
+
+    def test_the_printed_request_and_a_done_make_an_override(self):
+        self.comments()
+        self.assertEqual(self.override(), self.REFUSED, self.stderr)
+        block = 'Reason tag: 🙋 needs you\n' + self.out['approval_request']
+        self.comments(gh_comment(7, block, 1), gh_comment(7, 'done', 2))
+        self.assertEqual(self.override(), self.OVERRIDDEN, self.stderr)
+        self.assert_status('success', 'human override')
+
+    def test_a_done_on_a_request_for_an_older_head_sets_nothing(self):
+        self.comments(gh_comment(7, request_block(OTHER), 1), gh_comment(7, 'done', 2))
+        self.assertEqual(self.override(), self.REFUSED, self.stderr)
+        self.assertEqual(self.lines('statuses.jsonl'), [])
+
+    def test_a_done_from_a_bot_or_without_a_request_sets_nothing(self):
+        for comments in ([gh_comment(7, request_block(), 1), gh_comment(7, 'done', 2, login='ci', actor='Bot')],
+                         [gh_comment(7, 'done', 2)]):
+            with self.subTest(comments=comments):
+                self.comments(*comments)
+                self.assertEqual(self.override(), self.REFUSED, self.stderr)
+                self.assertEqual(self.lines('statuses.jsonl'), [])
+
+    def test_a_moved_head_sets_nothing(self):
+        self.pr_head(OTHER)
+        self.comments(gh_comment(7, request_block(OTHER), 1), gh_comment(7, 'done', 2))
+        self.assertEqual(self.override(), HEAD_MOVED, self.stderr)
+        self.assertEqual(self.lines('statuses.jsonl'), [])
+
+    def test_a_halted_run_sets_nothing(self):
+        self.comments(gh_comment(7, request_block(), 1), gh_comment(7, 'done', 2))
+        with open(os.path.join(self.dir, 'github-halt.json'), 'w') as stream:
+            stream.write('{"reason": "test"}')
+        self.assertEqual(self.override(), 79, self.stderr)
+        self.assertEqual(self.lines('statuses.jsonl'), [])
+
+    def test_override_takes_no_findings_input(self):
+        self.comments(gh_comment(7, request_block(), 1), gh_comment(7, 'done', 2))
+        path = os.path.join(self.dir, 'result.json')
+        with open(path, 'w') as stream:
+            stream.write(payload())
+        self.assertEqual(self.override('--from-result', path), USAGE)
+        self.assertEqual(self.override(prior=[]), USAGE)
+        self.assertEqual(self.lines('statuses.jsonl'), [])
 
 
 if __name__ == '__main__':

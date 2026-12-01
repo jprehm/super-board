@@ -326,6 +326,11 @@ Repeat until a done condition or halt gate fires:
    Fork F7: `args` also takes `operator`, the claim login (the person who claimed this run).
    Fork F9: with `--host <name>`, `args` also takes `host: "<name>"` and `hostMode`: `"multi"`, or
    `"takeover"` with `--takeover`. Without `--host` leave both out.
+   Fork F16: `args` also takes `adversarialReviewer`, the config's `adversarial_reviewer.enabled`
+   as a JSON boolean (`jq '.adversarial_reviewer.enabled == true' <config>`). The workflow cannot
+   read the config, so this is how the Review lane prompt gets the Adversarial step; `true` adds
+   it, absent or `false` leaves it out, anything else is refused. The `claude-p` and Codex lanes
+   read the config themselves.
    Resolve it once at run start with `gh api user --jq .login`; lanes @-mention it where
    templates say `@<operator>`.
    `tier` is the run's model ladder: `'low'` when the user invoked

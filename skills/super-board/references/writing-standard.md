@@ -373,7 +373,8 @@ Local tests: npx playwright test e2e/upload-size.spec.ts
 
 **Review threads** (line-level, resolvable) start with the lane that owns the fix, then the
 label: `[builder] [blocker] uses new Date() — replace with clock.now()`. Owners: `builder`,
-`qa`, `reviewer`.
+`qa`, `reviewer`. A Gemini finding (Adversarial reviewer) adds the source label `[reviewer:gemini]`
+after the owner: `[builder] [reviewer:gemini] [blocker] add() subtracts — calc.py:2`.
 
 **Reviewer report** — ONE comment per PR, edited in place every round (find it by the
 `<!-- super-review:report -->` marker, PATCH it; post a new one only on the first round).

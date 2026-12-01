@@ -17,6 +17,10 @@ GATE = ROOT / 'scripts' / 'super-board-merge-gate.sh'
 SUPER_REVIEW = ROOT / 'skills' / 'super-review' / 'SKILL.md'
 RUN = ROOT / 'skills' / 'super-board' / 'references' / 'run.md'
 WAVE = ROOT / 'workflows' / 'super-board-wave.js'
+LANE = ROOT / 'scripts' / 'super-board-lane.sh'
+RUN_WORKFLOW = ROOT / 'skills' / 'super-board' / 'references' / 'run-workflow.md'
+WRITING = ROOT / 'skills' / 'super-board' / 'references' / 'writing-standard.md'
+RATE = ROOT / 'skills' / 'super-board' / 'references' / 'rate-limit-etiquette.md'
 ROUTE = 'run the Adversarial step'
 
 
@@ -61,6 +65,70 @@ class Exit23IsDocumented(unittest.TestCase):
 
     def test_wave_review_prompt_routes_23(self):
         self.assertRegex(WAVE.read_text(), r'Exit 23 = no passing Adversarial review on this head: ' + ROUTE)
+
+
+def section(text, heading):
+    start = text.index(heading)
+    end = text.find('\n## ', start + len(heading))
+    return text[start:end if end != -1 else None]
+
+
+class ReviewerActsOnTheAdversarialReview(unittest.TestCase):
+    """#44: the super-review skill owns running the runner, posting, routing and the override."""
+
+    def setUp(self):
+        self.skill = SUPER_REVIEW.read_text()
+        self.step = flat(section(self.skill, '## Adversarial reviewer (Gemini)'))
+
+    def test_the_lane_rule_points_at_a_section_that_exists(self):
+        self.assertIn('## Adversarial reviewer (Gemini)', self.skill)
+        self.assertIn('super-review → "Adversarial reviewer (Gemini)"', WAVE.read_text())
+
+    def test_step_runs_the_runner_in_the_background_with_geminis_own_prior(self):
+        for words in ('.claude/bin/super-board-adversarial-review.py', 'background', '--prior',
+                      'super-review:adversarial', 'report_line', 'never your current findings'):
+            with self.subTest(words=words):
+                self.assertIn(words, self.step)
+
+    def test_step_posts_labelled_threads_and_report_rows_with_their_source(self):
+        self.assertIn('[builder] [reviewer:gemini] [blocker]', self.step)
+        self.assertIn('gemini G', self.step)
+        self.assertIn('| ID | Owner | Source |', flat(self.skill))
+        self.assertIn('⚠️ Adversarial review skipped — Claude reviewed alone', self.skill)
+
+    def test_step_routes_undisputed_like_own_and_disputed_to_needs_you(self):
+        self.assertIn('`[builder]` → Ready', self.step)
+        self.assertIn('`[qa]` → QA', self.step)
+        self.assertRegex(self.step, r'disputed.*🙋 needs-you')
+        self.assertIn('approval-request:', self.step)
+
+    def test_only_the_human_override_sets_the_status(self):
+        self.assertIn('--human-override', self.step)
+        self.assertIn('"human override"', self.step)
+        self.assertIn('Never set the `super-review/adversarial` status yourself', self.step)
+        self.assertIn('--from-result', self.step)
+
+    def test_runner_exits_are_routed(self):
+        for code in ('**0**', '**10**', '**11**', '**12**', '**13**', '**6**', '**77**', '**79**', '**64**'):
+            with self.subTest(code=code):
+                self.assertIn(code, self.step)
+
+    def test_prefix_rules_allow_the_gemini_label(self):
+        prefix = flat(section(self.skill, '### Prefix discipline'))
+        self.assertIn('[reviewer:gemini]', prefix)
+        self.assertIn('[reviewer:gemini]', flat(RUN.read_text()))
+        self.assertIn('[reviewer:gemini]', flat(WRITING.read_text()))
+
+    def test_workflow_launch_args_document_the_flag(self):
+        launch = flat(RUN_WORKFLOW.read_text())
+        self.assertIn('adversarialReviewer', launch)
+        self.assertIn('adversarial_reviewer.enabled', launch)
+
+    def test_truth_check_is_not_called_adversarial_mode(self):
+        self.assertIn('## Truth-check', self.skill)
+        for path in (SUPER_REVIEW, RUN, WAVE, LANE, RATE):
+            with self.subTest(path=path.name):
+                self.assertNotIn('Adversarial mode', path.read_text())
 
 
 if __name__ == '__main__':

@@ -74,7 +74,7 @@ The Worker self-check item "Card column move re-read and verified" previously re
 - If it returned non-zero, re-try once with `sb_gh_guard_check 200` first.
 - If still non-zero, write the halt comment and exit. Do not re-query the whole board.
 
-## 4. Adversarial mode — sub-agent gh-call cap
+## 4. Truth-check (adversarial mode) — sub-agent gh-call cap
 
 When `truth_gate` triggers adversarial mode, each sub-agent (Code-grounder, Historian) MUST stay within `SB_GH_GUARD_SUBAGENT_BUDGET` (default 50) gh calls. The Reviewer passes this budget to each sub-agent via prompt:
 
