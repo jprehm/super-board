@@ -135,6 +135,22 @@ class ReviewerActsOnTheAdversarialReview(unittest.TestCase):
         self.assertIn('adversarialReviewer', launch)
         self.assertIn('adversarial_reviewer.enabled', launch)
 
+    def test_t3_backend_runs_a_child_task_with_the_printed_request(self):
+        # #45: with backend t3 the Start step runs a T3 child, then --from-result, with the agy-cli fallback.
+        for words in ('`backend: t3`', 'delegate_task', 'antigravity', 'gemini-4-neon', 'thought_level',
+                      '--print-request', '--from-result', 'read-only', '.task',
+                      '⚠️ T3 tools unavailable — Adversarial review ran on agy-cli'):
+            with self.subTest(words=words):
+                self.assertIn(words, self.step)
+
+    def test_from_result_only_under_t3(self):
+        self.assertIn('`--from-result` only with `backend: t3`', self.step)
+
+    def test_workflow_launch_args_document_the_backend(self):
+        launch = flat(RUN_WORKFLOW.read_text())
+        self.assertIn('adversarialBackend', launch)
+        self.assertIn('adversarial_reviewer.backend', launch)
+
     def test_truth_check_is_not_called_adversarial_mode(self):
         self.assertIn('## Truth-check', self.skill)
         for path in (SUPER_REVIEW, RUN, WAVE, LANE, RATE):

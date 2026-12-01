@@ -329,7 +329,11 @@ Repeat until a done condition or halt gate fires:
    Fork F16: `args` also takes `adversarialReviewer`, the config's `adversarial_reviewer.enabled`
    as a JSON boolean (`jq '.adversarial_reviewer.enabled == true' <config>`). The workflow cannot
    read the config, so this is how the Review lane prompt gets the Adversarial step; `true` adds
-   it, absent or `false` leaves it out, anything else is refused. The `claude-p` and Codex lanes
+   it, absent or `false` leaves it out, anything else is refused. With it, pass
+   `adversarialBackend`, the config's `adversarial_reviewer.backend` (`jq -r '.adversarial_reviewer.backend // "agy-cli"' <config>`):
+   `"t3"` adds the T3 child-task step (the Reviewer runs Gemini as a T3 `delegate_task` child and
+   hands its answer to the runner's `--from-result`, falling back to agy-cli without T3 tools);
+   absent or `"agy-cli"` leaves it out; anything else is refused. The `claude-p` and Codex lanes
    read the config themselves.
    Resolve it once at run start with `gh api user --jq .login`; lanes @-mention it where
    templates say `@<operator>`.

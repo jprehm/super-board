@@ -440,7 +440,7 @@ without a confirmed merge makes a runaway look like a healthy run.
 ## Adversarial reviewer (Gemini)
 
 Fork F16, ADR-0005; only when the config has `adversarial_reviewer.enabled: true`. A second
-model (Gemini, through `agy`) reviews the same pinned head, read-only, and its blocking
+model (Gemini, through `agy`, or a T3 Code child task with `backend: t3`) reviews the same pinned head, read-only, and its blocking
 findings stop the merge: the gate (exit 23) needs a `super-review/adversarial` success on the
 head. Gemini never writes to GitHub; you post, route and merge. It is not the Truth-check.
 
@@ -453,6 +453,24 @@ alongside your own review:
 python3 .claude/bin/super-board-adversarial-review.py --config <cfg> --pr <PR> \
   --head <head sha you review> --card <N> --prior <prior_report body file> > adversarial.json
 ```
+
+**With `backend: t3`** (`adversarial_reviewer.backend`; #45), run the same review as a T3 Code
+child task, so it shows as its own thread. Same background start, same wait:
+
+1. `python3 .claude/bin/super-board-adversarial-review.py --config <cfg> --pr <PR> --head <sha> --card <N> --prior <file> --print-request > request.json`
+   prints the exact prompt and JSON schema the CLI sends agy, plus `provider`, `model`,
+   `thought_level` and `.task` (prompt + schema). No agy call, no status. Exit 6 = head moved.
+2. Start a T3 `delegate_task` child: provider `antigravity`, model `gemini-4-neon`,
+   `thought_level` from `request.json` (the config's `adversarial_reviewer.thought_level`),
+   read-only (no tools, no file writes, no GitHub), prompt = `jq -r .task request.json` verbatim.
+   Save its final answer to a file.
+3. `python3 .claude/bin/super-board-adversarial-review.py --config <cfg> --pr <PR> --head <sha> --card <N> --prior <file> --from-result <answer file> > adversarial.json`.
+   It re-reads the head (moved → 6, no status), checks the answer against the schema, sets the
+   status and prints the same JSON and `report_line` as the CLI path, with the same exits: no
+   answer, or one that is not JSON or misses the schema → 11 failed open.
+
+T3 tools (`delegate_task`) not available in this session → run the CLI command above instead and
+put `⚠️ T3 tools unavailable — Adversarial review ran on agy-cli` in the report.
 
 `--prior` is the report comment because its `<!-- super-review:adversarial … -->` line (the
 runner's last `report_line`) holds Gemini's own findings from the last round; a report without
@@ -493,8 +511,9 @@ JSON (exit 6, 64, 66, 77, 79) → keep the previous `super-review:adversarial` l
   A dispute never clears the finding or the status; only a later Gemini pass or a human does.
 - Non-blocking (Nit, Deepening, Over-engineering) → report rows, never a bounce.
 
-**Never set the `super-review/adversarial` status yourself**, and never pass `--from-result`
-under the default `agy-cli` backend (a hand-made clean payload would clear it). The only
+**Never set the `super-review/adversarial` status yourself**. `--from-result` only with `backend: t3`,
+and only with the T3 child's own answer (the runner refuses it under `agy-cli`, exit 64: a
+hand-made clean payload would clear it). The only
 exception is the human override: when the only blocking items left are disputed Gemini
 findings, run, after this round's runner has exited,
 

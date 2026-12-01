@@ -197,9 +197,11 @@ elif args.lane == 'review':
 Rerun the Tester's tests. When truth_gate triggers, apply super-review's fixed Truth-check brief inline in two distinct passes (code-grounder and historian); collect evidence and aggregate confidence against truth_threshold. Over-engineering is Should fix, never Blocker alone and never lowers confidence. Missing evidence fails closed.
 Merge ONLY through the unchanged .claude/bin/super-board-merge-gate.sh, pinning the exact head you reviewed at review pass using --expect-head "$HEAD" --config <config> --pr <N> --subject <title> --body-file <msg.md>. Never run bare gh pr merge or bypass the gate. Follow run.md Merge protocol and route every gate exit exactly: 2/5 rebase pass, 3 Blocked, 4 stay Review, 6 fresh review, 7/8 human gate with pinned approval-request; 9 verification-readiness means halt and preserve card/worktree/approval/claims until config repair and explicit restart, never a Build bounce or rebase retry. Respect human_approves_merge and merge_policy. Confirm MERGED <sha>, fetch base and prove merge-base --is-ancestor <sha> origin/<base> before closing issue or moving Done.
 '''
-    # Fork F16: the Adversarial step, one copy printed by the runner, only when the config turns it on.
+    # Fork F16: the Adversarial step, one copy printed by the runner, only when the config turns it on
+    # (plus the T3 child task when adversarial_reviewer.backend is "t3", #45).
     if (config.get('adversarial_reviewer') or {}).get('enabled') is True:
-        rule = subprocess.run([sys.executable, str(script_path.with_name('super-board-adversarial-review.py')), '--prompt'],
+        rule = subprocess.run([sys.executable, str(script_path.with_name('super-board-adversarial-review.py')), '--prompt',
+                               '--config', str(config_path)],
                               capture_output=True, text=True)
         if rule.returncode:
             fail(f'Adversarial step rule unavailable: {rule.stderr.strip()}')

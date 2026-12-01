@@ -363,7 +363,10 @@
   // commit status with state success on the pinned head, with or without
   // `ci_required_checks` (missing, pending, failed, or only on an older head →
   // gate exit 23). Off, the gate ignores that status. `backend`: "agy-cli"
-  // (default, the agy CLI) or "t3" (T3 Code). `model` default "Gemini 4 Neon".
+  // (default, the agy CLI) or "t3" (the Reviewer runs Gemini as a T3 Code
+  // delegate_task child, provider antigravity, model gemini-4-neon, and passes
+  // its answer to the runner's --from-result; falls back to agy-cli when T3
+  // tools are missing; launch arg adversarialBackend). `model` default "Gemini 4 Neon".
   // `thought_level`: "low" | "medium" | "high" (default) | "xhigh". `timeout`:
   // how long one Adversarial review may run, default "20m".
   // The runner is `scripts/super-board-adversarial-review.py` (exits 0 clean, 10

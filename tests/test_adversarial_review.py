@@ -58,7 +58,10 @@ if args[:2] == ['pr', 'view'] and '--json' in args:
         heads = read('heads').split()
         n = int(read('head-reads')) if os.path.exists(os.path.join(d, 'head-reads')) else 0
         open(os.path.join(d, 'head-reads'), 'w').write(str(n + 1))
-        print('issue-1-feature ' + heads[min(n, len(heads) - 1)]); sys.exit(0)
+        print('issue-1-feature ' + heads[min(n, len(heads) - 1)])
+        if os.path.exists(os.path.join(d, 'vanish-after-head')):
+            os.remove(os.path.abspath(__file__))
+        sys.exit(0)
     sys.stdout.write(read('meta')); sys.exit(0)
 if args[:2] == ['issue', 'view']:
     sys.stdout.write(read('issue-' + args[2])); sys.exit(0)
@@ -341,14 +344,20 @@ class RunnerTest(RunnerBase):
 
     # --- --from-result (T3 backend hands the payload in) ---------------------------------
 
-    def from_result(self, text, *extra):
-        path = os.path.join(self.dir, 'result.json')
-        with open(path, 'w') as stream:
-            stream.write(text)
-        os.remove(os.path.join(self.bin, 'agy'))
+    HEAD_READ = ['pr', 'view', '7', '--repo', 'acme/app', '--json', 'headRefName,headRefOid']
+
+    def from_result(self, text, *extra, backend='t3', path=None):
+        self.config['adversarial_reviewer']['backend'] = backend
+        if path is None:
+            path = os.path.join(self.dir, 'result.json')
+            with open(path, 'w') as stream:
+                stream.write(text)
+        if os.path.exists(os.path.join(self.bin, 'agy')):
+            os.remove(os.path.join(self.bin, 'agy'))
         code = self.run_runner('--from-result', path, *extra)
-        self.assertEqual([c for c in self.lines('gh-calls.jsonl') if c[:1] != ['api']], [],
-                         '--from-result must make no GitHub reads')
+        reads = [c for c in self.lines('gh-calls.jsonl') if c[:1] != ['api']]
+        self.assertTrue(all(c[:len(self.HEAD_READ)] == self.HEAD_READ for c in reads),
+                        f'--from-result reads only the PR head, got {reads}')
         return code
 
     def test_from_result_clean(self):
@@ -362,12 +371,86 @@ class RunnerTest(RunnerBase):
         self.assertEqual(self.out['findings'][0]['class'], 'Bug')
 
     def test_from_result_fail_open(self):
-        for text in ('not json', json.dumps({'findings': 'none'})):
+        for text in ('not json', json.dumps({'findings': 'none'}), '', '```json\n{"findings": [}\n```'):
             with self.subTest(text=text):
                 os.remove(os.path.join(self.bin, 'statuses.jsonl')) if self.lines('statuses.jsonl') else None
-                if not os.path.exists(os.path.join(self.bin, 'agy')):
-                    shutil.copy(FAKE_AGY, os.path.join(self.bin, 'agy'))
                 self.assert_failed_open(self.from_result(text))
+
+    def test_from_result_missing_file_fails_open(self):
+        self.assert_failed_open(self.from_result('', path=os.path.join(self.dir, 'never-written.json')))
+
+    def test_from_result_takes_a_fenced_json_answer(self):
+        text = 'Here is my review.\n```json\n' + payload([finding('Bug', 'Blocker')]) + '\n```\n'
+        self.assertEqual(self.from_result(text), BLOCKING, self.stderr)
+        self.assert_status('failure')
+
+    def test_from_result_is_refused_under_agy_cli(self):
+        for backend in ('agy-cli', None):
+            with self.subTest(backend=backend):
+                if backend is None:
+                    self.config['adversarial_reviewer'].pop('backend', None)
+                    code = self.run_runner('--from-result', os.path.join(self.dir, 'result.json'))
+                else:
+                    code = self.from_result(payload(), backend=backend)
+                self.assertEqual(code, USAGE, self.stderr)
+                self.assertIn('backend', self.stderr)
+                self.assertEqual(self.lines('statuses.jsonl'), [])
+
+    def test_from_result_head_moved_sets_no_status(self):
+        self.write('heads', OTHER)
+        self.assertEqual(self.from_result(payload()), HEAD_MOVED, self.stderr)
+        self.assertEqual(self.lines('statuses.jsonl'), [])
+        self.assertIn('head-moved', self.stderr)
+
+    def test_from_result_status_goes_on_the_expected_head(self):
+        self.assertEqual(self.from_result(payload()), CLEAN, self.stderr)
+        self.assert_status('success', sha=SHA)
+
+    def test_unknown_backend_is_a_usage_error(self):
+        self.config['adversarial_reviewer']['backend'] = 'gemini-web'
+        self.assertEqual(self.run_runner(agy_payload=payload()), USAGE)
+        self.assertEqual(self.lines('statuses.jsonl'), [])
+
+    # --- --print-request (the T3 child gets the CLI's prompt and schema) ------------------
+
+    def test_print_request_prints_the_cli_prompt_and_schema_without_agy_or_status(self):
+        self.config['adversarial_reviewer']['backend'] = 't3'
+        prior = [{'id': 'G1', 'class': 'Bug', 'severity': 'Blocker', 'file': 'calc.py', 'line': 2,
+                  'claim': 'earlier claim', 'evidence': 'x'}]
+        self.assertEqual(self.run_runner('--print-request', prior=prior), CLEAN, self.stderr)
+        self.assertEqual(self.lines('agy-calls.jsonl'), [], '--print-request must not call agy')
+        self.assertEqual(self.lines('statuses.jsonl'), [])
+        out = self.out
+        self.assertEqual(out['provider'], 'antigravity')
+        self.assertEqual(out['model'], 'gemini-4-neon')
+        self.assertEqual(out['thought_level'], 'high')
+        self.assertEqual(out['head'], SHA)
+        self.assertEqual(out['schema']['required'], ['hypotheses', 'rechecks', 'findings'])
+        self.assertEqual(out['schema']['properties']['findings']['items']['properties']['severity']['enum'],
+                         ['Blocker', 'Should-fix', 'Nit', 'Deepening'])
+        for part in ('return a - b', 'Add add()', 'add(a, b) returns the sum', 'earlier claim', 'You are the Adversarial reviewer'):
+            with self.subTest(part=part):
+                self.assertIn(part, out['prompt'])
+        # The child task text is the same prompt plus the schema, for a child with no schema parameter.
+        self.assertTrue(out['task'].startswith(out['prompt']))
+        self.assertIn(json.dumps(out['schema']), out['task'])
+
+    def test_print_request_matches_what_the_cli_sends_agy(self):
+        self.assertEqual(self.run_runner('--print-request'), CLEAN, self.stderr)
+        printed = self.out['prompt']
+        self.run_runner(agy_payload=payload())
+        sent = self.lines('agy-calls.jsonl')[-1]
+        self.assertEqual(json.loads(sent['stdin'])['message']['content'], printed)
+
+    def test_print_request_head_moved_prints_nothing(self):
+        self.write('heads', OTHER)
+        self.assertEqual(self.run_runner('--print-request'), HEAD_MOVED)
+        self.assertIsNone(self.out)
+        self.assertEqual(self.lines('statuses.jsonl'), [])
+
+    def test_print_request_takes_no_result_or_override(self):
+        self.assertEqual(self.run_runner('--print-request', '--human-override'), USAGE)
+        self.assertEqual(self.run_runner('--print-request', '--from-result', 'x.json'), USAGE)
 
     # --- edges ---------------------------------------------------------------------------
 
@@ -387,7 +470,9 @@ class RunnerTest(RunnerBase):
         path = os.path.join(self.dir, 'result.json')
         with open(path, 'w') as stream:
             stream.write(payload())
-        os.remove(os.path.join(self.bin, 'gh'))
+        self.config['adversarial_reviewer']['backend'] = 't3'
+        self.write('vanish-after-head', '')  # gh answers the head read, then is gone for the status write
+        self.install('gh', FAKE_GH.replace('#!/usr/bin/env python3', '#!' + sys.executable, 1))  # PATH has no python3
         self.assertEqual(self.run_runner('--from-result', path, env={'PATH': self.bin}), 12, self.stderr)
         self.assertEqual(self.out['verdict'], 'clean')
         self.assertFalse(self.out['status']['set'])
@@ -398,6 +483,7 @@ class RunnerTest(RunnerBase):
             stream.write(payload())
         with open(os.path.join(self.dir, 'github-halt.json'), 'w') as stream:
             stream.write('{"reason": "test"}')
+        self.config['adversarial_reviewer']['backend'] = 't3'
         self.assertEqual(self.run_runner('--from-result', path), 79)
         self.assertEqual(self.lines('statuses.jsonl'), [])
 

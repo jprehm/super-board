@@ -331,9 +331,10 @@ lane_prompt() {
     *) return 1 ;;
   esac
   scope=$(python3 "$SB_GITHUB_READ" --card "$issue" --prompt) || return 1
-  # Fork F16: the Review lane's Adversarial step, printed by the runner, only when the config turns it on.
+  # Fork F16: the Review lane's Adversarial step, printed by the runner, only when the config turns it on
+  # (with --config it adds the T3 child task when adversarial_reviewer.backend is "t3").
   if [ "$lane" = review ] && [ "$(jq -r '.adversarial_reviewer.enabled == true' "$CONFIG_PATH" 2>/dev/null)" = true ]; then
-    prompt="$prompt $(python3 "$(dirname "$SB_GITHUB_READ")/super-board-adversarial-review.py" --prompt)" || return 1
+    prompt="$prompt $(python3 "$(dirname "$SB_GITHUB_READ")/super-board-adversarial-review.py" --prompt --config "$CONFIG_PATH")" || return 1
   fi
   printf '%s\n' "First operation: run .claude/bin/super-board-skills-ready.py --root '$PWD' --host claude --cards - --lane '$lane' --hydrate with $card as stdin. Halt on exit 10 before worktree creation or lifecycle writes; preserve claims and approval evidence. Load resolved paths and only declared fallbacks; recheck conditionals with --require before activation. $scope $prompt"
 }

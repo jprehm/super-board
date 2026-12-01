@@ -2,9 +2,11 @@
 """Adversarial review runner (fork F16, ADR-0005): Gemini reviews one pinned PR head, read-only.
 
     super-board-adversarial-review.py --config <file> --pr <N> --head <40-hex sha>
-        [--prior <findings.json | report.md>] [--card <N>] [--from-result <payload.json>] [--no-status]
+        [--prior <findings.json | report.md>] [--card <N>] [--from-result <answer file>] [--no-status]
+    super-board-adversarial-review.py --config <file> --pr <N> --head <40-hex sha> --print-request
+        [--prior <findings.json | report.md>] [--card <N>]
     super-board-adversarial-review.py --config <file> --pr <N> --head <40-hex sha> --human-override [--card <N>]
-    super-board-adversarial-review.py --prompt
+    super-board-adversarial-review.py --prompt [--config <file>]
 
 It collects the review context itself, read-only (PR metadata and body, the linked issues
 and their acceptance criteria, the diff of the expected head, the earlier Adversarial
@@ -37,8 +39,16 @@ matching SCHEMA. Never a silent pass: the verdict, reason and description say so
 Blocking: a Blocker or Should-fix finding, except Over-engineering, which never blocks
 on its own (super-review), or an earlier blocking finding re-checked as "not fixed".
 
---from-result <file> skips the GitHub reads and the agy call: it takes a bare SCHEMA
-payload (e.g. a T3 child task's answer) through the same check, status and output.
+T3 backend (#45, `adversarial_reviewer.backend: "t3"`): the Reviewer runs the review as a T3
+Code child task instead of the agy CLI, so it can be watched as its own thread.
+--print-request gathers the same context and prints, as JSON, the exact prompt and SCHEMA the
+CLI path sends agy, the T3 provider/model/thought_level, and `task` (the prompt plus the schema,
+for a child with no schema parameter). No agy call, no status; head moved → 6.
+--from-result <file> takes the child's answer instead of calling agy, ONLY when the config's
+backend is "t3" (else 64: a hand-made clean payload must not clear the status under agy-cli).
+It skips the context reads but still re-reads the PR head (moved → 6, no status), then runs
+the same check, status and output as the CLI. The answer may be bare JSON or the last ```json
+fenced block in text; missing, empty, unparseable or off-schema → failed open (11), like agy.
 --no-status computes everything but sets no status (smoke checks).
 
 Between rounds (fork F16, #44): the output's "report_line" is one hidden HTML-comment line
@@ -52,7 +62,8 @@ the gate's own request counts too) and, only after an unedited trusted human `do
 success "human override — @<login> …". No agy call, no findings input. Refused (13), it
 prints the `approval-request:` marker for this head that the Reviewer's 🙋 dispute block carries.
 
---prompt prints LANE_RULE, the Review lane's Adversarial step, for the lane backends.
+--prompt prints LANE_RULE, the Review lane's Adversarial step, for the lane backends; with
+--config naming backend "t3" it adds T3_RULE (the T3 child task, with the agy-cli fallback).
 
 Exit codes:
   0   clean: status success, nothing blocking (Nit, Deepening, Over-engineering only is clean)
@@ -61,8 +72,8 @@ Exit codes:
   12  the verdict stands but the status write failed (the merge gate will refuse)
   13  --human-override refused: no trusted human `done` on a request for this head (no status)
   6   the PR head is not --head (moved): no review, no status
-  64  usage, bad config value, or a malformed GitHub read
-  66  a named file (config, --prior, --from-result) is missing or unreadable
+  64  usage, bad config value, --from-result without backend "t3", or a malformed GitHub read
+  66  a named file (config, --prior) is missing or unreadable
   77 / 79  card-halt / run-halt from super-board-github-read.py, on a read or found
            before the status write (no status set)
 Stdlib only.
@@ -94,7 +105,9 @@ FAIL_OPEN = "agy unavailable — Claude reviewed alone"
 REPORT_LINE = "<!-- super-review:adversarial "
 DISPUTE_PLAN = {"needs_you": ["Adversarial review dispute: a human done on this head overrides it"]}
 LEVELS = {"low": "Low", "medium": "Medium", "high": "High", "xhigh": "XHigh"}
-DEFAULTS = {"model": "Gemini 4 Neon", "thought_level": "high", "timeout": "20m"}
+DEFAULTS = {"backend": "agy-cli", "model": "Gemini 4 Neon", "thought_level": "high", "timeout": "20m"}
+BACKENDS = ("agy-cli", "t3")
+T3_PROVIDER = "antigravity"
 CLASSES = ["Gap", "Bug", "Verification miss", "Scope drift", "Over-engineering"]
 SEVERITIES = ["Blocker", "Should-fix", "Nit", "Deepening"]
 SHA = re.compile(r"[0-9a-f]{40}\Z")
@@ -137,10 +150,25 @@ LANE_RULE = (
     'source gemini G<n> in the report, and route an undisputed blocking one like your own ([builder] → Ready, '
     '[qa] → QA). Dispute one only with file:line proof: mark it disputed and send the card to Blocked 🙋 needs-you '
     '(when nothing undisputed blocks); a dispute never clears it. '
-    'Never set the super-review/adversarial status yourself, and never with --from-result; the only exception is '
+    'Never set the super-review/adversarial status yourself; only the runner sets it, and the only exception is '
     '--human-override, which sets success "human override" after a trusted human done on this head. '
     'Exit 23 = no passing Adversarial review on this head: run the Adversarial step on the pinned head, route its '
     'findings, re-run the gate once; the card stays in Review.'
+)
+
+# Added after LANE_RULE when adversarial_reviewer.backend is "t3" (#45). super-board-wave.js
+# ADVERSARIAL_T3_STEP repeats it word for word behind adversarialBackend: 't3'.
+T3_RULE = (
+    'Backend t3 (adversarial_reviewer.backend): run that review as a T3 Code child task, not the agy CLI. '
+    '(a) Run the runner with --print-request instead (same --config --pr --head --card --prior) > request.json; '
+    'exit 6 = head moved. (b) Start a T3 delegate_task child, read-only (no tools, no file writes, no GitHub), '
+    'provider antigravity, model gemini-4-neon, thought_level from request.json (adversarial_reviewer.thought_level), '
+    'whose prompt is request.json .task verbatim (the CLI prompt plus its JSON schema), and save its final answer '
+    'to a file. (c) Run the runner with --from-result <that file> and the same --config --pr --head --card --prior: '
+    'it re-checks the head, checks the answer against the schema, sets the status and prints the same JSON and '
+    'report_line, with the same exits (no answer, or one that is not JSON or misses the schema = 11 failed open). '
+    'If T3 tools (delegate_task) are not available, run the agy-cli command above instead and put '
+    '"⚠️ T3 tools unavailable — Adversarial review ran on agy-cli" in the report.'
 )
 
 PROMPT = """You are the Adversarial reviewer for one pull request: an independent second reviewer \
@@ -258,6 +286,8 @@ def load_settings(path):
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
         raise Usage("config repo.remote must name a GitHub repo (https://github.com/<owner>/<name>)")
     block = {**DEFAULTS, **(config.get("adversarial_reviewer") or {})}
+    if block["backend"] not in BACKENDS:
+        raise Usage(f"adversarial_reviewer.backend must be one of {', '.join(BACKENDS)}")
     if block["thought_level"] not in LEVELS:
         raise Usage(f"adversarial_reviewer.thought_level must be one of {', '.join(LEVELS)}")
     seconds(block["timeout"])
@@ -267,6 +297,53 @@ def load_settings(path):
 def model_label(block):
     # agy bakes the thought level into the model name (--effort is refused for Neon).
     return f"{block['model']} ({LEVELS[block['thought_level']]})"
+
+
+def t3_model(block):
+    # T3's antigravity provider names models in kebab case: "Gemini 4 Neon" → gemini-4-neon.
+    return re.sub(r"[^a-z0-9]+", "-", block["model"].lower()).strip("-")
+
+
+def lane_rule(config_path):
+    """LANE_RULE, plus T3_RULE when the config's adversarial_reviewer.backend is "t3"."""
+    if not config_path:
+        return LANE_RULE
+    try:
+        config = json.loads(Path(config_path).read_text())
+    except OSError as error:
+        raise FileNotFoundError(f"config {config_path}: {error}")
+    except ValueError as error:
+        raise Usage(f"config {config_path} is not JSON: {error}")
+    backend = ((config.get("adversarial_reviewer") or {}) if isinstance(config, dict) else {}).get("backend", "agy-cli")
+    if backend not in BACKENDS:
+        raise Usage(f"adversarial_reviewer.backend must be one of {', '.join(BACKENDS)}")
+    return LANE_RULE + " " + T3_RULE if backend == "t3" else LANE_RULE
+
+
+def read_result(path):
+    """(payload, None) from a T3 child's answer file, else (None, why it fails open)."""
+    try:
+        text = Path(path).read_text()
+    except OSError as error:
+        return None, f"T3 child left no answer ({error.strerror or error})"
+    if not text.strip():
+        return None, "T3 child answer is empty"
+    try:
+        return json.loads(text), None
+    except ValueError as error:
+        fenced = re.findall(r"```(?:json)?[ \t]*\n(.*?)\n[ \t]*```", text, re.S)
+        if fenced:
+            try:
+                return json.loads(fenced[-1]), None
+            except ValueError as fence_error:
+                error = fence_error
+        return None, f"handed-in result is not JSON: {error}"
+
+
+def head_now(repo, pr, card):
+    current, _ = github_read.read(["pr", "view", str(pr), "--repo", repo, "--json", "headRefName,headRefOid",
+                                   "--jq", '"\\(.headRefName) \\(.headRefOid)"'], "head", card=card)
+    return current.split()[1]
 
 
 def g_number(fid):
@@ -360,9 +437,7 @@ def gather(repo, pr, head, card):
     if meta.get("headRefOid") != head:
         return None
     diff, _ = github_read.read(["pr", "diff", str(pr), "--repo", repo], "diff", meta=meta, card=card)
-    current, _ = github_read.read(["pr", "view", str(pr), "--repo", repo, "--json", "headRefName,headRefOid",
-                                   "--jq", '"\\(.headRefName) \\(.headRefOid)"'], "head", card=card)
-    if current.split()[1] != head:
+    if head_now(repo, pr, card) != head:
         return None
     issues = []
     for ref in meta.get("closingIssuesReferences") or []:
@@ -500,14 +575,23 @@ def main():
     parser.add_argument("--head", help="the 40-hex head SHA under review; the status goes on it")
     parser.add_argument("--prior", help="earlier Adversarial findings: a JSON list, or this runner's last output")
     parser.add_argument("--card", type=int, help="the card's issue, passed to super-board-github-read.py")
-    parser.add_argument("--from-result", help="a bare schema payload to judge instead of calling agy (T3 backend)")
+    parser.add_argument("--from-result", help="a T3 child's answer to judge instead of calling agy (backend t3 only)")
+    parser.add_argument("--print-request", action="store_true",
+                        help="print the prompt and schema the CLI would send agy, for a T3 child; no agy, no status")
     parser.add_argument("--no-status", action="store_true", help="set no commit status")
     parser.add_argument("--human-override", action="store_true",
                         help="set success \"human override\" only after a trusted human done on this head")
     parser.error = lambda message: (print(f"usage error: {message}", file=sys.stderr), sys.exit(USAGE))
     args = parser.parse_args()
     if args.prompt:
-        print(LANE_RULE)
+        try:
+            print(lane_rule(args.config))
+        except Usage as error:
+            print(f"usage error: {error}", file=sys.stderr)
+            return USAGE
+        except FileNotFoundError as error:
+            print(f"missing input: {error}", file=sys.stderr)
+            return NO_INPUT
         return CLEAN
     for flag in ("config", "pr", "head"):
         if getattr(args, flag) is None:
@@ -518,6 +602,10 @@ def main():
         if args.pr < 1:
             raise Usage("--pr must be a positive PR number")
         repo, block = load_settings(args.config)
+        if args.print_request and (args.human_override or args.from_result or args.no_status):
+            raise Usage("--print-request only prints; it takes no --human-override, --from-result or --no-status")
+        if args.from_result and block["backend"] != "t3":
+            raise Usage(f'--from-result needs adversarial_reviewer.backend "t3" (this config: "{block["backend"]}")')
         if args.human_override:
             if args.prior or args.from_result or args.no_status:
                 raise Usage("--human-override takes no findings and always sets the status")
@@ -527,20 +615,25 @@ def main():
             return code
         prior, last = load_prior(args.prior)
         if args.from_result:
-            try:
-                text = Path(args.from_result).read_text()
-            except OSError as error:
-                raise FileNotFoundError(f"--from-result {args.from_result}: {error}")
-            try:
-                payload, reason = json.loads(text), None
-            except ValueError as error:
-                payload, reason = None, f"handed-in result is not JSON: {error}"
+            # The child reviewed some head; the status only ever goes on the expected one.
+            if head_now(repo, args.pr, args.card) != args.head:
+                print(f"head-moved: PR #{args.pr} head is no longer {args.head}; review the new head", file=sys.stderr)
+                return HEAD_MOVED
+            payload, reason = read_result(args.from_result)
         else:
             context = gather(repo, args.pr, args.head, args.card)
             if context is None:
                 print(f"head-moved: PR #{args.pr} head is no longer {args.head}; review the new head", file=sys.stderr)
                 return HEAD_MOVED
-            payload, reason = run_agy(prompt_for(args.pr, args.head, context, prior), block)
+            prompt = prompt_for(args.pr, args.head, context, prior)
+            if args.print_request:
+                schema = json.dumps(SCHEMA)
+                print(json.dumps({"pr": args.pr, "head": args.head, "provider": T3_PROVIDER, "model": t3_model(block),
+                                  "thought_level": block["thought_level"], "prompt": prompt, "schema": SCHEMA,
+                                  "task": prompt + "\nAnswer with ONLY one JSON object (no prose, no code fence) that "
+                                          "matches this JSON schema:\n" + schema}, indent=1, ensure_ascii=False))
+                return CLEAN
+            payload, reason = run_agy(prompt, block)
         if not args.no_status:
             github_read.check_halt(args.card)  # the halt check before any GitHub write (CLAUDE.md worker rules)
     except Usage as error:

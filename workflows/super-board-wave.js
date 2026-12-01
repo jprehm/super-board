@@ -26,6 +26,9 @@ export const meta = {
 //   adversarialReviewer: true | false (optional, fork F16) — the config's
 //     adversarial_reviewer.enabled. true adds the Adversarial step (Gemini) to the
 //     Review lane prompt; absent or false = prompts unchanged. A JSON boolean only.
+//   adversarialBackend: 'agy-cli' | 't3' (optional, #45) — the config's
+//     adversarial_reviewer.backend. 't3' (with adversarialReviewer: true) adds the
+//     T3 child-task step after it; absent or 'agy-cli' = the CLI step alone.
 //   cardsFile: '/abs/path/cards.json' (optional) — the same hydrated `cards` as a
 //     JSON array. Lanes pipe it into the skills check with a fixed jq command
 //     instead of retyping the card JSON. Absent = JSON pasted into the prompt.
@@ -83,6 +86,10 @@ if (input.adversarialReviewer !== undefined && typeof input.adversarialReviewer 
   throw new Error(`super-board-wave: adversarialReviewer must be true or false (the config's adversarial_reviewer.enabled), got ${JSON.stringify(input.adversarialReviewer)}`)
 }
 const adversarialReviewer = input.adversarialReviewer === true
+if (input.adversarialBackend !== undefined && !['agy-cli', 't3'].includes(input.adversarialBackend)) {
+  throw new Error(`super-board-wave: adversarialBackend must be "agy-cli" or "t3" (the config's adversarial_reviewer.backend), got ${JSON.stringify(input.adversarialBackend)}`)
+}
+const adversarialT3 = adversarialReviewer && input.adversarialBackend === 't3'
 if (input.tier && !['low', 'medium', 'high'].includes(input.tier)) {
   throw new Error(`super-board-wave: unknown tier "${input.tier}" — use low | medium | high`)
 }
@@ -119,7 +126,9 @@ const CARD_READS = (n, classify = false) => `Card scope: add --card ${n} (before
 // super-board-adversarial-review.py (--prompt), which the claude-p and Codex lanes print.
 // This runtime cannot run it, so the text is repeated here word for word;
 // tests/test_lane_prompts.py fails if the two drift (the F13 pattern).
-const ADVERSARIAL_STEP = `Adversarial reviewer (Gemini; not the Truth-check), on (adversarial_reviewer.enabled): follow super-review → "Adversarial reviewer (Gemini)". Every Review round, start python3 .claude/bin/super-board-adversarial-review.py --config <config> --pr <PR> --head <head sha you review> --card <N> --prior <prior_report body file> in the background alongside your own review, and wait for it before you route, report or exit. It sees its own earlier findings (the report's super-review:adversarial line) and never your current findings. Exit 0 clean, 10 blocking, 11 failed open (report ⚠️ "Adversarial review skipped — Claude reviewed alone"), 12 status write failed (run it once more, else Blocked 🙋), 6 head moved (review the new head), 77/79 card-halt/run-halt as above. Post each new Gemini finding as a line thread "<owner> [reviewer:gemini] <label>", give it its own R-id with source gemini G<n> in the report, and route an undisputed blocking one like your own ([builder] → Ready, [qa] → QA). Dispute one only with file:line proof: mark it disputed and send the card to Blocked 🙋 needs-you (when nothing undisputed blocks); a dispute never clears it. Never set the super-review/adversarial status yourself, and never with --from-result; the only exception is --human-override, which sets success "human override" after a trusted human done on this head. Exit 23 = no passing Adversarial review on this head: run the Adversarial step on the pinned head, route its findings, re-run the gate once; the card stays in Review.`
+const ADVERSARIAL_STEP = `Adversarial reviewer (Gemini; not the Truth-check), on (adversarial_reviewer.enabled): follow super-review → "Adversarial reviewer (Gemini)". Every Review round, start python3 .claude/bin/super-board-adversarial-review.py --config <config> --pr <PR> --head <head sha you review> --card <N> --prior <prior_report body file> in the background alongside your own review, and wait for it before you route, report or exit. It sees its own earlier findings (the report's super-review:adversarial line) and never your current findings. Exit 0 clean, 10 blocking, 11 failed open (report ⚠️ "Adversarial review skipped — Claude reviewed alone"), 12 status write failed (run it once more, else Blocked 🙋), 6 head moved (review the new head), 77/79 card-halt/run-halt as above. Post each new Gemini finding as a line thread "<owner> [reviewer:gemini] <label>", give it its own R-id with source gemini G<n> in the report, and route an undisputed blocking one like your own ([builder] → Ready, [qa] → QA). Dispute one only with file:line proof: mark it disputed and send the card to Blocked 🙋 needs-you (when nothing undisputed blocks); a dispute never clears it. Never set the super-review/adversarial status yourself; only the runner sets it, and the only exception is --human-override, which sets success "human override" after a trusted human done on this head. Exit 23 = no passing Adversarial review on this head: run the Adversarial step on the pinned head, route its findings, re-run the gate once; the card stays in Review.`
+// #45: added after it when adversarialBackend is 't3' (T3_RULE in the same script, same drift test).
+const ADVERSARIAL_T3_STEP = `Backend t3 (adversarial_reviewer.backend): run that review as a T3 Code child task, not the agy CLI. (a) Run the runner with --print-request instead (same --config --pr --head --card --prior) > request.json; exit 6 = head moved. (b) Start a T3 delegate_task child, read-only (no tools, no file writes, no GitHub), provider antigravity, model gemini-4-neon, thought_level from request.json (adversarial_reviewer.thought_level), whose prompt is request.json .task verbatim (the CLI prompt plus its JSON schema), and save its final answer to a file. (c) Run the runner with --from-result <that file> and the same --config --pr --head --card --prior: it re-checks the head, checks the answer against the schema, sets the status and prints the same JSON and report_line, with the same exits (no answer, or one that is not JSON or misses the schema = 11 failed open). If T3 tools (delegate_task) are not available, run the agy-cli command above instead and put "⚠️ T3 tools unavailable — Adversarial review ran on agy-cli" in the report.`
 
 const CLASSIFY_SCHEMA = {
   type: 'object',
@@ -198,7 +207,7 @@ const REVIEW_MEMORY = [
   // Fork F1 (run.md → "CI-green gate"): only when the config has ci_required_checks.
   `CI gate (config ci_required_checks): Exit 20 = CI failed: gh pr ready --undo, label loop:ci-fix-N, Review → Ready (Blocked 🙋 at ci_fix_cap). Exit 21 = CI pending (including a required check that has not reported): stay in Review, end the report with "pinned head: <sha>" and "ci-pending since <time>"; if prior_report has both and the head is unchanged, only re-run the gate (no new review); Blocked 🙋 past ci_pending_timeout_min. Exit 22 = CI cannot start: Blocked 🙋.`,
   // Fork F16 (ADR-0005): only when the orchestrator passes adversarialReviewer: true.
-  ...(adversarialReviewer ? [ADVERSARIAL_STEP] : []),
+  ...(adversarialReviewer ? [adversarialT3 ? `${ADVERSARIAL_STEP} ${ADVERSARIAL_T3_STEP}` : ADVERSARIAL_STEP] : []),
 ]
 
 // GitHub budget (rate-limit-etiquette.md → "Price list"). Measured 2026-10-04: a

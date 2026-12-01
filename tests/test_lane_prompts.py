@@ -25,6 +25,8 @@ ADVERSARIAL = BIN / 'super-board-adversarial-review.py'
 # What the Adversarial step (fork F16) adds to a Review lane prompt; none of it may appear when it is off.
 ADVERSARIAL_MARKS = ('.claude/bin/super-board-adversarial-review.py', '[reviewer:gemini]', 'human override',
                      'super-review/adversarial', 'disputed', 'Exit 23')
+# What the T3 backend (#45) adds; none of it may appear under agy-cli.
+T3_MARKS = ('T3', 'delegate_task', 'antigravity', 'gemini-4-neon', '--print-request', '--from-result')
 
 FAKE_CODEX = '''#!/usr/bin/env python3
 import json, os, sys
@@ -71,8 +73,14 @@ def clean_env(**extra):
     return env
 
 
-def adversarial_rule():
-    result = subprocess.run(['python3', str(ADVERSARIAL), '--prompt'], capture_output=True, text=True, env=clean_env())
+def adversarial_rule(backend=None):
+    with tempfile.TemporaryDirectory() as tmp:
+        command = ['python3', str(ADVERSARIAL), '--prompt']
+        if backend is not None:
+            path = Path(tmp) / 'cfg.json'
+            path.write_text(json.dumps({'adversarial_reviewer': {'enabled': True, 'backend': backend}}))
+            command += ['--config', str(path)]
+        result = subprocess.run(command, capture_output=True, text=True, env=clean_env())
     assert result.returncode == 0, result.stderr
     return result.stdout.strip()
 
@@ -244,6 +252,31 @@ class RunnerPrintsTheAdversarialRule(unittest.TestCase):
         self.assertIn('"human override"', rule)
         self.assertIn('Exit 23 = no passing Adversarial review on this head: run the Adversarial step', rule)
 
+    def test_t3_backend_adds_the_child_task_with_the_agy_cli_fallback(self):
+        rule = adversarial_rule('t3')
+        self.assertTrue(rule.startswith(adversarial_rule() + ' '))
+        for part in ('delegate_task', 'provider antigravity', 'model gemini-4-neon', 'thought_level',
+                     '--print-request', '--from-result <that file>', 'same --config --pr --head --card --prior',
+                     '11 failed open', 'If T3 tools (delegate_task) are not available, run the agy-cli command',
+                     '⚠️ T3 tools unavailable — Adversarial review ran on agy-cli'):
+            with self.subTest(part=part):
+                self.assertIn(part, rule)
+
+    def test_agy_cli_backend_names_no_t3(self):
+        for backend in (None, 'agy-cli'):
+            with self.subTest(backend=backend):
+                rule = adversarial_rule(backend)
+                for mark in T3_MARKS:
+                    self.assertNotIn(mark, rule)
+
+    def test_unknown_backend_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'cfg.json'
+            path.write_text(json.dumps({'adversarial_reviewer': {'backend': 'web'}}))
+            result = subprocess.run(['python3', str(ADVERSARIAL), '--prompt', '--config', str(path)],
+                                    capture_output=True, text=True, env=clean_env())
+        self.assertEqual(result.returncode, 64)
+
 
 class AdversarialStepInEveryBackend(unittest.TestCase):
     """Enabled → the Review lane prompt carries the rule; disabled → it names none of it (fork F16)."""
@@ -268,6 +301,14 @@ class AdversarialStepInEveryBackend(unittest.TestCase):
 
     def test_legacy_review_prompt_enabled(self):
         self.assertIn(adversarial_rule(), self.legacy('review', {'adversarial_reviewer': {'enabled': True}}))
+
+    def test_legacy_review_prompt_t3_and_agy_cli(self):
+        t3 = self.legacy('review', {'adversarial_reviewer': {'enabled': True, 'backend': 't3'}})
+        self.assertIn(adversarial_rule('t3'), t3)
+        cli = self.legacy('review', {'adversarial_reviewer': {'enabled': True, 'backend': 'agy-cli'}})
+        self.assertIn(adversarial_rule(), cli)
+        for mark in T3_MARKS:
+            self.assertNotIn(mark, cli)
 
     def test_legacy_prompts_disabled_or_other_lanes(self):
         for lane, config in (('review', None), ('review', {}), ('review', {'adversarial_reviewer': {'enabled': False}}),
@@ -303,6 +344,13 @@ class AdversarialStepInEveryBackend(unittest.TestCase):
     def test_codex_review_prompt_enabled(self):
         self.assertIn(adversarial_rule(), self.codex('review', {'adversarial_reviewer': {'enabled': True}}))
 
+    def test_codex_review_prompt_t3_and_agy_cli(self):
+        t3 = self.codex('review', {'adversarial_reviewer': {'enabled': True, 'backend': 't3'}})
+        self.assertIn(adversarial_rule('t3'), t3)
+        cli = self.codex('review', {'adversarial_reviewer': {'enabled': True, 'backend': 'agy-cli'}})
+        for mark in T3_MARKS:
+            self.assertNotIn(mark, cli)
+
     def test_codex_prompts_disabled_or_other_lanes(self):
         for lane, config in (('review', {}), ('review', {'adversarial_reviewer': {'enabled': False}}),
                              ('build', {'adversarial_reviewer': {'enabled': True}})):
@@ -323,6 +371,44 @@ class AdversarialStepInEveryBackend(unittest.TestCase):
         prompts = json.loads(result.stdout)
         self.assertIn(adversarial_rule(), prompts['review:#808'])
         self.assert_off(prompts['qa:#809'])
+
+    @unittest.skipUnless(shutil.which('node'), 'node is not installed')
+    def test_wave_review_prompt_t3_matches_the_runner(self):
+        result = self.wave({'adversarialReviewer': True, 'adversarialBackend': 't3'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        prompts = json.loads(result.stdout)
+        self.assertIn(adversarial_rule('t3'), prompts['review:#808'])
+        self.assert_off(prompts['qa:#809'])
+        for mark in T3_MARKS:
+            self.assertNotIn(mark, prompts['qa:#809'])
+
+    @unittest.skipUnless(shutil.which('node'), 'node is not installed')
+    def test_wave_review_prompt_agy_cli_names_no_t3(self):
+        for extra in ({'adversarialReviewer': True}, {'adversarialReviewer': True, 'adversarialBackend': 'agy-cli'}):
+            with self.subTest(extra=extra):
+                result = self.wave(extra)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                review = json.loads(result.stdout)['review:#808']
+                self.assertIn(adversarial_rule(), review)
+                for mark in T3_MARKS:
+                    self.assertNotIn(mark, review)
+
+    @unittest.skipUnless(shutil.which('node'), 'node is not installed')
+    def test_wave_t3_backend_without_the_reviewer_adds_nothing(self):
+        result = self.wave({'adversarialReviewer': False, 'adversarialBackend': 't3'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for prompt in json.loads(result.stdout).values():
+            self.assert_off(prompt)
+            for mark in T3_MARKS:
+                self.assertNotIn(mark, prompt)
+
+    @unittest.skipUnless(shutil.which('node'), 'node is not installed')
+    def test_wave_refuses_an_unknown_backend(self):
+        for value in ('T3', 'cli', True, {'backend': 't3'}):
+            with self.subTest(value=value):
+                result = self.wave({'adversarialReviewer': True, 'adversarialBackend': value})
+                self.assertEqual(result.returncode, 3)
+                self.assertIn('adversarialBackend', result.stderr)
 
     @unittest.skipUnless(shutil.which('node'), 'node is not installed')
     def test_wave_prompts_disabled(self):
