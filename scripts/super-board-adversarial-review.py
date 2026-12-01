@@ -286,19 +286,28 @@ def seconds(duration):
     return h * 3600 + m * 60 + s
 
 
-def load_settings(path):
+def read_config(path):
     try:
-        config = json.loads(Path(path).read_text())
+        return json.loads(Path(path).read_text())
     except OSError as error:
         raise FileNotFoundError(f"config {path}: {error}")
     except ValueError as error:
         raise Usage(f"config {path} is not JSON: {error}")
+
+
+def check_backend(backend):
+    if backend not in BACKENDS:
+        raise Usage(f"adversarial_reviewer.backend must be one of {', '.join(BACKENDS)}")
+    return backend
+
+
+def load_settings(path):
+    config = read_config(path)
     repo = re.sub(r"\.git$", "", re.sub(r"^https?://github\.com/", "", (config.get("repo") or {}).get("remote") or ""))
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
         raise Usage("config repo.remote must name a GitHub repo (https://github.com/<owner>/<name>)")
     block = {**DEFAULTS, **(config.get("adversarial_reviewer") or {})}
-    if block["backend"] not in BACKENDS:
-        raise Usage(f"adversarial_reviewer.backend must be one of {', '.join(BACKENDS)}")
+    check_backend(block["backend"])
     if block["thought_level"] not in LEVELS:
         raise Usage(f"adversarial_reviewer.thought_level must be one of {', '.join(LEVELS)}")
     seconds(block["timeout"])
@@ -319,16 +328,9 @@ def lane_rule(config_path):
     """LANE_RULE, plus T3_RULE when the config's adversarial_reviewer.backend is "t3"."""
     if not config_path:
         return LANE_RULE
-    try:
-        config = json.loads(Path(config_path).read_text())
-    except OSError as error:
-        raise FileNotFoundError(f"config {config_path}: {error}")
-    except ValueError as error:
-        raise Usage(f"config {config_path} is not JSON: {error}")
-    backend = ((config.get("adversarial_reviewer") or {}) if isinstance(config, dict) else {}).get("backend", "agy-cli")
-    if backend not in BACKENDS:
-        raise Usage(f"adversarial_reviewer.backend must be one of {', '.join(BACKENDS)}")
-    return LANE_RULE + " " + T3_RULE if backend == "t3" else LANE_RULE
+    config = read_config(config_path)
+    block = (config.get("adversarial_reviewer") or {}) if isinstance(config, dict) else {}
+    return LANE_RULE + " " + T3_RULE if check_backend(block.get("backend", "agy-cli")) == "t3" else LANE_RULE
 
 
 def read_result(path):
@@ -349,6 +351,11 @@ def read_result(path):
             except ValueError as fence_error:
                 error = fence_error
         return None, f"handed-in result is not JSON: {error}"
+
+
+def head_moved(pr, head):
+    print(f"head-moved: PR #{pr} head is no longer {head}; review the new head", file=sys.stderr)
+    return HEAD_MOVED
 
 
 def head_now(repo, pr, card):
@@ -441,8 +448,7 @@ def human_override(repo, pr, head, card, ids):
     out = {"verdict": "override-refused", "pr": pr, "head": head, "disputed": ids, "reason": verdict.get("why", ""),
            "approver": verdict.get("approver", ""), "status": {"context": CONTEXT, "set": False}}
     if verdict.get("headChanged"):
-        print(f"head-moved: PR #{pr} head is no longer {head}; review the new head", file=sys.stderr)
-        return HEAD_MOVED, None
+        return head_moved(pr, head), None
     if not verdict.get("approved"):
         # The marker the Reviewer's 🙋 dispute block carries, pinned to this head: the planner then
         # sees the human's `done` and this check accepts it.
@@ -629,20 +635,14 @@ def main():
     parser.add_argument("--disputed", help="with --human-override: the disputed G-ids, comma-separated")
     parser.error = lambda message: (print(f"usage error: {message}", file=sys.stderr), sys.exit(USAGE))
     args = parser.parse_args()
-    if args.prompt:
-        try:
-            print(lane_rule(args.config))
-        except Usage as error:
-            print(f"usage error: {error}", file=sys.stderr)
-            return USAGE
-        except FileNotFoundError as error:
-            print(f"missing input: {error}", file=sys.stderr)
-            return NO_INPUT
-        return CLEAN
-    for flag in ("config", "pr", "head"):
-        if getattr(args, flag) is None:
-            parser.error(f"--{flag} is required")
+    if not args.prompt:
+        for flag in ("config", "pr", "head"):
+            if getattr(args, flag) is None:
+                parser.error(f"--{flag} is required")
     try:
+        if args.prompt:
+            print(lane_rule(args.config))
+            return CLEAN
         if not SHA.fullmatch(args.head):
             raise Usage("--head must be a full 40-character lowercase SHA")
         if args.pr < 1:
@@ -665,14 +665,12 @@ def main():
         if args.from_result:
             # The child reviewed some head; the status only ever goes on the expected one.
             if head_now(repo, args.pr, args.card) != args.head:
-                print(f"head-moved: PR #{args.pr} head is no longer {args.head}; review the new head", file=sys.stderr)
-                return HEAD_MOVED
+                return head_moved(args.pr, args.head)
             payload, reason = read_result(args.from_result)
         else:
             context = gather(repo, args.pr, args.head, args.card)
             if context is None:
-                print(f"head-moved: PR #{args.pr} head is no longer {args.head}; review the new head", file=sys.stderr)
-                return HEAD_MOVED
+                return head_moved(args.pr, args.head)
             prompt = prompt_for(args.pr, args.head, context, prior)
             if args.print_request:
                 schema = json.dumps(SCHEMA)

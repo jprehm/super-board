@@ -523,16 +523,15 @@ if [ "$ADVERSARIAL_ON" = true ]; then
     | max_by(.startedAt // "") // empty')
   # The rollup carries no status description; the reason is on the commit status itself.
   ADV_STATE=$(echo "${ADV:-null}" | jq -r '.state // "MISSING"')
-  ADV_CODE=0
   case "$ADV_STATE" in
     SUCCESS) say "Adversarial review passed on ${HEAD_SHA}" ;;
-    MISSING) echo "adversarial-missing: no ${ADVERSARIAL_CONTEXT} status on ${HEAD_SHA}"; ADV_CODE=23 ;;
-    PENDING|EXPECTED) echo "adversarial-pending: ${ADVERSARIAL_CONTEXT} is ${ADV_STATE} on ${HEAD_SHA}"; ADV_CODE=23 ;;
-    *) echo "adversarial-failed: ${ADVERSARIAL_CONTEXT} is ${ADV_STATE} on ${HEAD_SHA}"; ADV_CODE=23 ;;
+    MISSING) echo "adversarial-missing: no ${ADVERSARIAL_CONTEXT} status on ${HEAD_SHA}" ;;
+    PENDING|EXPECTED) echo "adversarial-pending: ${ADVERSARIAL_CONTEXT} is ${ADV_STATE} on ${HEAD_SHA}" ;;
+    *) echo "adversarial-failed: ${ADVERSARIAL_CONTEXT} is ${ADV_STATE} on ${HEAD_SHA}" ;;
   esac
-  if [ "$ADV_CODE" -ne 0 ]; then
+  if [ "$ADV_STATE" != SUCCESS ]; then
     say "no passing Adversarial review on ${HEAD_SHA}: run the Adversarial step"
-    if [ "$DRY" -eq 1 ]; then say "dry run: a real run would exit ${ADV_CODE} here"; else exit "$ADV_CODE"; fi
+    if [ "$DRY" -eq 1 ]; then say "dry run: a real run would exit 23 here"; else exit 23; fi
   fi
 fi
 
