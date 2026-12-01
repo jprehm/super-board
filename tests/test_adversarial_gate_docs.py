@@ -108,6 +108,12 @@ class ReviewerActsOnTheAdversarialReview(unittest.TestCase):
         self.assertIn('open_blockers', self.step)
         self.assertIn('exit 11 or 14', flat(self.skill))
 
+    def test_the_override_is_tied_to_the_dispute(self):
+        # Stories 15, 20: only a done on the dispute 🙋 for those G-ids overrides, never another 🙋.
+        self.assertIn('--human-override --disputed', self.step)
+        self.assertNotIn("the gate's own 🙋 request counts", self.step)
+        self.assertIn('merge-policy', self.step)
+
     def test_only_the_human_override_sets_the_status(self):
         self.assertIn('--human-override', self.step)
         self.assertIn('"human override"', self.step)

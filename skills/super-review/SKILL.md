@@ -392,8 +392,8 @@ two complete builds. In order, no shortcuts:
      merged; the card stays in Review. Run the Adversarial step on the pinned head (it sets
      the `super-review/adversarial` status), route its findings, then re-run the gate once
      this round (a second exit 23 → stay in Review and report it). Never set that status
-     yourself, except with the runner's `--human-override` (success "human override" after a
-     verified human `done` on this head).
+     yourself, except with the runner's `--human-override --disputed <G-ids>` (success "human
+     override" after a verified human `done` on your 🙋 dispute block on this head).
    - **Exit 7 — a human merges.** `merge_policy` matched (money / auth / schema label,
      path or added-line keyword; a diff over `auto_max_lines`, default 400 — "big PR — please
      review"; `default: "human"`). `schema` means destructive only (DROP / TRUNCATE / RENAME);
@@ -514,8 +514,9 @@ JSON (exit 6, 64, 66, 77, 79) → keep the previous `super-review:adversarial` l
 - Disputed → only with file:line proof that the claim is false. Mark the row
   `disputed: <proof>`, post the thread as `[reviewer] [reviewer:gemini] …`, and when nothing
   undisputed blocks, send the card to Blocked 🙋 needs-you (block-template.md, label
-  `needs-you`). The block carries the `approval_request` line that `--human-override` (below)
-  prints when it refuses, so the planner sees the human's `done`.
+  `needs-you`). The block carries the `approval_request` line that `--human-override
+  --disputed <G-ids>` (below) prints when it refuses, so the planner sees the human's `done`.
+  The marker's scope names this dispute and exactly those G-ids.
   A dispute never clears the finding or the status; only a later Gemini pass or a human does.
 - Non-blocking (Nit, Deepening, Over-engineering) → report rows, never a bounce.
 
@@ -526,12 +527,15 @@ exception is the human override: when the only blocking items left are disputed 
 findings, run, after this round's runner has exited,
 
 ```bash
-python3 .claude/bin/super-board-adversarial-review.py --config <cfg> --pr <PR> --head <sha> --card <N> --human-override
+python3 .claude/bin/super-board-adversarial-review.py --config <cfg> --pr <PR> --head <sha> --card <N> --human-override --disputed G1,G3
 ```
 
-It checks, in code, for an unedited trusted human `done` on the newest 🙋 `approval-request:`
-pinned to this exact head (super-board-approval.py; the gate's own 🙋 request counts), and only
-then sets success "human override" (description `human override — @<login> commented done on this head`).
+`--disputed` names the disputed (or exit-14 open) G-ids, as on the dispute block. It checks, in
+code, for an unedited trusted human `done` replying to the newest 🙋 `approval-request:` pinned
+to this exact head whose scope is this dispute of exactly those G-ids (super-board-approval.py),
+and only then sets success "human override" (description `human override — @<login> commented
+done on the dispute of G1, G3`). A `done` on a merge-policy, migration or other 🙋 request, or on
+a dispute of other G-ids, is refused (13): post the dispute block and ask again.
 **0** → resolve each disputed thread with a reply naming the approver (repos that require
 resolved conversations refuse the merge otherwise), mark the rows `disputed · overridden by
 @<login>`, and run the merge protocol. **13** → no such `done`: the 🙋 dispute block above,

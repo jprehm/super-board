@@ -615,11 +615,12 @@ def gh_comment(number, body, second, login='owner', actor='User'):
 def request_block(head=SHA):
     marker = json.dumps({'head': head, 'pr': 7, 'repo': 'acme/app', 'scope': REQUEST_SCOPE},
                         sort_keys=True, separators=(',', ':'))
-    return ('Reason tag: 🙋 needs you — the Reviewer disputes G1\napproval-request: ' + marker)
+    return ('Reason tag: 🙋 needs you — merge policy: a human must approve\napproval-request: ' + marker)
 
 
 class HumanOverrideTest(RunnerBase):
-    """--human-override: the one way the Reviewer sets super-review/adversarial to success itself."""
+    """--human-override: the one way the Reviewer sets super-review/adversarial to success itself,
+    and only on a trusted `done` replying to the Reviewer's own dispute 🙋 for those G-ids."""
 
     OVERRIDDEN, REFUSED = 0, 13
 
@@ -636,38 +637,70 @@ class HumanOverrideTest(RunnerBase):
     def comments(self, *comments):
         self.write('comments-7', json.dumps([list(comments)]))
 
-    def override(self, *extra, **kwargs):
-        return self.run_runner('--human-override', *extra, **kwargs)
+    def override(self, *extra, disputed='G1', **kwargs):
+        flags = ('--disputed', disputed) if disputed is not None else ()
+        return self.run_runner('--human-override', *flags, *extra, **kwargs)
 
-    def test_a_trusted_done_on_this_head_sets_success_human_override(self):
-        self.comments(gh_comment(7, request_block(), 1), gh_comment(7, 'done', 2))
+    def dispute_block(self, disputed='G1'):
+        """The 🙋 dispute block the Reviewer posts: the marker a refused override prints."""
+        saved = self.read('comments-7') if os.path.exists(os.path.join(self.bin, 'comments-7')) else None
+        self.comments()
+        self.assertEqual(self.override(disputed=disputed), self.REFUSED, self.stderr)
+        if saved is not None:
+            self.write('comments-7', saved)
+        return 'Reason tag: 🙋 needs you — the Reviewer disputes ' + disputed + '\n' + self.out['approval_request']
+
+    def test_a_trusted_done_on_the_dispute_sets_success_human_override(self):
+        self.comments(gh_comment(7, self.dispute_block(), 1), gh_comment(7, 'done', 2))
         self.assertEqual(self.override(), self.OVERRIDDEN, self.stderr)
         status = self.assert_status('success', 'human override')
         self.assertTrue(status['description'].startswith('human override'))
         self.assertEqual(self.out['verdict'], 'human-override')
         self.assertEqual(self.out['approver'], 'owner')
+        self.assertEqual(self.out['disputed'], ['G1'])
         self.assertEqual(self.lines('agy-calls.jsonl'), [], 'an override never calls agy')
 
-    def test_no_done_sets_nothing(self):
-        self.comments(gh_comment(7, request_block(), 1))
+    def test_no_done_sets_nothing_and_prints_the_dispute_marker(self):
+        self.comments(gh_comment(7, self.dispute_block(), 1))
         self.assertEqual(self.override(), self.REFUSED, self.stderr)
         self.assertEqual(self.lines('statuses.jsonl'), [])
         self.assertEqual(self.out['verdict'], 'override-refused')
         self.assertIn('done', self.out['reason'])
-        # The 🙋 dispute block carries this marker, so the planner and this check can see the human's done.
         marker = self.out['approval_request']
         self.assertTrue(marker.startswith('approval-request: '))
         request = json.loads(marker[len('approval-request: '):])
         self.assertEqual((request['repo'], request['pr'], request['head']), ('acme/app', 7, SHA))
         self.assertRegex(request['scope'], r'^[0-9a-f]{64}$')
 
-    def test_the_printed_request_and_a_done_make_an_override(self):
-        self.comments()
+    def test_a_done_on_another_needs_you_request_on_this_head_sets_nothing(self):
+        # A merge-policy, migration or any other 🙋 pinned to this head is not the dispute.
+        self.comments(gh_comment(7, request_block(), 1), gh_comment(7, 'done', 2))
         self.assertEqual(self.override(), self.REFUSED, self.stderr)
-        block = 'Reason tag: 🙋 needs you\n' + self.out['approval_request']
-        self.comments(gh_comment(7, block, 1), gh_comment(7, 'done', 2))
-        self.assertEqual(self.override(), self.OVERRIDDEN, self.stderr)
-        self.assert_status('success', 'human override')
+        self.assertEqual(self.lines('statuses.jsonl'), [])
+        self.assertIn('approval_request', self.out)
+
+    def test_a_done_on_a_dispute_of_other_g_ids_sets_nothing(self):
+        self.comments(gh_comment(7, self.dispute_block('G2'), 1), gh_comment(7, 'done', 2))
+        self.assertEqual(self.override(disputed='G1'), self.REFUSED, self.stderr)
+        self.assertEqual(self.lines('statuses.jsonl'), [])
+
+    def test_a_dispute_superseded_by_a_newer_needs_you_request_sets_nothing(self):
+        self.comments(gh_comment(7, self.dispute_block(), 1), gh_comment(7, request_block(), 2),
+                      gh_comment(7, 'done', 3))
+        self.assertEqual(self.override(), self.REFUSED, self.stderr)
+        self.assertEqual(self.lines('statuses.jsonl'), [])
+
+    def test_disputed_ids_are_order_and_duplicate_free(self):
+        self.comments(gh_comment(7, self.dispute_block('G10,G2'), 1), gh_comment(7, 'done', 2))
+        self.assertEqual(self.override(disputed='G2, G10,G2'), self.OVERRIDDEN, self.stderr)
+        self.assertEqual(self.out['disputed'], ['G2', 'G10'])
+
+    def test_disputed_is_required_and_must_name_g_ids(self):
+        for disputed in (None, '', 'X1', 'G1,R3', 'g1'):
+            with self.subTest(disputed=disputed):
+                self.assertEqual(self.override(disputed=disputed), USAGE, self.stderr)
+        self.assertEqual(self.run_runner('--disputed', 'G1', agy_payload=payload()), USAGE)
+        self.assertEqual(self.lines('statuses.jsonl'), [])
 
     def test_a_done_on_a_request_for_an_older_head_sets_nothing(self):
         self.comments(gh_comment(7, request_block(OTHER), 1), gh_comment(7, 'done', 2))
@@ -675,7 +708,8 @@ class HumanOverrideTest(RunnerBase):
         self.assertEqual(self.lines('statuses.jsonl'), [])
 
     def test_a_done_from_a_bot_or_without_a_request_sets_nothing(self):
-        for comments in ([gh_comment(7, request_block(), 1), gh_comment(7, 'done', 2, login='ci', actor='Bot')],
+        block = self.dispute_block()
+        for comments in ([gh_comment(7, block, 1), gh_comment(7, 'done', 2, login='ci', actor='Bot')],
                          [gh_comment(7, 'done', 2)]):
             with self.subTest(comments=comments):
                 self.comments(*comments)
@@ -689,14 +723,14 @@ class HumanOverrideTest(RunnerBase):
         self.assertEqual(self.lines('statuses.jsonl'), [])
 
     def test_a_halted_run_sets_nothing(self):
-        self.comments(gh_comment(7, request_block(), 1), gh_comment(7, 'done', 2))
+        self.comments(gh_comment(7, self.dispute_block(), 1), gh_comment(7, 'done', 2))
         with open(os.path.join(self.dir, 'github-halt.json'), 'w') as stream:
             stream.write('{"reason": "test"}')
         self.assertEqual(self.override(), 79, self.stderr)
         self.assertEqual(self.lines('statuses.jsonl'), [])
 
     def test_override_takes_no_findings_input(self):
-        self.comments(gh_comment(7, request_block(), 1), gh_comment(7, 'done', 2))
+        self.comments(gh_comment(7, self.dispute_block(), 1), gh_comment(7, 'done', 2))
         path = os.path.join(self.dir, 'result.json')
         with open(path, 'w') as stream:
             stream.write(payload())

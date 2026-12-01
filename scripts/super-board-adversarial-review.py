@@ -5,7 +5,8 @@
         [--prior <findings.json | report.md>] [--card <N>] [--from-result <answer file>] [--no-status]
     super-board-adversarial-review.py --config <file> --pr <N> --head <40-hex sha> --print-request
         [--prior <findings.json | report.md>] [--card <N>]
-    super-board-adversarial-review.py --config <file> --pr <N> --head <40-hex sha> --human-override [--card <N>]
+    super-board-adversarial-review.py --config <file> --pr <N> --head <40-hex sha> --human-override --disputed <G-ids>
+        [--card <N>]
     super-board-adversarial-review.py --prompt [--config <file>]
 
 It collects the review context itself, read-only (PR metadata and body, the linked issues
@@ -61,11 +62,13 @@ Between rounds (fork F16, #44): the output's "report_line" is one hidden HTML-co
 report comment. The next round passes that report body as --prior; a report without the line
 is a first round. A failed-open round's line keeps the earlier findings.
 
---human-override (#44) is the only way the Reviewer sets this status itself: it reads the newest
-trusted 🙋 approval-request pinned to this exact head with super-board-approval.py (no scope, so
-the gate's own request counts too) and, only after an unedited trusted human `done` on it, sets
-success "human override — @<login> …". No agy call, no findings input. Refused (13), it
-prints the `approval-request:` marker for this head that the Reviewer's 🙋 dispute block carries.
+--human-override --disputed <G-ids> (#44) is the only way the Reviewer sets this status itself: it
+reads the newest trusted 🙋 approval-request pinned to this exact head with super-board-approval.py,
+with the scope of the Reviewer's dispute of exactly those G-ids, and only after an unedited trusted
+human `done` replying to it sets success "human override — @<login> …". A `done` on any other 🙋
+request (merge policy, migration, a dispute of other G-ids) is refused (13). No agy call, no
+findings input. Refused, it prints the `approval-request:` marker for this head and these G-ids
+that the Reviewer's 🙋 dispute block carries.
 
 --prompt prints LANE_RULE, the Review lane's Adversarial step, for the lane backends; with
 --config naming backend "t3" it adds T3_RULE (the T3 child task, with the agy-cli fallback).
@@ -76,7 +79,7 @@ Exit codes:
   11  failed open: status success, "Adversarial review skipped — Claude reviewed alone (…)"
   14  failed open with an earlier Gemini blocker still open: status failure, `open_blockers` names it
   12  the verdict stands but the status write failed (the merge gate will refuse)
-  13  --human-override refused: no trusted human `done` on a request for this head (no status)
+  13  --human-override refused: no trusted human `done` on the dispute request for this head (no status)
   6   the PR head is not --head (moved): no review, no status
   64  usage, bad config value, --from-result without backend "t3", or a malformed GitHub read
   66  a named file (config, --prior) is missing or unreadable
@@ -110,7 +113,6 @@ FAIL_OPEN = "Adversarial review skipped — Claude reviewed alone"
 # The report comment carries this round's Gemini findings on one hidden line, so the next round
 # (on any Host, after the worktree is gone) passes the report as --prior.
 REPORT_LINE = "<!-- super-review:adversarial "
-DISPUTE_PLAN = {"needs_you": ["Adversarial review dispute: a human done on this head overrides it"]}
 LEVELS = {"low": "Low", "medium": "Medium", "high": "High", "xhigh": "XHigh"}
 DEFAULTS = {"backend": "agy-cli", "model": "Gemini 4 Neon", "thought_level": "high", "timeout": "20m"}
 BACKENDS = ("agy-cli", "t3")
@@ -159,7 +161,7 @@ LANE_RULE = (
     '[qa] → QA). Dispute one only with file:line proof: mark it disputed and send the card to Blocked 🙋 needs-you '
     '(when nothing undisputed blocks); a dispute never clears it. '
     'Never set the super-review/adversarial status yourself; only the runner sets it, and the only exception is '
-    '--human-override, which sets success "human override" after a trusted human done on this head. '
+    '--human-override --disputed <G-ids>, which sets success "human override" only after a trusted human done on your 🙋 dispute block for those G-ids on this head. '
     'Exit 23 = no passing Adversarial review on this head: run the Adversarial step on the pinned head, route its '
     'findings, re-run the gate once; the card stays in Review.'
 )
@@ -411,17 +413,32 @@ def from_report(text):
         raise Usage(f"--prior: the report's super-review:adversarial line is not JSON: {error}")
 
 
-def human_override(repo, pr, head, card):
+def disputed_ids(text):
+    """The G-ids --disputed names, de-duplicated in number order, so the scope hash is stable."""
+    ids = {item.strip() for item in (text or "").split(",") if item.strip()}
+    if not ids or not all(re.fullmatch(r"G\d+", fid) for fid in ids):
+        raise Usage("--human-override needs --disputed <G-ids>, e.g. --disputed G1,G3")
+    return sorted(ids, key=g_number)
+
+
+def dispute_scope(ids):
+    """The approval scope of the Reviewer's 🙋 dispute block for exactly these G-ids. No other 🙋
+    request (merge policy, migration, another dispute) has it, so a `done` there never overrides."""
+    return approval.scope_for({"needs_you": [f"Adversarial review dispute of {', '.join(ids)}: "
+                                             "a human done on this head overrides it"]})
+
+
+def human_override(repo, pr, head, card, ids):
     """(exit code, output) for --human-override: success "human override" only after a trusted human
-    `done` on the newest 🙋 request pinned to this exact head (super-board-approval.py, no scope:
-    any trusted request for this head, so the gate's own 🙋 request and `done` count too)."""
+    `done` replying to the newest 🙋 request pinned to this exact head, when that request is the
+    Reviewer's dispute of exactly these G-ids (super-board-approval.py with the dispute's scope)."""
     try:
-        verdict = approval.GitHub(repo).check(pr, head)
+        verdict = approval.GitHub(repo).check(pr, head, dispute_scope(ids))
     except approval.github_read.ReadHalted:
         raise github_read.ReadHalted("GitHub evidence for the human override is unavailable")
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
         verdict = {"approved": False, "why": "approval evidence could not be verified"}
-    out = {"verdict": "override-refused", "pr": pr, "head": head, "reason": verdict.get("why", ""),
+    out = {"verdict": "override-refused", "pr": pr, "head": head, "disputed": ids, "reason": verdict.get("why", ""),
            "approver": verdict.get("approver", ""), "status": {"context": CONTEXT, "set": False}}
     if verdict.get("headChanged"):
         print(f"head-moved: PR #{pr} head is no longer {head}; review the new head", file=sys.stderr)
@@ -429,10 +446,10 @@ def human_override(repo, pr, head, card):
     if not verdict.get("approved"):
         # The marker the Reviewer's 🙋 dispute block carries, pinned to this head: the planner then
         # sees the human's `done` and this check accepts it.
-        out["approval_request"] = approval.marker(approval.request_for(repo, pr, head, approval.scope_for(DISPUTE_PLAN)))
+        out["approval_request"] = approval.marker(approval.request_for(repo, pr, head, dispute_scope(ids)))
         return OVERRIDE_REFUSED, out
     github_read.check_halt(card)
-    description = f"human override — @{verdict['approver']} commented done on this head"[:140]
+    description = f"human override — @{verdict['approver']} commented done on the dispute of {', '.join(ids)}"[:140]
     written = set_status(repo, head, "success", description)
     out.update(verdict="human-override", reason=verdict["why"],
                status={"context": CONTEXT, "state": "success", "description": description, "set": written})
@@ -608,7 +625,8 @@ def main():
                         help="print the prompt and schema the CLI would send agy, for a T3 child; no agy, no status")
     parser.add_argument("--no-status", action="store_true", help="set no commit status")
     parser.add_argument("--human-override", action="store_true",
-                        help="set success \"human override\" only after a trusted human done on this head")
+                        help="set success \"human override\" only after a trusted human done on the dispute")
+    parser.add_argument("--disputed", help="with --human-override: the disputed G-ids, comma-separated")
     parser.error = lambda message: (print(f"usage error: {message}", file=sys.stderr), sys.exit(USAGE))
     args = parser.parse_args()
     if args.prompt:
@@ -632,12 +650,14 @@ def main():
         repo, block = load_settings(args.config)
         if args.print_request and (args.human_override or args.from_result or args.no_status):
             raise Usage("--print-request only prints; it takes no --human-override, --from-result or --no-status")
+        if args.disputed is not None and not args.human_override:
+            raise Usage("--disputed goes with --human-override only")
         if args.from_result and block["backend"] != "t3":
             raise Usage(f'--from-result needs adversarial_reviewer.backend "t3" (this config: "{block["backend"]}")')
         if args.human_override:
             if args.prior or args.from_result or args.no_status:
                 raise Usage("--human-override takes no findings and always sets the status")
-            code, out = human_override(repo, args.pr, args.head, args.card)
+            code, out = human_override(repo, args.pr, args.head, args.card, disputed_ids(args.disputed))
             if out is not None:
                 print(json.dumps(out, indent=1, ensure_ascii=False))
             return code
