@@ -326,6 +326,15 @@ Repeat until a done condition or halt gate fires:
    Fork F7: `args` also takes `operator`, the claim login (the person who claimed this run).
    Fork F9: with `--host <name>`, `args` also takes `host: "<name>"` and `hostMode`: `"multi"`, or
    `"takeover"` with `--takeover`. Without `--host` leave both out.
+   Fork F16: `args` also takes `adversarialReviewer`, the config's `adversarial_reviewer.enabled`
+   as a JSON boolean (`jq '.adversarial_reviewer.enabled == true' <config>`). The workflow cannot
+   read the config, so this is how the Review lane prompt gets the Adversarial step; `true` adds
+   it, absent or `false` leaves it out, anything else is refused. With it, pass
+   `adversarialBackend`, the config's `adversarial_reviewer.backend` (`jq -r '.adversarial_reviewer.backend // "agy-cli"' <config>`):
+   `"t3"` adds the T3 child-task step (the Reviewer runs Gemini as a T3 `delegate_task` child and
+   hands its answer to the runner's `--from-result`, falling back to agy-cli without T3 tools);
+   absent or `"agy-cli"` leaves it out; anything else is refused. The `claude-p` and Codex lanes
+   read the config themselves.
    Resolve it once at run start with `gh api user --jq .login`; lanes @-mention it where
    templates say `@<operator>`.
    `tier` is the run's model ladder: `'low'` when the user invoked
@@ -416,6 +425,7 @@ don't stall on prompts:
     "Bash(.claude/bin/super-board-github-read.py:*)",
     "Bash(python3 .claude/bin/super-board-verification-ready.py:*)",
     "Bash(python3 .claude/bin/super-board-skills-ready.py:*)",
+    "Bash(python3 .claude/bin/super-board-adversarial-review.py:*)",
     "Bash(bash .claude/bin/super-board-usage.sh:*)",
     "Bash(bash .claude/bin/super-board-throttle.sh:*)",
     "Bash(bash .claude/bin/super-board-codex-lane.sh:*)",

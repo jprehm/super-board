@@ -356,6 +356,29 @@
   // one pinned head before it goes to Blocked 🙋 "CI never finished". Default `45`.
   "ci_pending_timeout_min": 45,
 
+  // Fork F16 (ADR-0005): Adversarial reviewer, a second model (Gemini) that
+  // reviews the head and can block the merge but never acts. Optional; the
+  // whole block and each key fall back to these defaults. `enabled` (default
+  // false) turns it on: the merge gate then needs a `super-review/adversarial`
+  // commit status with state success on the pinned head, with or without
+  // `ci_required_checks` (missing, pending, failed, or only on an older head →
+  // gate exit 23). Off, the gate ignores that status. `backend`: "agy-cli"
+  // (default, the agy CLI) or "t3" (the Reviewer runs Gemini as a T3 Code
+  // delegate_task child, provider antigravity, model gemini-4-neon, and passes
+  // its answer to the runner's --from-result; falls back to agy-cli when T3
+  // tools are missing; launch arg adversarialBackend). `model` default "Gemini 4 Neon".
+  // `thought_level`: "low" | "medium" | "high" (default) | "xhigh". `timeout`:
+  // how long one Adversarial review may run, default "20m".
+  // The runner is `scripts/super-board-adversarial-review.py` (exits 0 clean, 10
+  // blocking, 11 failed open, 13 human override refused; see its header). It sets that status on the head.
+  "adversarial_reviewer": {
+    "enabled": false,
+    "backend": "agy-cli",
+    "model": "Gemini 4 Neon",
+    "thought_level": "high",
+    "timeout": "20m"
+  },
+
   // When the count of Blocked cards exceeds this percent of the initial Ready
   // count, post a mid-run breakdown in the run report. Default `30`. Set to `0`
   // to disable.

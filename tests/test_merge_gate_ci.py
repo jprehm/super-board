@@ -46,7 +46,10 @@ if args[:2] == ['pr', 'view'] and '--json' in args:
     if fields.startswith('labels,files'):
         out('meta'); sys.exit(0)
     if fields == 'headRefOid,statusCheckRollup':
-        print(json.dumps({'headRefOid': sha, 'statusCheckRollup': json.load(open(os.path.join(d, 'checks')))}))
+        # Commit statuses belong to one commit: only those set on the head are in its rollup.
+        statuses = json.load(open(os.path.join(d, 'statuses'))).get(sha, [])
+        rollup = json.load(open(os.path.join(d, 'checks'))) + statuses
+        print(json.dumps({'headRefOid': sha, 'statusCheckRollup': rollup}))
         sys.exit(0)
 sys.stderr.write('fake gh: unexpected call: ' + ' '.join(args) + '\n')
 sys.exit(1)
@@ -60,7 +63,18 @@ def check(name, conclusion='SUCCESS', status='COMPLETED', job=1):
             'detailsUrl': f'https://github.com/acme/app/actions/runs/1/job/{job}'}
 
 
-class MergeGateCiTest(unittest.TestCase):
+ADVERSARIAL = 'super-review/adversarial'
+
+
+def adversarial(state, started='2026-11-19T10:00:00Z'):
+    # The fields `gh pr view --json statusCheckRollup` gives a commit status (no description).
+    return {'__typename': 'StatusContext', 'context': ADVERSARIAL, 'state': state, 'startedAt': started,
+            'targetUrl': 'https://github.com/acme/app/pull/7'}
+
+
+class GateFixture(unittest.TestCase):
+    """Throwaway repo + fake gh; no tests of its own."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = self.tmp.name
@@ -103,17 +117,20 @@ class MergeGateCiTest(unittest.TestCase):
             stream.write(text)
 
     def gate(self, checks, files=('app/Http/Kernel.php',), required=(), dry_run=False, verify=('git diff --check',),
-             runs_dir=RUNS_DIR):
+             runs_dir=RUNS_DIR, adversarial_reviewer=None, statuses=None):
         config = {'base_branch': 'main', 'repo': {'path': self.repo, 'remote': 'https://github.com/acme/app'},
                   'verify_commands': list(verify)}
         if runs_dir is not None:
             config['paths'] = {'runs_dir': runs_dir}
         if required is not None:
             config['ci_required_checks'] = list(required)
+        if adversarial_reviewer is not None:
+            config['adversarial_reviewer'] = adversarial_reviewer
         config_path = os.path.join(self.dir, 'config.json')
         with open(config_path, 'w') as stream:
             json.dump(config, stream)
         self.write('checks', json.dumps(checks))
+        self.write('statuses', json.dumps(statuses or {}))
         self.write('meta', json.dumps({'labels': [], 'files': [{'path': f} for f in files], 'body': '',
                                        'additions': len(files), 'deletions': 0, 'changedFiles': len(files)}))
         self.write('diff', ''.join(f'diff --git a/{f} b/{f}\n--- a/{f}\n+++ b/{f}\n@@ -0,0 +1 @@\n+x\n' for f in files))
@@ -136,6 +153,8 @@ class MergeGateCiTest(unittest.TestCase):
         self.assertNotIn('a real run would exit', result.stderr)
         self.assertEqual(result.stdout.strip(), '')
 
+
+class MergeGateCiTest(GateFixture):
     def test_all_skipped_without_a_required_list_is_pending(self):
         checks = [check('deploy-scripts', 'SKIPPED', job=1), check('ci', 'SKIPPED', job=2), check('lint', 'SKIPPED', job=3)]
         self.assert_pending(self.gate(checks), 'every check SKIPPED')
@@ -230,6 +249,83 @@ class MergeGateCiTest(unittest.TestCase):
         self.assertFalse(os.path.exists(old))
         self.assertTrue(os.path.exists(fresh))
         self.assertTrue(os.path.exists(other))
+
+
+class AdversarialGateTest(GateFixture):
+    """Fork F16 (ai-core #47, ADR-0005): with `adversarial_reviewer.enabled` the gate
+    needs a `super-review/adversarial` success on the pinned head, CI list or not."""
+    ON = {'enabled': True}
+
+    def refused(self, result, line):
+        self.assertEqual(result.returncode, 23, result.stderr)
+        self.assertIn(line, result.stdout)
+        self.assertIn('run the Adversarial step', result.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, 'github-halt.json')))
+
+    def test_enabled_and_passing_on_the_head_goes_ahead_without_ci_required_checks(self):
+        result = self.gate([], required=None, dry_run=True, adversarial_reviewer=self.ON,
+                           statuses={self.sha: [adversarial('SUCCESS')]})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f'Adversarial review passed on {self.sha}', result.stderr)
+        self.assertNotIn('a real run would exit', result.stderr)
+        self.assertEqual(result.stdout.strip(), '')
+
+    def test_enabled_and_missing_is_refused(self):
+        result = self.gate([], required=None, adversarial_reviewer=self.ON)
+        self.refused(result, f'adversarial-missing: no {ADVERSARIAL} status on {self.sha}')
+
+    def test_enabled_and_pending_is_refused(self):
+        result = self.gate([], required=None, adversarial_reviewer=self.ON,
+                           statuses={self.sha: [adversarial('PENDING')]})
+        self.refused(result, f'adversarial-pending: {ADVERSARIAL} is PENDING on {self.sha}')
+
+    def test_enabled_and_failing_is_refused(self):
+        for state in ('FAILURE', 'ERROR'):
+            with self.subTest(state=state):
+                result = self.gate([], required=None, adversarial_reviewer=self.ON,
+                                   statuses={self.sha: [adversarial(state)]})
+                self.refused(result, f'adversarial-failed: {ADVERSARIAL} is {state} on {self.sha}')
+
+    def test_a_pass_on_an_older_head_is_refused(self):
+        older = self.git('rev-parse', 'HEAD~1')
+        result = self.gate([], required=None, adversarial_reviewer=self.ON,
+                           statuses={older: [adversarial('SUCCESS')]})
+        self.refused(result, f'adversarial-missing: no {ADVERSARIAL} status on {self.sha}')
+
+    def test_a_dry_run_only_reports_the_refusal(self):
+        result = self.gate([], required=None, dry_run=True, adversarial_reviewer=self.ON)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('adversarial-missing:', result.stdout)
+        self.assertIn('dry run: a real run would exit 23 here', result.stderr)
+
+    def test_the_latest_status_wins(self):
+        old = adversarial('FAILURE', started='2026-11-19T09:00:00Z')
+        result = self.gate([], required=None, dry_run=True, adversarial_reviewer=self.ON,
+                           statuses={self.sha: [old, adversarial('SUCCESS')]})
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_disabled_ignores_the_status(self):
+        for config in ({'enabled': False}, None):
+            with self.subTest(config=config):
+                result = self.gate([], required=None, dry_run=True, adversarial_reviewer=config,
+                                   statuses={self.sha: [adversarial('FAILURE')]})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn('adversarial', result.stdout + result.stderr)
+
+    def test_the_status_is_not_counted_as_ci(self):
+        # F1 must not read it: alone it is not "CI green", failed it is not "CI failed".
+        result = self.gate([], required=[], adversarial_reviewer=self.ON,
+                           statuses={self.sha: [adversarial('SUCCESS')]})
+        self.assert_pending(result, 'no checks reported yet')
+        result = self.gate([check('deploy-scripts', job=1)], required=[], dry_run=True,
+                           adversarial_reviewer={'enabled': False},
+                           statuses={self.sha: [adversarial('FAILURE')]})
+        self.assert_green(result)
+        self.assertIn('(1 check(s))', result.stderr)
+        result = self.gate([check('deploy-scripts', job=1)], required=[], adversarial_reviewer=self.ON,
+                           statuses={self.sha: [adversarial('FAILURE')]})
+        self.refused(result, f'adversarial-failed: {ADVERSARIAL} is FAILURE on {self.sha}')
+        self.assertNotIn('ci-failed', result.stdout)
 
 
 if __name__ == '__main__':
