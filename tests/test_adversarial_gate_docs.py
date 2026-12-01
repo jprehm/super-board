@@ -108,6 +108,17 @@ class ReviewerActsOnTheAdversarialReview(unittest.TestCase):
         self.assertIn('Never set the `super-review/adversarial` status yourself', self.step)
         self.assertIn('--from-result', self.step)
 
+    def test_non_blocking_gemini_findings_open_no_thread_alone(self):
+        # Gate 1 bounces any open [builder]/[qa] thread, so a nit thread would bounce a card held in Review.
+        self.assertIn('Non-blocking (Nit, Deepening, Over-engineering) → a report row only', self.step)
+
+    def test_report_line_is_copied_by_command_and_kept_without_output(self):
+        self.assertIn('jq -r .report_line adversarial.json', self.step)
+        self.assertIn('keep the previous `super-review:adversarial` line', self.step)
+
+    def test_an_override_resolves_the_disputed_thread(self):
+        self.assertIn('resolve each disputed thread', self.step)
+
     def test_runner_exits_are_routed(self):
         for code in ('**0**', '**10**', '**11**', '**12**', '**13**', '**6**', '**77**', '**79**', '**64**'):
             with self.subTest(code=code):

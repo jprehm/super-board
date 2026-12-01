@@ -433,6 +433,30 @@ class RunnerTest(RunnerBase):
         self.assertIn('`x --> y` and --!> and <!-- z -->', sent)
         self.assertEqual([f['id'] for f in self.out['findings']], ['G2'])
 
+    def test_gemini_ids_are_never_reused_after_a_fix(self):
+        self.assertEqual(self.run_runner(agy_payload=payload([finding('Bug', 'Blocker')])), BLOCKING, self.stderr)
+        self.assertEqual([f['id'] for f in self.out['findings']], ['G1'])
+        code = self.run_runner(prior_text=self.out['report_line'], agy_payload=payload(
+            [], [{'id': 'G1', 'verdict': 'fixed', 'evidence': 'calc.py:2 a + b'}]))
+        self.assertEqual(code, CLEAN, self.stderr)
+        self.assertEqual(self.out['findings'], [])
+        self.assertEqual(self.run_runner(prior_text=self.out['report_line'],
+                                         agy_payload=payload([finding('Gap', 'Should-fix')])), BLOCKING, self.stderr)
+        self.assertEqual([f['id'] for f in self.out['findings']], ['G2'])
+
+    def test_the_report_lookups_output_is_a_prior_too(self):
+        report = {'url': 'https://github.com/acme/app/pull/7#issuecomment-9',
+                  'body': '<!-- super-review:report -->\n' + json.dumps('x')[:0]}
+        for value in ({}, report):
+            with self.subTest(value=value):
+                code = self.run_runner(prior=value, agy_payload=payload([finding('Gap', 'Nit')]))
+                self.assertEqual(code, CLEAN, self.stderr)
+        self.run_runner(agy_payload=payload([finding('Bug', 'Blocker')]))
+        code = self.run_runner(prior={'url': report['url'], 'body': 'report\n' + self.out['report_line']},
+                               agy_payload=payload([], [{'id': 'G1', 'verdict': 'not fixed', 'evidence': 'a - b'}]))
+        self.assertEqual(code, BLOCKING, self.stderr)
+        self.assertEqual([f['id'] for f in self.out['findings']], ['G1'])
+
     def test_a_report_without_the_line_is_a_first_round(self):
         code = self.run_runner(prior_text='<!-- super-review:report -->\nno Adversarial review yet\n',
                                agy_payload=payload([finding('Gap', 'Nit')]))

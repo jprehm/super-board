@@ -446,7 +446,8 @@ head. Gemini never writes to GitHub; you post, route and merge. It is not the Tr
 
 **Start** (lifecycle step 2b, every review round after Gate 1; not on a gate-only re-ask after
 exit 21, 7 or 8 on an unchanged head). Save `prior_report`'s body to a file (empty file when there
-is none) and start, in the background, alongside your own review:
+is none; the lookup's `{url, body}` / `{}` output works as is) and start, in the background,
+alongside your own review:
 
 ```bash
 python3 .claude/bin/super-board-adversarial-review.py --config <cfg> --pr <PR> \
@@ -469,12 +470,17 @@ it before any route, report or exit, including a step 3b bounce.
 - **77** / **79** card-halt / run-halt — the read-halt rules above, no status set.
 - **64** / **66** bad config or input — Blocked 🙋 quoting stderr; do not re-run the gate.
 
-**Post.** For each new G-id: a line thread on `file:line`, `<owner> [reviewer:gemini] <label>
-<claim> — <evidence>` (e.g. `[builder] [reviewer:gemini] [blocker] add() subtracts — calc.py:2`), owner `[builder]` (code) or `[qa]` (tests or evidence), the label from
-its severity (`[blocker]` Blocker/Should-fix, `[nit]`, `[suggestion]` Deepening). `line` 0, or a
-line GitHub rejects → a top-level PR comment with the same prefix and the path. A G-id Gemini
-re-reports keeps its thread: re-open it if it was resolved. Add each to the report as its own
-R-id, Source `gemini G<n>`, and copy `report_line` as the report's last line.
+**Post.** For each new blocking G-id (`"blocking": true`): a line thread on `file:line`,
+`<owner> [reviewer:gemini] <label> <claim> — <evidence>` (e.g.
+`[builder] [reviewer:gemini] [blocker] add() subtracts — calc.py:2`), owner `[builder]` (code)
+or `[qa]` (tests or evidence), label `[blocker]` (Blocker) or `[issue]` (Should-fix).
+Non-blocking (Nit, Deepening, Over-engineering) → a report row only; open its thread only when
+the card bounces anyway, as for your own Over-engineering (Gate 1 would bounce a card held in
+Review over an open nit thread). `line` 0, or a line GitHub rejects → a top-level PR comment
+with the same prefix and the path. A G-id Gemini re-reports keeps its thread: re-open it if it
+was resolved. Add every G-id to the report as its own R-id, Source `gemini G<n>`, and end the
+report with the exact output of `jq -r .report_line adversarial.json` (never retype it). No
+JSON (exit 6, 64, 66, 77, 79) → keep the previous `super-review:adversarial` line unchanged.
 
 **Route.** Gemini's blocking findings (`"blocking": true`) count like your own:
 - Undisputed → exactly your own routing: `[builder]` → Ready, `[qa]` → QA (`loop:rebuild-N`).
@@ -498,8 +504,10 @@ python3 .claude/bin/super-board-adversarial-review.py --config <cfg> --pr <PR> -
 
 It checks, in code, for an unedited trusted human `done` on the newest 🙋 `approval-request:`
 pinned to this exact head (super-board-approval.py; the gate's own 🙋 request counts), and only
-then sets success "human override" (description `human override — @<login> commented done on this head`). **0** → run the merge protocol (rows stay
-`disputed`, add `overridden by @<login>`). **13** → no such `done`: the 🙋 dispute block above,
+then sets success "human override" (description `human override — @<login> commented done on this head`).
+**0** → resolve each disputed thread with a reply naming the approver (repos that require
+resolved conversations refuse the merge otherwise), mark the rows `disputed · overridden by
+@<login>`, and run the merge protocol. **13** → no such `done`: the 🙋 dispute block above,
 carrying the output's `approval_request` line.
 **6 / 77 / 79** as above.
 

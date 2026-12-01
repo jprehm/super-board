@@ -269,9 +269,16 @@ def model_label(block):
     return f"{block['model']} ({LEVELS[block['thought_level']]})"
 
 
+def g_number(fid):
+    match = re.fullmatch(r"G(\d+)", fid or "")
+    return int(match[1]) if match else 0
+
+
 def load_prior(path):
+    """(earlier findings, highest G-number ever used). --prior is a findings list, this runner's
+    output, a report comment body, or the report lookup's `{url, body}` / `{}` JSON."""
     if not path:
-        return []
+        return [], 0
     try:
         text = Path(path).read_text()
     except OSError as error:
@@ -280,17 +287,24 @@ def load_prior(path):
         value = json.loads(text)
     except ValueError:
         value = from_report(text)
+    if isinstance(value, dict) and "findings" not in value:
+        value = from_report(value["body"]) if isinstance(value.get("body"), str) else {"findings": []}
     findings = value.get("findings") if isinstance(value, dict) else value
     if not isinstance(findings, list) or not all(isinstance(f, dict) and isinstance(f.get("id"), str) and f["id"]
                                                  for f in findings):
         raise Usage("--prior must be a findings list (or this runner's output) where every finding has an id")
-    return findings
+    last = value.get("last", 0) if isinstance(value, dict) else 0
+    if type(last) is not int:
+        raise Usage("--prior: the report's super-review:adversarial line has a bad last id")
+    return findings, max([last] + [g_number(f["id"]) for f in findings])
 
 
-def report_line(findings, head):
+def report_line(findings, head, last):
     """One HTML-comment line for the report. JSON has `>` only inside strings, so \\u003e escaping it
-    keeps `-->` (and `--!>`) out of the line while json.loads still reads the text back unchanged."""
-    data = json.dumps({"head": head, "findings": findings}, ensure_ascii=False, separators=(",", ":"))
+    keeps `-->` (and `--!>`) out of the line while json.loads still reads the text back unchanged.
+    `last` is the highest G-number ever used, so a fixed finding's id is never handed out again."""
+    last = max([last] + [g_number(f["id"]) for f in findings])
+    data = json.dumps({"head": head, "last": last, "findings": findings}, ensure_ascii=False, separators=(",", ":"))
     return REPORT_LINE + data.replace(">", "\\u003e") + " -->"
 
 
@@ -298,13 +312,16 @@ def from_report(text):
     """The findings on a report comment's last super-review:adversarial line; none → first round."""
     lines = [line.strip() for line in text.splitlines() if line.strip().startswith(REPORT_LINE)]
     if not lines:
-        return []
+        return {"findings": []}
     body = lines[-1][len(REPORT_LINE):]
     if not body.endswith(" -->"):
         raise Usage("--prior: the report's super-review:adversarial line is cut short")
     try:
-        return json.loads(body[:-4]).get("findings")
-    except (ValueError, AttributeError) as error:
+        value = json.loads(body[:-4])
+        if not isinstance(value, dict):
+            raise ValueError("not an object")
+        return value
+    except ValueError as error:
         raise Usage(f"--prior: the report's super-review:adversarial line is not JSON: {error}")
 
 
@@ -415,11 +432,10 @@ def run_agy(prompt, block):
     return result["structured_output"], None
 
 
-def normalize(payload, prior):
+def normalize(payload, prior, last=0):
     """(findings, rechecks, hypotheses, blocking) from a payload that passed SCHEMA."""
     known = {f["id"]: f for f in prior}
-    numbers = [int(m[1]) for i in known if (m := re.fullmatch(r"G(\d+)", i))]
-    next_id = max(numbers, default=0) + 1
+    next_id = max([last] + [g_number(i) for i in known]) + 1
     findings, seen = [], set()
     for item in payload["findings"]:
         if item["prior_id"] in known and item["prior_id"] not in seen:
@@ -455,7 +471,7 @@ def set_status(repo, head, state, description):
     return done.returncode == 0
 
 
-def verdict_of(payload, reason, prior):
+def verdict_of(payload, reason, prior, last=0):
     """Everything but the status write, for an agy answer or a handed-in result."""
     if payload is not None and reason is None:
         problem = check_schema(payload)
@@ -464,7 +480,7 @@ def verdict_of(payload, reason, prior):
     if reason is not None:
         return {"verdict": "failed-open", "reason": reason, "findings": [], "rechecks": [], "hypotheses": [],
                 "state": "success", "description": FAIL_OPEN}
-    findings, rechecks, hypotheses, blocking = normalize(payload, prior)
+    findings, rechecks, hypotheses, blocking = normalize(payload, prior, last)
     if blocking:
         ids = [f"{f['id']} {f['severity']}" for f in findings if f["blocking"]]
         description = f"{len(ids)} blocking: " + ", ".join(ids)
@@ -509,7 +525,7 @@ def main():
             if out is not None:
                 print(json.dumps(out, indent=1, ensure_ascii=False))
             return code
-        prior = load_prior(args.prior)
+        prior, last = load_prior(args.prior)
         if args.from_result:
             try:
                 text = Path(args.from_result).read_text()
@@ -542,7 +558,7 @@ def main():
     except ValueError as error:
         print(f"[github-read] {error}", file=sys.stderr)
         return USAGE
-    outcome = verdict_of(payload, reason, prior)
+    outcome = verdict_of(payload, reason, prior, last)
     # A failed-open round learned nothing new: keep the earlier findings for the next round.
     kept = prior if outcome["verdict"] == "failed-open" else outcome["findings"]
     written = False if args.no_status else set_status(repo, args.head, outcome["state"], outcome["description"])
@@ -553,7 +569,7 @@ def main():
                                  "description": outcome["description"], "set": written},
                       "findings": outcome["findings"], "rechecks": outcome["rechecks"],
                       "hypotheses": outcome["hypotheses"],
-                      "report_line": report_line(kept, args.head)}, indent=1, ensure_ascii=False))
+                      "report_line": report_line(kept, args.head, last)}, indent=1, ensure_ascii=False))
     if not args.no_status and not written:
         return STATUS_FAILED
     return {"clean": CLEAN, "blocking": BLOCKING, "failed-open": FAILED_OPEN}[outcome["verdict"]]
