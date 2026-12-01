@@ -36,6 +36,10 @@ non-zero exit, the outer time limit, no result event, status != SUCCESS, any
 finished_reason (a stream-json print timeout exits 0 with status SUCCESS and
 finished_reason print_timeout), denied_actions, or structured_output missing or not
 matching SCHEMA. Never a silent pass: the verdict, reason and description say so.
+A failed-open round never clears an open block (story 19): when --prior still holds a blocking
+Gemini finding, the status is failure "Adversarial review skipped (…) — earlier Gemini blocker
+still open: G<n>", `open_blockers` lists the ids and the exit is 14. Only a later Gemini pass
+that no longer reports it, or --human-override, clears it.
 
 Blocking: a Blocker or Should-fix finding, except Over-engineering, which never blocks
 on its own (super-review), or an earlier blocking finding re-checked as "not fixed".
@@ -70,6 +74,7 @@ Exit codes:
   0   clean: status success, nothing blocking (Nit, Deepening, Over-engineering only is clean)
   10  blocking: status failure, a Blocker or Should-fix finding
   11  failed open: status success, "Adversarial review skipped — Claude reviewed alone (…)"
+  14  failed open with an earlier Gemini blocker still open: status failure, `open_blockers` names it
   12  the verdict stands but the status write failed (the merge gate will refuse)
   13  --human-override refused: no trusted human `done` on a request for this head (no status)
   6   the PR head is not --head (moved): no review, no status
@@ -98,7 +103,8 @@ _approval_spec = importlib.util.spec_from_file_location("approval", Path(__file_
 approval = importlib.util.module_from_spec(_approval_spec)
 _approval_spec.loader.exec_module(approval)
 
-CLEAN, BLOCKING, FAILED_OPEN, STATUS_FAILED, OVERRIDE_REFUSED, HEAD_MOVED, USAGE, NO_INPUT = 0, 10, 11, 12, 13, 6, 64, 66
+CLEAN, BLOCKING, FAILED_OPEN, STATUS_FAILED, OVERRIDE_REFUSED, SKIPPED_BLOCKED, HEAD_MOVED, USAGE, NO_INPUT = (
+    0, 10, 11, 12, 13, 14, 6, 64, 66)
 CONTEXT = "super-review/adversarial"
 FAIL_OPEN = "Adversarial review skipped — Claude reviewed alone"
 # The report comment carries this round's Gemini findings on one hidden line, so the next round
@@ -145,8 +151,9 @@ LANE_RULE = (
     '--config <config> --pr <PR> --head <head sha you review> --card <N> --prior <prior_report body file> in the '
     'background alongside your own review, and wait for it before you route, report or exit. It sees its own earlier '
     'findings (the report\'s super-review:adversarial line) and never your current findings. Exit 0 clean, 10 blocking, '
-    '11 failed open (report ⚠️ "Adversarial review skipped — Claude reviewed alone"), 12 status write failed (run it '
-    'once more, else Blocked 🙋), 6 head moved (review the new head), 77/79 card-halt/run-halt as above. '
+    '11 failed open (report ⚠️ "Adversarial review skipped — Claude reviewed alone"), 14 the same with an earlier '
+    'Gemini blocker still open (same ⚠️; status failure; run it once more, then route or dispute its open_blockers '
+    'yourself), 12 status write failed (run it once more, else Blocked 🙋), 6 head moved (review the new head), 77/79 card-halt/run-halt as above. '
     'Post each new Gemini finding as a line thread "<owner> [reviewer:gemini] <label>", give it its own R-id with '
     'source gemini G<n> in the report, and route an undisputed blocking one like your own ([builder] → Ready, '
     '[qa] → QA). Dispute one only with file:line proof: mark it disputed and send the card to Blocked 🙋 needs-you '
@@ -509,6 +516,19 @@ def run_agy(prompt, block):
     return result["structured_output"], None
 
 
+def earlier(old):
+    """An earlier finding with its fields filled in; a missing class or severity fails closed (Bug, Blocker)."""
+    return {"id": old["id"], "class": old.get("class", "Bug"), "severity": old.get("severity", "Blocker"),
+            "file": old.get("file", ""), "line": old.get("line", 0), "claim": old.get("claim", ""),
+            "evidence": old.get("evidence", "")}
+
+
+def still_open(prior):
+    """The earlier findings that still block: a skipped round cannot clear them (story 19)."""
+    findings = [dict(earlier(old), blocking=True) for old in prior]
+    return [f for f in findings if f["severity"] in ("Blocker", "Should-fix") and f["class"] != "Over-engineering"]
+
+
 def normalize(payload, prior, last=0):
     """(findings, rechecks, hypotheses, blocking) from a payload that passed SCHEMA."""
     known = {f["id"]: f for f in prior}
@@ -527,9 +547,7 @@ def normalize(payload, prior, last=0):
         old = known.get(check["id"])
         if check["verdict"] == "not fixed" and old and check["id"] not in seen:
             seen.add(check["id"])
-            findings.append({"id": check["id"], "class": old.get("class", "Bug"), "severity": old.get("severity", "Blocker"),
-                             "file": old.get("file", ""), "line": old.get("line", 0),
-                             "claim": old.get("claim", ""), "evidence": check["evidence"]})
+            findings.append(dict(earlier(old), evidence=check["evidence"]))
     for item in findings:
         item["blocking"] = item["severity"] in ("Blocker", "Should-fix") and item["class"] != "Over-engineering"
     return findings, payload["rechecks"], payload["hypotheses"], any(f["blocking"] for f in findings)
@@ -555,9 +573,16 @@ def verdict_of(payload, reason, prior, last=0, source="agy"):
         if problem:
             reason = f"agy output does not match the schema: {problem}"
     if reason is not None:
+        why = "T3 answer unusable" if source == "result" else "agy unavailable"
+        blocked = still_open(prior)
+        if blocked:
+            # Gemini could not re-check its own open blocker on this head, so it stays open.
+            ids = ", ".join(f["id"] for f in blocked)
+            return {"verdict": "failed-open", "reason": reason, "findings": blocked, "rechecks": [], "hypotheses": [],
+                    "open_blockers": [f["id"] for f in blocked], "state": "failure",
+                    "description": f"Adversarial review skipped ({why}) — earlier Gemini blocker still open: {ids}"[:140]}
         return {"verdict": "failed-open", "reason": reason, "findings": [], "rechecks": [], "hypotheses": [],
-                "state": "success",
-                "description": f"{FAIL_OPEN} ({'T3 answer unusable' if source == 'result' else 'agy unavailable'})"}
+                "open_blockers": [], "state": "success", "description": f"{FAIL_OPEN} ({why})"}
     findings, rechecks, hypotheses, blocking = normalize(payload, prior, last)
     if blocking:
         ids = [f"{f['id']} {f['severity']}" for f in findings if f["blocking"]]
@@ -664,10 +689,12 @@ def main():
                       "status": {"context": CONTEXT, "state": outcome["state"],
                                  "description": outcome["description"], "set": written},
                       "findings": outcome["findings"], "rechecks": outcome["rechecks"],
-                      "hypotheses": outcome["hypotheses"],
+                      "hypotheses": outcome["hypotheses"], "open_blockers": outcome.get("open_blockers", []),
                       "report_line": report_line(kept, args.head, last)}, indent=1, ensure_ascii=False))
     if not args.no_status and not written:
         return STATUS_FAILED
+    if outcome["verdict"] == "failed-open" and outcome["state"] == "failure":
+        return SKIPPED_BLOCKED
     return {"clean": CLEAN, "blocking": BLOCKING, "failed-open": FAILED_OPEN}[outcome["verdict"]]
 
 

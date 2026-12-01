@@ -102,6 +102,12 @@ class ReviewerActsOnTheAdversarialReview(unittest.TestCase):
         self.assertRegex(self.step, r'disputed.*🙋 needs-you')
         self.assertIn('approval-request:', self.step)
 
+    def test_a_skipped_round_with_an_open_blocker_is_routed(self):
+        # Story 19: exit 14 keeps an earlier Gemini blocker open; only a Gemini pass or a human clears it.
+        self.assertIn('**14**', self.step)
+        self.assertIn('open_blockers', self.step)
+        self.assertIn('exit 11 or 14', flat(self.skill))
+
     def test_only_the_human_override_sets_the_status(self):
         self.assertIn('--human-override', self.step)
         self.assertIn('"human override"', self.step)

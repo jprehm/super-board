@@ -22,7 +22,7 @@ RUNNER = os.path.join(ROOT, 'scripts', 'super-board-adversarial-review.py')
 FAKE_AGY = os.path.join(ROOT, 'tests', 'fixtures', 'fake_agy.py')
 CONTEXT = 'super-review/adversarial'
 FAIL_OPEN = 'Adversarial review skipped — Claude reviewed alone'
-CLEAN, BLOCKING, FAILED_OPEN, HEAD_MOVED, USAGE = 0, 10, 11, 6, 64
+CLEAN, BLOCKING, FAILED_OPEN, SKIPPED_BLOCKED, HEAD_MOVED, USAGE = 0, 10, 11, 14, 6, 64
 SHA = 'a' * 40
 OTHER = 'b' * 40
 
@@ -347,7 +347,7 @@ class RunnerTest(RunnerBase):
 
     HEAD_READ = ['pr', 'view', '7', '--repo', 'acme/app', '--json', 'headRefName,headRefOid']
 
-    def from_result(self, text, *extra, backend='t3', path=None):
+    def from_result(self, text, *extra, backend='t3', path=None, prior=None):
         self.config['adversarial_reviewer']['backend'] = backend
         if path is None:
             path = os.path.join(self.dir, 'result.json')
@@ -355,7 +355,7 @@ class RunnerTest(RunnerBase):
                 stream.write(text)
         if os.path.exists(os.path.join(self.bin, 'agy')):
             os.remove(os.path.join(self.bin, 'agy'))
-        code = self.run_runner('--from-result', path, *extra)
+        code = self.run_runner('--from-result', path, *extra, prior=prior)
         reads = [c for c in self.lines('gh-calls.jsonl') if c[:1] != ['api']]
         self.assertTrue(all(c[:len(self.HEAD_READ)] == self.HEAD_READ for c in reads),
                         f'--from-result reads only the PR head, got {reads}')
@@ -552,15 +552,55 @@ class RunnerTest(RunnerBase):
         self.assertIn('(none: first round)', json.loads(self.lines('agy-calls.jsonl')[0]['stdin'])['message']['content'])
         self.assertEqual(self.out['findings'][0]['id'], 'G1')
 
-    def test_a_failed_open_round_keeps_the_earlier_findings_in_the_report_line(self):
-        prior = [{'id': 'G2', 'class': 'Bug', 'severity': 'Blocker', 'file': 'calc.py', 'line': 2,
-                  'claim': 'subtracts', 'evidence': 'a - b'}]
+    # --- a failed-open round never clears an open Gemini block (story 19) -----------------
+
+    OPEN_BLOCKER = {'id': 'G2', 'class': 'Bug', 'severity': 'Blocker', 'file': 'calc.py', 'line': 2,
+                    'claim': 'subtracts', 'evidence': 'a - b'}
+
+    def assert_skipped_blocked(self, code, ids):
+        self.assertEqual(code, SKIPPED_BLOCKED, self.stderr)
+        status = self.assert_status('failure', 'Adversarial review skipped')
+        self.assertIn('still open', status['description'])
+        self.assertEqual(self.out['verdict'], 'failed-open')
+        self.assertTrue(self.out['reason'])
+        self.assertEqual(self.out['open_blockers'], ids)
+        self.assertEqual([f['id'] for f in self.out['findings']], ids)
+        self.assertTrue(all(f['blocking'] for f in self.out['findings']))
+        return status
+
+    def test_a_failed_open_round_with_an_open_blocker_sets_failure(self):
+        status = self.assert_skipped_blocked(self.run_runner(prior=[self.OPEN_BLOCKER], agy_mode='denied'), ['G2'])
+        self.assertIn('G2', status['description'])
+
+    def test_a_failed_open_result_with_an_open_blocker_sets_failure(self):
+        self.assert_skipped_blocked(self.from_result('not json', prior=[self.OPEN_BLOCKER]), ['G2'])
+
+    def test_a_failed_open_round_with_only_non_blocking_priors_still_passes(self):
+        prior = [dict(self.OPEN_BLOCKER, id='G1', **{'class': 'Over-engineering', 'severity': 'Should-fix'}),
+                 dict(self.OPEN_BLOCKER, severity='Nit'),
+                 dict(self.OPEN_BLOCKER, id='G3', severity='Deepening')]
         self.assert_failed_open(self.run_runner(prior=prior, agy_mode='exit'))
+
+    def test_a_stripped_prior_finding_fails_closed(self):
+        self.assert_skipped_blocked(self.run_runner(prior=[{'id': 'G4'}], agy_mode='exit'), ['G4'])
+
+    def test_many_open_blockers_keep_the_description_within_140(self):
+        prior = [dict(self.OPEN_BLOCKER, id=f'G{n}') for n in range(1, 40)]
+        self.assert_skipped_blocked(self.run_runner(prior=prior, agy_mode='exit'), [f'G{n}' for n in range(1, 40)])
+
+    def test_a_failed_open_round_keeps_the_earlier_findings_in_the_report_line(self):
+        self.assert_skipped_blocked(self.run_runner(prior=[self.OPEN_BLOCKER], agy_mode='exit'), ['G2'])
         os.remove(os.path.join(self.bin, 'statuses.jsonl'))
         code = self.run_runner(prior_text=self.out['report_line'], agy_payload=payload(
             [], [{'id': 'G2', 'verdict': 'not fixed', 'evidence': 'still a - b'}]))
         self.assertEqual(code, BLOCKING, self.stderr)
         self.assertEqual(self.out['findings'][0]['id'], 'G2')
+        # A later Gemini pass that no longer reports it clears it.
+        os.remove(os.path.join(self.bin, 'statuses.jsonl'))
+        code = self.run_runner(prior_text=self.out['report_line'], agy_payload=payload(
+            [], [{'id': 'G2', 'verdict': 'fixed', 'evidence': 'calc.py:2 a + b'}]))
+        self.assertEqual(code, CLEAN, self.stderr)
+        self.assert_status('success', 'clean')
 
 
 REQUEST_SCOPE = 'c' * 64

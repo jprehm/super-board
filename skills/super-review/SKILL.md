@@ -148,7 +148,7 @@ Did: <scope reviewed · base · verification command + result>
 ✅ Done: <prior findings fixed, hypotheses that held — each with file:line or command>
 ❌ Not done: <open findings by id, or what you could not verify and why>   (omit when nothing)
 Next: <builder | qa | @<operator> | none>
-⚠️ Adversarial review skipped — Claude reviewed alone   (only when the Adversarial reviewer failed open, exit 11)
+⚠️ Adversarial review skipped — Claude reviewed alone   (only when the Adversarial reviewer failed open, exit 11 or 14)
 
 | ID | Owner | Source | Class | Where | Finding | Status |
 |---|---|---|---|---|---|---|
@@ -485,6 +485,11 @@ it before any route, report or exit, including a step 3b bounce.
 - **11** failed open (agy down, timed out, bad output) — it set success itself; you review
   alone. Put `⚠️ Adversarial review skipped — Claude reviewed alone` in the report; the
   `report_line` keeps the earlier findings for the next round.
+- **14** failed open, but an earlier Gemini blocker is still open (`open_blockers`) — it set
+  failure: a skipped round never clears a block. Same ⚠️ line; keep those rows open. Run it once
+  more. Still 14 → re-check each open G-id yourself on this head: still true → route it like
+  your own; fixed, with file:line proof → dispute it (Route below, `--disputed <open_blockers>`).
+  Only a later Gemini pass that no longer reports it, or the human override, clears it.
 - **12** the status write failed — run it once more; still 12 → Blocked 🙋 (the gate would
   refuse anyway). Never write the status by hand.
 - **6** head moved — your evidence is void too; leave the card in Review (as gate exit 6).
