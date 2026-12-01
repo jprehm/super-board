@@ -30,7 +30,8 @@ command line would be ignored"). One NDJSON line `{"event":"user","message":{"co
 goes in; the terminal `{"event":"result","result":{...}}` line carries `status`,
 `structured_output`, `finished_reason` and `denied_actions`.
 
-Fail open (status success, "agy unavailable — Claude reviewed alone"): agy missing, a
+Fail open (status success, "Adversarial review skipped — Claude reviewed alone (agy unavailable)",
+or "(T3 answer unusable)" for --from-result): agy missing, a
 non-zero exit, the outer time limit, no result event, status != SUCCESS, any
 finished_reason (a stream-json print timeout exits 0 with status SUCCESS and
 finished_reason print_timeout), denied_actions, or structured_output missing or not
@@ -68,7 +69,7 @@ prints the `approval-request:` marker for this head that the Reviewer's 🙋 dis
 Exit codes:
   0   clean: status success, nothing blocking (Nit, Deepening, Over-engineering only is clean)
   10  blocking: status failure, a Blocker or Should-fix finding
-  11  failed open: status success, "agy unavailable — Claude reviewed alone"
+  11  failed open: status success, "Adversarial review skipped — Claude reviewed alone (…)"
   12  the verdict stands but the status write failed (the merge gate will refuse)
   13  --human-override refused: no trusted human `done` on a request for this head (no status)
   6   the PR head is not --head (moved): no review, no status
@@ -99,7 +100,7 @@ _approval_spec.loader.exec_module(approval)
 
 CLEAN, BLOCKING, FAILED_OPEN, STATUS_FAILED, OVERRIDE_REFUSED, HEAD_MOVED, USAGE, NO_INPUT = 0, 10, 11, 12, 13, 6, 64, 66
 CONTEXT = "super-review/adversarial"
-FAIL_OPEN = "agy unavailable — Claude reviewed alone"
+FAIL_OPEN = "Adversarial review skipped — Claude reviewed alone"
 # The report comment carries this round's Gemini findings on one hidden line, so the next round
 # (on any Host, after the worktree is gone) passes the report as --prior.
 REPORT_LINE = "<!-- super-review:adversarial "
@@ -547,7 +548,7 @@ def set_status(repo, head, state, description):
     return done.returncode == 0
 
 
-def verdict_of(payload, reason, prior, last=0):
+def verdict_of(payload, reason, prior, last=0, source="agy"):
     """Everything but the status write, for an agy answer or a handed-in result."""
     if payload is not None and reason is None:
         problem = check_schema(payload)
@@ -555,7 +556,8 @@ def verdict_of(payload, reason, prior, last=0):
             reason = f"agy output does not match the schema: {problem}"
     if reason is not None:
         return {"verdict": "failed-open", "reason": reason, "findings": [], "rechecks": [], "hypotheses": [],
-                "state": "success", "description": FAIL_OPEN}
+                "state": "success",
+                "description": f"{FAIL_OPEN} ({'T3 answer unusable' if source == 'result' else 'agy unavailable'})"}
     findings, rechecks, hypotheses, blocking = normalize(payload, prior, last)
     if blocking:
         ids = [f"{f['id']} {f['severity']}" for f in findings if f["blocking"]]
@@ -652,7 +654,7 @@ def main():
     except ValueError as error:
         print(f"[github-read] {error}", file=sys.stderr)
         return USAGE
-    outcome = verdict_of(payload, reason, prior, last)
+    outcome = verdict_of(payload, reason, prior, last, "result" if args.from_result else "agy")
     # A failed-open round learned nothing new: keep the earlier findings for the next round.
     kept = prior if outcome["verdict"] == "failed-open" else outcome["findings"]
     written = False if args.no_status else set_status(repo, args.head, outcome["state"], outcome["description"])

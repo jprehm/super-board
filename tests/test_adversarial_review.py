@@ -21,7 +21,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 RUNNER = os.path.join(ROOT, 'scripts', 'super-board-adversarial-review.py')
 FAKE_AGY = os.path.join(ROOT, 'tests', 'fixtures', 'fake_agy.py')
 CONTEXT = 'super-review/adversarial'
-FAIL_OPEN = 'agy unavailable — Claude reviewed alone'
+FAIL_OPEN = 'Adversarial review skipped — Claude reviewed alone'
 CLEAN, BLOCKING, FAILED_OPEN, HEAD_MOVED, USAGE = 0, 10, 11, 6, 64
 SHA = 'a' * 40
 OTHER = 'b' * 40
@@ -283,6 +283,7 @@ class RunnerTest(RunnerBase):
         os.remove(os.path.join(self.bin, 'agy'))
         self.assert_failed_open(self.run_runner())
         self.assertIn('not installed', self.out['reason'])
+        self.assert_status('success', FAIL_OPEN + ' (agy unavailable)')
 
     def test_agy_that_cannot_start_fails_open(self):
         os.chmod(os.path.join(self.bin, 'agy'), 0o644)
@@ -378,6 +379,7 @@ class RunnerTest(RunnerBase):
 
     def test_from_result_missing_file_fails_open(self):
         self.assert_failed_open(self.from_result('', path=os.path.join(self.dir, 'never-written.json')))
+        self.assert_status('success', FAIL_OPEN + ' (T3 answer unusable)')
 
     def test_from_result_takes_a_fenced_json_answer(self):
         text = 'Here is my review.\n```json\n' + payload([finding('Bug', 'Blocker')]) + '\n```\n'
