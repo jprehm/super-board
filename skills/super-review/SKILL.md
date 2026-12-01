@@ -371,6 +371,13 @@ two complete builds. In order, no shortcuts:
      push). Past `config.ci_pending_timeout_min` (default 45) → Blocked 🙋. **22** (CI cannot
      start, e.g. Actions budget) → Blocked 🙋. No bypass. With the gate on, a bounce or
      rebase pass (exit 2/5) runs `gh pr ready --undo <PR>` first (run.md → "CI-green gate").
+   - **Exit 23 — Adversarial review** (fork F16; only when `adversarial_reviewer.enabled`). No
+     passing Adversarial review on this head: run the Adversarial step. Stdout has one
+     `adversarial-missing:` / `adversarial-pending:` / `adversarial-failed:` line. Nothing
+     merged; the card stays in Review. Run the Adversarial step on the pinned head (it sets
+     the `super-review/adversarial` status), route its findings, then re-run the gate. Never
+     set that status yourself, except to success "human override" after a verified human
+     `done` on this head.
    - **Exit 7 — a human merges.** `merge_policy` matched (money / auth / schema label,
      path or added-line keyword; a diff over `auto_max_lines`, default 400 — "big PR — please
      review"; `default: "human"`). `schema` means destructive only (DROP / TRUNCATE / RENAME);

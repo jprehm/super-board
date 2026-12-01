@@ -182,6 +182,8 @@ const REVIEW_MEMORY = [
   `Exit 8 = 🙋 needs you (migration for a DB the robot may not touch, failed migrate, declared human step): Blocked with the 🙋 template, exact commands from its needs-you lines, label needs-you.`,
   // Fork F1 (run.md → "CI-green gate"): only when the config has ci_required_checks.
   `CI gate (config ci_required_checks): Exit 20 = CI failed: gh pr ready --undo, label loop:ci-fix-N, Review → Ready (Blocked 🙋 at ci_fix_cap). Exit 21 = CI pending (including a required check that has not reported): stay in Review, end the report with "pinned head: <sha>" and "ci-pending since <time>"; if prior_report has both and the head is unchanged, only re-run the gate (no new review); Blocked 🙋 past ci_pending_timeout_min. Exit 22 = CI cannot start: Blocked 🙋.`,
+  // Fork F16 (ADR-0005): only when the config has adversarial_reviewer.enabled.
+  `Exit 23 = no passing Adversarial review on this head: run the Adversarial step on the pinned head, route its findings, re-run the gate; the card stays in Review. Never set the super-review/adversarial status yourself, except to success "human override" after a verified human done on this head.`,
 ]
 
 // GitHub budget (rate-limit-etiquette.md → "Price list"). Measured 2026-10-04: a

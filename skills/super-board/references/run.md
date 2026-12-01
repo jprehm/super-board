@@ -527,13 +527,20 @@ on the base branch**.
      22 → CI cannot start (`ci-cannot-start:` — STARTUP_FAILURE, e.g. exhausted Actions
           budget). Card → **Blocked** with the 🙋 template; `To unblock` = fix the runner or
           budget, then comment `done`. Never merge on local evidence.
+     Exit 23 comes only when the config has `adversarial_reviewer.enabled` (fork F16):
+     23 → no passing Adversarial review on this head: run the Adversarial step. Stdout has
+          one `adversarial-missing:` / `adversarial-pending:` / `adversarial-failed:` line.
+          Leave the card in **Review**, run the Adversarial step on $HEAD (it sets the
+          `super-review/adversarial` status), route its findings, re-run the gate. Never set
+          the status yourself, except to success "human override" after a verified human
+          `done` on this head.
    → do NOT leave a card in Review on exit 2, 3, 5, 7 or 8. A card left in Review is
      re-picked next tick and re-reviewed forever, which is the re-dispatch waste
      tracked in issue #10. Exits 4 and 6 are the exceptions: 4 simply queued, and
      6 needs a fresh review of a commit nobody has reviewed yet. Exit 77 is not a
      re-pick risk: every backend skips a card-halted card until its marker is cleared.
    → fork F1: the same holds for exits 20 and 22. Exit 21 is a third exception: it
-     waits on CI in Review.
+     waits on CI in Review. Exit 23 (fork F16) is a fourth: the Adversarial step runs in Review.
 ```
 
 **CI-green gate (fork F1).** On only when the config has `ci_required_checks`. Then:
@@ -544,7 +551,7 @@ on the base branch**.
   review, no evidence push, no worktree.
 - **Draft on the way back.** A Reviewer bounce to Ready or QA, a rebase pass (exit 2 or 5)
   and a CI fix (exit 20) run `gh pr ready --undo <PR>` first, so a project whose CI skips
-  drafts starts no CI run for the pass that follows. Exits 6, 7, 21 and 22 leave the PR's
+  drafts starts no CI run for the pass that follows. Exits 6, 7, 21, 22 and 23 leave the PR's
   state as it is.
 
 **Ordering invariant.** `Done` means "merged" — or closed as not planned on purpose, with a 🤷
