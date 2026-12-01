@@ -366,6 +366,8 @@
   // (default, the agy CLI) or "t3" (T3 Code). `model` default "Gemini 4 Neon".
   // `thought_level`: "low" | "medium" | "high" (default) | "xhigh". `timeout`:
   // how long one Adversarial review may run, default "20m".
+  // The runner is `scripts/super-board-adversarial-review.py` (exits 0 clean, 10
+  // blocking, 11 failed open; see its header). It sets that status on the head.
   "adversarial_reviewer": {
     "enabled": false,
     "backend": "agy-cli",

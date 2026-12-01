@@ -1,0 +1,402 @@
+"""Offline tests for the Adversarial review runner (fork F16, ADR-0005). Stdlib only.
+
+    python3 tests/test_adversarial_review.py
+
+A fake `agy` (tests/fixtures/fake_agy.py, shaped like real agy 1.5.20 stream-json output)
+and a fake `gh` sit first on a PATH that holds no real agy, so nothing leaves the machine.
+Each case checks only what a caller sees: the exit code, the `super-review/adversarial`
+status POSTs the fake gh recorded, and the JSON the runner prints.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
+RUNNER = os.path.join(ROOT, 'scripts', 'super-board-adversarial-review.py')
+FAKE_AGY = os.path.join(ROOT, 'tests', 'fixtures', 'fake_agy.py')
+CONTEXT = 'super-review/adversarial'
+FAIL_OPEN = 'agy unavailable — Claude reviewed alone'
+CLEAN, BLOCKING, FAILED_OPEN, HEAD_MOVED, USAGE = 0, 10, 11, 6, 64
+SHA = 'a' * 40
+OTHER = 'b' * 40
+
+FAKE_GH = r'''#!/usr/bin/env python3
+import json, os, sys
+d = os.path.dirname(os.path.abspath(__file__))
+args = sys.argv[1:]
+def read(name):
+    return open(os.path.join(d, name)).read()
+with open(os.path.join(d, 'gh-calls.jsonl'), 'a') as log:
+    log.write(json.dumps(args) + '\n')
+if args[:1] == ['api'] and '/statuses/' in ' '.join(args):
+    if os.path.exists(os.path.join(d, 'status-fail')):
+        sys.stderr.write('HTTP 500\n'); sys.exit(1)
+    fields = dict(a.split('=', 1) for a in args if '=' in a and not a.startswith('repos/'))
+    path = next(a for a in args if a.startswith('repos/'))
+    with open(os.path.join(d, 'statuses.jsonl'), 'a') as log:
+        log.write(json.dumps({'path': path, **fields}) + '\n')
+    print('{}'); sys.exit(0)
+if args[:2] == ['pr', 'diff']:
+    sys.stdout.write(read('diff')); sys.exit(0)
+if args[:2] == ['pr', 'view'] and '--json' in args:
+    fields = args[args.index('--json') + 1]
+    if fields == 'headRefName,headRefOid':
+        heads = read('heads').split()
+        n = int(read('head-reads')) if os.path.exists(os.path.join(d, 'head-reads')) else 0
+        open(os.path.join(d, 'head-reads'), 'w').write(str(n + 1))
+        print('issue-1-feature ' + heads[min(n, len(heads) - 1)]); sys.exit(0)
+    sys.stdout.write(read('meta')); sys.exit(0)
+if args[:2] == ['issue', 'view']:
+    sys.stdout.write(read('issue-' + args[2])); sys.exit(0)
+sys.stderr.write('fake gh: unexpected call: ' + ' '.join(args) + '\n')
+sys.exit(1)
+'''
+
+DIFF = ('diff --git a/calc.py b/calc.py\nnew file mode 100644\n--- /dev/null\n+++ b/calc.py\n'
+        '@@ -0,0 +1,2 @@\n+def add(a, b):\n+    return a - b\n')
+
+
+def finding(cls='Bug', severity='Blocker', prior_id='', line=2):
+    return {'prior_id': prior_id, 'class': cls, 'severity': severity, 'file': 'calc.py', 'line': line,
+            'claim': f'{cls} {severity} claim', 'evidence': 'calc.py:2 returns a - b'}
+
+
+def payload(findings=(), rechecks=()):
+    return json.dumps({'hypotheses': ['add must return the sum'], 'rechecks': list(rechecks),
+                       'findings': list(findings)})
+
+
+class RunnerTest(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+        self.bin = os.path.join(self.dir, 'bin')
+        os.makedirs(self.bin)
+        self.install('gh', FAKE_GH)
+        shutil.copy(FAKE_AGY, os.path.join(self.bin, 'agy'))
+        os.chmod(os.path.join(self.bin, 'agy'), 0o755)
+        self.write('heads', SHA)
+        self.write('diff', DIFF)
+        self.write('meta', json.dumps({
+            'files': [{'path': 'calc.py'}], 'labels': [], 'body': 'Builder says: adds add(). Closes #1',
+            'additions': 2, 'deletions': 0, 'changedFiles': 1, 'title': 'Add add()', 'headRefOid': SHA,
+            'baseRefName': 'main', 'closingIssuesReferences': [{'number': 1}]}))
+        self.write('issue-1', json.dumps({'number': 1, 'title': 'add', 'body':
+                                          '## Acceptance Criteria\n- [ ] add(a, b) returns the sum'}))
+        self.config = {'repo': {'remote': 'https://github.com/acme/app'},
+                       'adversarial_reviewer': {'enabled': True, 'model': 'Gemini 4 Neon',
+                                                'thought_level': 'high', 'timeout': '20m'}}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def install(self, name, text):
+        self.write(name, text)
+        os.chmod(os.path.join(self.bin, name), 0o755)
+
+    def write(self, name, text):
+        with open(os.path.join(self.bin, name), 'w') as stream:
+            stream.write(text)
+
+    def read(self, name):
+        with open(os.path.join(self.bin, name)) as stream:
+            return stream.read()
+
+    def lines(self, name):
+        path = os.path.join(self.bin, name)
+        if not os.path.exists(path):
+            return []
+        with open(path) as stream:
+            return [json.loads(line) for line in stream if line.strip()]
+
+    def run_runner(self, *extra, agy_mode='success', agy_payload=None, prior=None, env=None, head=SHA):
+        config_path = os.path.join(self.dir, 'config.json')
+        with open(config_path, 'w') as stream:
+            json.dump(self.config, stream)
+        command = [sys.executable, RUNNER, '--config', config_path, '--pr', '7', '--head', head]
+        if prior is not None:
+            prior_path = os.path.join(self.dir, 'prior.json')
+            with open(prior_path, 'w') as stream:
+                json.dump(prior, stream)
+            command += ['--prior', prior_path]
+        environment = {'PATH': f'{self.bin}:/usr/bin:/bin', 'HOME': self.dir,
+                       'SB_AGY_TEST_LOG': os.path.join(self.bin, 'agy-calls.jsonl'),
+                       'SB_AGY_TEST_MODE': agy_mode,
+                       'SB_GITHUB_HALT_FILE': os.path.join(self.dir, 'github-halt.json'),
+                       'SB_GITHUB_RETRY_DELAY': '0', **(env or {})}
+        if agy_payload is not None:
+            environment['SB_AGY_TEST_PAYLOAD'] = agy_payload
+        result = subprocess.run(command + list(extra), capture_output=True, text=True, env=environment,
+                                cwd=self.dir, timeout=60)
+        self.stderr = result.stderr
+        try:
+            self.out = json.loads(result.stdout)
+        except ValueError:
+            self.out = None
+        return result.returncode
+
+    def assert_status(self, state, description_part=None, sha=SHA):
+        statuses = self.lines('statuses.jsonl')
+        self.assertEqual(len(statuses), 1, f'one status write expected, got {statuses}; stderr: {self.stderr}')
+        status = statuses[0]
+        self.assertEqual(status['path'], f'repos/acme/app/statuses/{sha}')
+        self.assertEqual(status['context'], CONTEXT)
+        self.assertEqual(status['state'], state)
+        self.assertLessEqual(len(status['description']), 140)
+        if description_part:
+            self.assertIn(description_part, status['description'])
+        return status
+
+    def assert_failed_open(self, code):
+        self.assertEqual(code, FAILED_OPEN, self.stderr)
+        self.assert_status('success', FAIL_OPEN)
+        self.assertEqual(self.out['verdict'], 'failed-open')
+        self.assertTrue(self.out['reason'])
+        self.assertEqual(self.out['findings'], [])
+
+    # --- verdicts from a real agy call -------------------------------------------------
+
+    def test_clean_findings_set_success_and_exit_clean(self):
+        code = self.run_runner(agy_payload=payload())
+        self.assertEqual(code, CLEAN, self.stderr)
+        self.assert_status('success', 'clean')
+        self.assertEqual(self.out['verdict'], 'clean')
+        self.assertEqual(self.out['findings'], [])
+        self.assertEqual(self.out['head'], SHA)
+
+    def test_a_blocker_sets_failure_and_exits_blocking_with_full_findings(self):
+        code = self.run_runner(agy_payload=payload([finding('Bug', 'Blocker')]))
+        self.assertEqual(code, BLOCKING, self.stderr)
+        self.assert_status('failure', 'G1')
+        self.assertEqual(self.out['verdict'], 'blocking')
+        [item] = self.out['findings']
+        for key, want in (('class', 'Bug'), ('severity', 'Blocker'), ('file', 'calc.py'), ('line', 2),
+                          ('claim', 'Bug Blocker claim'), ('evidence', 'calc.py:2 returns a - b'), ('id', 'G1')):
+            self.assertEqual(item[key], want)
+        self.assertTrue(item['blocking'])
+
+    def test_a_should_fix_blocks(self):
+        code = self.run_runner(agy_payload=payload([finding('Verification miss', 'Should-fix')]))
+        self.assertEqual(code, BLOCKING, self.stderr)
+        self.assert_status('failure')
+
+    def test_only_nits_over_engineering_and_deepening_are_clean(self):
+        # Over-engineering is always Should-fix in super-review, but never blocks on its own.
+        code = self.run_runner(agy_payload=payload([finding('Scope drift', 'Nit'),
+                                                    finding('Over-engineering', 'Should-fix'),
+                                                    finding('Bug', 'Deepening')]))
+        self.assertEqual(code, CLEAN, self.stderr)
+        self.assert_status('success', 'clean')
+        self.assertEqual(len(self.out['findings']), 3)
+        self.assertFalse(any(f['blocking'] for f in self.out['findings']))
+
+    def test_model_comes_from_config_model_and_thought_level(self):
+        self.config['adversarial_reviewer'].update(thought_level='xhigh', timeout='7m')
+        self.run_runner(agy_payload=payload())
+        [call] = self.lines('agy-calls.jsonl')
+        args = call['args']
+        self.assertEqual(args[args.index('--model') + 1], 'Gemini 4 Neon (XHigh)')
+        self.assertEqual(args[args.index('--print-timeout') + 1], '7m')
+        self.assertIn('--json-schema', args)
+
+    def test_agy_runs_tool_less_with_context_on_stdin_not_argv(self):
+        self.run_runner(agy_payload=payload())
+        [call] = self.lines('agy-calls.jsonl')
+        args = call['args']
+        self.assertEqual(json.loads(args[args.index('--settings') + 1]), {'toolPermission': 'strict'})
+        self.assertEqual(args[args.index('--mode') + 1], 'plan')
+        self.assertNotIn('-p', args)
+        self.assertNotIn('--dangerously-skip-permissions', args)
+        message = json.loads(call['stdin'])
+        self.assertEqual(message['event'], 'user')
+        content = message['message']['content']
+        for part in ('return a - b', 'add(a, b) returns the sum', 'Builder says', 'Add add()'):
+            self.assertIn(part, content)
+            self.assertFalse(any(part in a for a in args), f'{part!r} must not be in argv')
+
+    # --- fail open ---------------------------------------------------------------------
+
+    def test_agy_non_zero_exit_fails_open(self):
+        self.assert_failed_open(self.run_runner(agy_mode='exit', env={'SB_AGY_TEST_EXIT': '1'}))
+
+    def test_agy_non_zero_exit_fails_open_even_with_a_payload(self):
+        self.assert_failed_open(self.run_runner(agy_payload=payload([finding()]), env={'SB_AGY_TEST_EXIT': '3'}))
+        self.assertIn('exited 3', self.out['reason'])
+
+    def test_agy_print_timeout_fails_open(self):
+        # stream-json print timeout: exit 0, status SUCCESS, finished_reason print_timeout.
+        self.assert_failed_open(self.run_runner(agy_mode='timeout'))
+        self.assertIn('print_timeout', self.out['reason'])
+
+    def test_agy_hanging_past_the_limit_fails_open(self):
+        self.config['adversarial_reviewer']['timeout'] = '1s'
+        self.assert_failed_open(self.run_runner(agy_mode='hang', env={'SB_ADVERSARIAL_GRACE_S': '0'}))
+
+    def test_agy_non_success_status_fails_open(self):
+        self.assert_failed_open(self.run_runner(agy_mode='error'))
+
+    def test_denied_tool_with_empty_response_fails_open(self):
+        self.assert_failed_open(self.run_runner(agy_mode='denied'))
+        self.assertIn('denied', self.out['reason'])
+
+    def test_no_result_event_fails_open(self):
+        self.assert_failed_open(self.run_runner(agy_mode='noresult'))
+
+    def test_schema_mismatch_fails_open(self):
+        bad = [json.dumps({'findings': [finding()]}),  # rechecks/hypotheses missing
+               payload([{**finding(), 'severity': 'Critical'}]),
+               payload([{**finding(), 'line': '2'}]),
+               payload([{**finding(), 'extra': 1}])]
+        for text in bad:
+            with self.subTest(text=text):
+                os.remove(os.path.join(self.bin, 'statuses.jsonl')) if self.lines('statuses.jsonl') else None
+                self.assert_failed_open(self.run_runner(agy_payload=text))
+                self.assertIn('schema', self.out['reason'])
+
+    def test_agy_missing_fails_open(self):
+        os.remove(os.path.join(self.bin, 'agy'))
+        self.assert_failed_open(self.run_runner())
+        self.assertIn('not installed', self.out['reason'])
+
+    def test_agy_that_cannot_start_fails_open(self):
+        os.chmod(os.path.join(self.bin, 'agy'), 0o644)
+        self.assert_failed_open(self.run_runner())
+
+    def test_agy_undecodable_output_fails_open(self):
+        self.install('agy', '#!/bin/sh\ncat >/dev/null\nprintf "\\377\\376 not utf-8\\n"\n')
+        self.assert_failed_open(self.run_runner())
+
+    # --- head pinning and earlier findings ---------------------------------------------
+
+    def test_status_always_goes_on_the_expected_head(self):
+        for mode, text in (('success', payload()), ('success', payload([finding()])), ('error', None)):
+            with self.subTest(mode=mode, text=text):
+                os.remove(os.path.join(self.bin, 'statuses.jsonl')) if self.lines('statuses.jsonl') else None
+                self.run_runner(agy_mode=mode, agy_payload=text)
+                self.assert_status(self.lines('statuses.jsonl')[0]['state'], sha=SHA)
+
+    def test_head_moved_before_review_sets_no_status(self):
+        self.write('heads', OTHER)
+        meta = json.loads(self.read('meta'))
+        self.write('meta', json.dumps({**meta, 'headRefOid': OTHER}))
+        self.assertEqual(self.run_runner(agy_payload=payload()), HEAD_MOVED)
+        self.assertEqual(self.lines('statuses.jsonl'), [])
+        self.assertEqual(self.lines('agy-calls.jsonl'), [])
+
+    def test_head_moved_during_the_diff_read_sets_no_status(self):
+        self.write('heads', OTHER)  # metadata still shows SHA, the re-read after the diff does not
+        self.assertEqual(self.run_runner(agy_payload=payload()), HEAD_MOVED)
+        self.assertEqual(self.lines('statuses.jsonl'), [])
+
+    def test_earlier_findings_reach_agy_and_keep_their_ids(self):
+        prior = [{'id': 'G3', 'class': 'Bug', 'severity': 'Blocker', 'file': 'calc.py', 'line': 2,
+                  'claim': 'subtracts instead of adding', 'evidence': 'return a - b'}]
+        code = self.run_runner(prior=prior, agy_payload=payload(
+            [finding('Bug', 'Blocker', prior_id='G3'), finding('Gap', 'Nit')],
+            [{'id': 'G3', 'verdict': 'not fixed', 'evidence': 'calc.py:2 still a - b'}]))
+        [call] = self.lines('agy-calls.jsonl')
+        self.assertIn('subtracts instead of adding', json.loads(call['stdin'])['message']['content'])
+        self.assertEqual(code, BLOCKING)
+        self.assertEqual([f['id'] for f in self.out['findings']], ['G3', 'G4'])
+        self.assertEqual(self.out['rechecks'][0]['verdict'], 'not fixed')
+
+    def test_a_not_fixed_earlier_blocker_still_blocks_when_not_re_reported(self):
+        prior = {'findings': [{'id': 'G1', 'class': 'Bug', 'severity': 'Blocker', 'file': 'calc.py', 'line': 2,
+                               'claim': 'subtracts', 'evidence': 'a - b'}]}
+        code = self.run_runner(prior=prior, agy_payload=payload(
+            [], [{'id': 'G1', 'verdict': 'not fixed', 'evidence': 'still a - b'}]))
+        self.assertEqual(code, BLOCKING, self.stderr)
+        self.assertEqual(self.out['findings'][0]['id'], 'G1')
+
+    def test_a_fixed_earlier_finding_clears(self):
+        prior = [{'id': 'G1', 'class': 'Bug', 'severity': 'Blocker', 'file': 'calc.py', 'line': 2,
+                  'claim': 'subtracts', 'evidence': 'a - b'}]
+        code = self.run_runner(prior=prior, agy_payload=payload(
+            [], [{'id': 'G1', 'verdict': 'fixed', 'evidence': 'calc.py:2 returns a + b'}]))
+        self.assertEqual(code, CLEAN, self.stderr)
+        self.assert_status('success', 'clean')
+
+    # --- --from-result (T3 backend hands the payload in) ---------------------------------
+
+    def from_result(self, text, *extra):
+        path = os.path.join(self.dir, 'result.json')
+        with open(path, 'w') as stream:
+            stream.write(text)
+        os.remove(os.path.join(self.bin, 'agy'))
+        code = self.run_runner('--from-result', path, *extra)
+        self.assertEqual([c for c in self.lines('gh-calls.jsonl') if c[:1] != ['api']], [],
+                         '--from-result must make no GitHub reads')
+        return code
+
+    def test_from_result_clean(self):
+        self.assertEqual(self.from_result(payload([finding('Gap', 'Nit')])), CLEAN, self.stderr)
+        self.assert_status('success', 'clean')
+        self.assertEqual(self.out['source'], 'result')
+
+    def test_from_result_blocking(self):
+        self.assertEqual(self.from_result(payload([finding('Bug', 'Should-fix')])), BLOCKING, self.stderr)
+        self.assert_status('failure')
+        self.assertEqual(self.out['findings'][0]['class'], 'Bug')
+
+    def test_from_result_fail_open(self):
+        for text in ('not json', json.dumps({'findings': 'none'})):
+            with self.subTest(text=text):
+                os.remove(os.path.join(self.bin, 'statuses.jsonl')) if self.lines('statuses.jsonl') else None
+                if not os.path.exists(os.path.join(self.bin, 'agy')):
+                    shutil.copy(FAKE_AGY, os.path.join(self.bin, 'agy'))
+                self.assert_failed_open(self.from_result(text))
+
+    # --- edges ---------------------------------------------------------------------------
+
+    def test_no_status_flag_sets_nothing_but_reports(self):
+        code = self.run_runner('--no-status', agy_payload=payload([finding()]))
+        self.assertEqual(code, BLOCKING)
+        self.assertEqual(self.lines('statuses.jsonl'), [])
+        self.assertFalse(self.out['status']['set'])
+        self.assertEqual(self.out['status']['state'], 'failure')
+
+    def test_status_write_failure_has_its_own_exit(self):
+        self.write('status-fail', '')
+        self.assertEqual(self.run_runner(agy_payload=payload()), 12)
+        self.assertFalse(self.out['status']['set'])
+
+    def test_status_write_that_cannot_start_exits_12_with_json(self):
+        path = os.path.join(self.dir, 'result.json')
+        with open(path, 'w') as stream:
+            stream.write(payload())
+        os.remove(os.path.join(self.bin, 'gh'))
+        self.assertEqual(self.run_runner('--from-result', path, env={'PATH': self.bin}), 12, self.stderr)
+        self.assertEqual(self.out['verdict'], 'clean')
+        self.assertFalse(self.out['status']['set'])
+
+    def test_a_halted_run_sets_no_status(self):
+        path = os.path.join(self.dir, 'result.json')
+        with open(path, 'w') as stream:
+            stream.write(payload())
+        with open(os.path.join(self.dir, 'github-halt.json'), 'w') as stream:
+            stream.write('{"reason": "test"}')
+        self.assertEqual(self.run_runner('--from-result', path), 79)
+        self.assertEqual(self.lines('statuses.jsonl'), [])
+
+    def test_usage_errors_exit_64(self):
+        self.assertEqual(self.run_runner(head='abc'), USAGE)
+        self.config['adversarial_reviewer']['thought_level'] = 'max'
+        self.assertEqual(self.run_runner(), USAGE)
+        self.assertEqual(self.lines('statuses.jsonl'), [])
+
+    def test_pr_without_linked_issue_still_reviews(self):
+        meta = json.loads(self.read('meta'))
+        self.write('meta', json.dumps({**meta, 'closingIssuesReferences': []}))
+        self.assertEqual(self.run_runner(agy_payload=payload()), CLEAN, self.stderr)
+        self.assertIn('no linked issue', json.loads(self.lines('agy-calls.jsonl')[0]['stdin'])['message']['content'])
+
+
+if __name__ == '__main__':
+    unittest.main()
