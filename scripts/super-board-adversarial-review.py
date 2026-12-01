@@ -54,7 +54,8 @@ for a child with no schema parameter). No agy call, no status; head moved → 6.
 backend is "t3" (else 64: a hand-made clean payload must not clear the status under agy-cli).
 It skips the context reads but still re-reads the PR head (moved → 6, no status), then runs
 the same check, status and output as the CLI. The answer may be bare JSON or the last ```json
-fenced block in text; missing, empty, unparseable or off-schema → failed open (11), like agy.
+fenced block in text; missing, empty, unparseable or off-schema → failed open (11, or 14 with an
+earlier Gemini blocker still open), like agy.
 --no-status computes everything but sets no status (smoke checks).
 
 Between rounds (fork F16, #44): the output's "report_line" is one hidden HTML-comment line
@@ -177,7 +178,7 @@ T3_RULE = (
     '.task verbatim (the CLI prompt plus its JSON schema). When it finishes, save task_status .summary (its final '
     'answer, as is) to a file. (c) Run the runner with --from-result <that file> and the same --config --pr --head --card --prior: '
     'it re-checks the head, checks the answer against the schema, sets the status and prints the same JSON and '
-    'report_line, with the same exits (no answer, or one that is not JSON or misses the schema = 11 failed open). '
+    'report_line, with the same exits (no answer, or one that is not JSON or misses the schema = 11 failed open, 14 with an earlier Gemini blocker still open). '
     'If T3 tools (delegate_task) are not available, run the agy-cli command above instead and put '
     '"⚠️ T3 tools unavailable — Adversarial review ran on agy-cli" in the report.'
 )

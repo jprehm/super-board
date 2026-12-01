@@ -470,7 +470,7 @@ child task, so it shows as its own thread. Same background start, same wait:
 3. `python3 .claude/bin/super-board-adversarial-review.py --config <cfg> --pr <PR> --head <sha> --card <N> --prior <file> --from-result <answer file> > adversarial.json`.
    It re-reads the head (moved → 6, no status), checks the answer against the schema, sets the
    status and prints the same JSON and `report_line` as the CLI path, with the same exits: no
-   answer, or one that is not JSON or misses the schema → 11 failed open.
+   answer, or one that is not JSON or misses the schema → 11 failed open (14 with an earlier Gemini blocker still open).
 
 T3 tools (`delegate_task`) not available in this session → run the CLI command above instead and
 put `⚠️ T3 tools unavailable — Adversarial review ran on agy-cli` in the report.
