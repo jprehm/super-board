@@ -460,10 +460,13 @@ child task, so it shows as its own thread. Same background start, same wait:
 1. `python3 .claude/bin/super-board-adversarial-review.py --config <cfg> --pr <PR> --head <sha> --card <N> --prior <file> --print-request > request.json`
    prints the exact prompt and JSON schema the CLI sends agy, plus `provider`, `model`,
    `thought_level` and `.task` (prompt + schema). No agy call, no status. Exit 6 = head moved.
-2. Start a T3 `delegate_task` child: provider `antigravity`, model `gemini-4-neon`,
-   `thought_level` from `request.json` (the config's `adversarial_reviewer.thought_level`),
-   read-only (no tools, no file writes, no GitHub), prompt = `jq -r .task request.json` verbatim.
-   Save its final answer to a file.
+2. Start a T3 `delegate_task` child: `target` provider `antigravity`, model `gemini-4-neon`,
+   `thought_level` from `request.json` (the config's `adversarial_reviewer.thought_level`) as the
+   target option `orchestrator_capabilities` names; `interactionMode: plan`, `role: review`;
+   read-only (it must not edit, run tools or touch GitHub; T3 has no read-only runtime mode, so the
+   prompt and plan mode carry it); `task` = `jq -r .task request.json` verbatim (no schema
+   parameter exists, so the schema rides in the task). When it finishes, save `task_status`'s
+   `summary` as is to a file (the runner takes bare JSON or the last ```json block in it).
 3. `python3 .claude/bin/super-board-adversarial-review.py --config <cfg> --pr <PR> --head <sha> --card <N> --prior <file> --from-result <answer file> > adversarial.json`.
    It re-reads the head (moved → 6, no status), checks the answer against the schema, sets the
    status and prints the same JSON and `report_line` as the CLI path, with the same exits: no
