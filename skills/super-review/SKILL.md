@@ -459,7 +459,7 @@ child task, so it shows as its own thread. Same background start, same wait:
 
 1. `python3 .claude/bin/super-board-adversarial-review.py --config <cfg> --pr <PR> --head <sha> --card <N> --prior <file> --print-request > request.json`
    prints the exact prompt and JSON schema the CLI sends agy, plus `provider`, `model`,
-   `thought_level` and `.task` (prompt + schema). No agy call, no status. Exit 6 = head moved.
+   `thought_level` and `.task` (prompt + schema). No agy call, no status. Exit 6 = head moved; exit 15 = held (start no child, as exit 15 below).
 2. Start a T3 `delegate_task` child: `target` provider `antigravity`, model `gemini-4-neon`,
    `thought_level` from `request.json` (the config's `adversarial_reviewer.thought_level`) as the
    target option `orchestrator_capabilities` names; `interactionMode: plan`, `role: review`;
@@ -492,6 +492,10 @@ it before any route, report or exit, including a step 3b bounce.
   Only a later Gemini pass that no longer reports it, or the human override, clears it.
 - **12** the status write failed — run it once more; still 12 → Blocked 🙋 (the gate would
   refuse anyway). Never write the status by hand.
+- **15** held — the newest status on this head is a human override, and it holds for this head:
+  no agy call, no status write (a re-ask after a merge-policy 🙋 must not loop back to the
+  dispute). Keep the overridden rows `disputed · overridden`, end the report with its
+  `report_line` (it keeps `--prior`), and run the merge protocol. A new head gets a new review.
 - **6** head moved — your evidence is void too; leave the card in Review (as gate exit 6).
 - **77** / **79** card-halt / run-halt — the read-halt rules above, no status set.
 - **64** / **66** bad config or input — Blocked 🙋 quoting stderr; do not re-run the gate.
@@ -542,6 +546,9 @@ to this exact head whose scope is this dispute of exactly those G-ids (super-boa
 and only then sets success "human override" (description `human override — @<login> commented
 done on the dispute of G1, G3`). A `done` on a merge-policy, migration or other 🙋 request, or on
 a dispute of other G-ids, is refused (13): post the dispute block and ask again.
+Once set, the override holds for that head: later rounds there exit 15 (held) instead of
+re-running Gemini, so never re-run `--human-override` on it (a newer merge-policy 🙋 would make it
+refuse); a new head needs a new Adversarial review.
 **0** → resolve each disputed thread with a reply naming the approver (repos that require
 resolved conversations refuse the merge otherwise), mark the rows `disputed · overridden by
 @<login>`, and run the merge protocol. **13** → no such `done`: the 🙋 dispute block above,

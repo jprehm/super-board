@@ -68,7 +68,9 @@ reads the newest trusted 🙋 approval-request pinned to this exact head with su
 with the scope of the Reviewer's dispute of exactly those G-ids, and only after an unedited trusted
 human `done` replying to it sets success "human override — @<login> …". A `done` on any other 🙋
 request (merge policy, migration, a dispute of other G-ids) is refused (13). No agy call, no
-findings input. Refused, it prints the `approval-request:` marker for this head and these G-ids
+findings input. The override holds for this head: a later run, --print-request or --from-result
+on it exits 15 (held) without calling agy or writing the status, so a re-ask after a merge-policy
+🙋 does not loop back to the dispute; a new head needs a new review. Refused, it prints the `approval-request:` marker for this head and these G-ids
 that the Reviewer's 🙋 dispute block carries.
 
 --prompt prints LANE_RULE, the Review lane's Adversarial step, for the lane backends; with
@@ -79,6 +81,8 @@ Exit codes:
   10  blocking: status failure, a Blocker or Should-fix finding
   11  failed open: status success, "Adversarial review skipped — Claude reviewed alone (…)"
   14  failed open with an earlier Gemini blocker still open: status failure, `open_blockers` names it
+  15  held: the newest status on --head is a human override, which holds for that head; no agy call,
+      no status write, the report_line keeps --prior (also --print-request and --from-result)
   12  the verdict stands but the status write failed (the merge gate will refuse)
   13  --human-override refused: no trusted human `done` on the dispute request for this head (no status)
   6   the PR head is not --head (moved): no review, no status
@@ -107,9 +111,10 @@ _approval_spec = importlib.util.spec_from_file_location("approval", Path(__file_
 approval = importlib.util.module_from_spec(_approval_spec)
 _approval_spec.loader.exec_module(approval)
 
-CLEAN, BLOCKING, FAILED_OPEN, STATUS_FAILED, OVERRIDE_REFUSED, SKIPPED_BLOCKED, HEAD_MOVED, USAGE, NO_INPUT = (
-    0, 10, 11, 12, 13, 14, 6, 64, 66)
+CLEAN, BLOCKING, FAILED_OPEN, STATUS_FAILED, OVERRIDE_REFUSED, SKIPPED_BLOCKED, HELD, HEAD_MOVED, USAGE, NO_INPUT = (
+    0, 10, 11, 12, 13, 14, 15, 6, 64, 66)
 CONTEXT = "super-review/adversarial"
+OVERRIDE = "human override — "
 FAIL_OPEN = "Adversarial review skipped — Claude reviewed alone"
 # The report comment carries this round's Gemini findings on one hidden line, so the next round
 # (on any Host, after the worktree is gone) passes the report as --prior.
@@ -156,7 +161,7 @@ LANE_RULE = (
     'findings (the report\'s super-review:adversarial line) and never your current findings. Exit 0 clean, 10 blocking, '
     '11 failed open (report ⚠️ "Adversarial review skipped — Claude reviewed alone"), 14 the same with an earlier '
     'Gemini blocker still open (same ⚠️; status failure; run it once more, then route or dispute its open_blockers '
-    'yourself), 12 status write failed (run it once more, else Blocked 🙋), 6 head moved (review the new head), 77/79 card-halt/run-halt as above. '
+    'yourself), 12 status write failed (run it once more, else Blocked 🙋), 15 held (a human override already passed this head: no agy, no status; keep its rows disputed · overridden and run the merge protocol), 6 head moved (review the new head), 77/79 card-halt/run-halt as above. '
     'Post each new Gemini finding as a line thread "<owner> [reviewer:gemini] <label>", give it its own R-id with '
     'source gemini G<n> in the report, and route an undisputed blocking one like your own ([builder] → Ready, '
     '[qa] → QA). Dispute one only with file:line proof: mark it disputed and send the card to Blocked 🙋 needs-you '
@@ -172,7 +177,7 @@ LANE_RULE = (
 T3_RULE = (
     'Backend t3 (adversarial_reviewer.backend): run that review as a T3 Code child task, not the agy CLI. '
     '(a) Run the runner with --print-request instead (same --config --pr --head --card --prior) > request.json; '
-    'exit 6 = head moved. (b) Start a T3 delegate_task child: target provider antigravity, model gemini-4-neon, thought_level '
+    'exit 6 = head moved, exit 15 = held (start no child; as exit 15 above). (b) Start a T3 delegate_task child: target provider antigravity, model gemini-4-neon, thought_level '
     'from request.json (adversarial_reviewer.thought_level) as the target option orchestrator_capabilities names, '
     'interactionMode plan, role review, read-only (it must not edit, run tools or touch GitHub), task = request.json '
     '.task verbatim (the CLI prompt plus its JSON schema). When it finishes, save task_status .summary (its final '
@@ -456,11 +461,29 @@ def human_override(repo, pr, head, card, ids):
         out["approval_request"] = approval.marker(approval.request_for(repo, pr, head, dispute_scope(ids)))
         return OVERRIDE_REFUSED, out
     github_read.check_halt(card)
-    description = f"human override — @{verdict['approver']} commented done on the dispute of {', '.join(ids)}"[:140]
+    description = f"{OVERRIDE}@{verdict['approver']} commented done on the dispute of {', '.join(ids)}"[:140]
     written = set_status(repo, head, "success", description)
     out.update(verdict="human-override", reason=verdict["why"],
                status={"context": CONTEXT, "state": "success", "description": description, "set": written})
     return (CLEAN if written else STATUS_FAILED), out
+
+
+def override_on(repo, head, card):
+    """The human override description when it is the newest status of CONTEXT on head, else None.
+    An override holds for its head: a later round there must not overwrite it (#44, no 🙋 loop)."""
+    _, statuses = github_read.read(["api", f"repos/{repo}/commits/{head}/statuses?per_page=100"], "array", card=card)
+    newest = next((s for s in statuses if isinstance(s, dict) and s.get("context") == CONTEXT), {})
+    description = newest.get("description") or ""
+    return description if newest.get("state") == "success" and description.startswith(OVERRIDE) else None
+
+
+def held(pr, head, description, prior, last):
+    """(exit, output) for a head a human override already passed: no agy, no status write."""
+    return HELD, {"verdict": "held", "pr": pr, "head": head,
+                  "reason": "a human override already passed this head; a new head needs a new review",
+                  "status": {"context": CONTEXT, "state": "success", "description": description, "set": False},
+                  "findings": [], "rechecks": [], "hypotheses": [], "open_blockers": [],
+                  "report_line": report_line(prior, head, last)}
 
 
 def gather(repo, pr, head, card):
@@ -663,15 +686,24 @@ def main():
                 print(json.dumps(out, indent=1, ensure_ascii=False))
             return code
         prior, last = load_prior(args.prior)
+        hold = None
         if args.from_result:
+            hold = None if args.no_status else override_on(repo, args.head, args.card)
             # The child reviewed some head; the status only ever goes on the expected one.
-            if head_now(repo, args.pr, args.card) != args.head:
+            if hold is None and head_now(repo, args.pr, args.card) != args.head:
                 return head_moved(args.pr, args.head)
-            payload, reason = read_result(args.from_result)
+            if hold is None:
+                payload, reason = read_result(args.from_result)
         else:
             context = gather(repo, args.pr, args.head, args.card)
             if context is None:
                 return head_moved(args.pr, args.head)
+            hold = None if args.no_status else override_on(repo, args.head, args.card)
+        if hold is not None:
+            code, out = held(args.pr, args.head, hold, prior, last)
+            print(json.dumps(out, indent=1, ensure_ascii=False))
+            return code
+        if not args.from_result:
             prompt = prompt_for(args.pr, args.head, context, prior)
             if args.print_request:
                 schema = json.dumps(SCHEMA)

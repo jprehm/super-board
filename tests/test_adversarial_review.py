@@ -34,6 +34,12 @@ def read(name):
     return open(os.path.join(d, name)).read()
 with open(os.path.join(d, 'gh-calls.jsonl'), 'a') as log:
     log.write(json.dumps(args) + '\n')
+if args[:1] == ['api'] and '/commits/' in args[-1] and '/statuses' in args[-1] and '-X' not in args:
+    sha = args[-1].split('/commits/')[1].split('/')[0]
+    path = os.path.join(d, 'statuses.jsonl')
+    posted = [json.loads(l) for l in open(path) if l.strip()] if os.path.exists(path) else []
+    print(json.dumps([{k: s[k] for k in ('context', 'state', 'description')}
+                      for s in reversed(posted) if s['path'].endswith('/statuses/' + sha)])); sys.exit(0)
 if args[:1] == ['api'] and '/statuses/' in ' '.join(args):
     if os.path.exists(os.path.join(d, 'status-fail')):
         sys.stderr.write('HTTP 500\n'); sys.exit(1)
@@ -622,7 +628,7 @@ class HumanOverrideTest(RunnerBase):
     """--human-override: the one way the Reviewer sets super-review/adversarial to success itself,
     and only on a trusted `done` replying to the Reviewer's own dispute 🙋 for those G-ids."""
 
-    OVERRIDDEN, REFUSED = 0, 13
+    OVERRIDDEN, REFUSED, HELD = 0, 13, 15
 
     def setUp(self):
         super().setUp()
@@ -737,6 +743,66 @@ class HumanOverrideTest(RunnerBase):
         self.assertEqual(self.override('--from-result', path), USAGE)
         self.assertEqual(self.override(prior=[]), USAGE)
         self.assertEqual(self.lines('statuses.jsonl'), [])
+
+
+    # --- a human override holds for its head (#44: no loop back to 🙋) ------------------
+
+    def overridden_after_blocking(self):
+        """Round 1 G1 blocking, the dispute done, the override set, then a newer merge-policy 🙋 done."""
+        self.assertEqual(self.run_runner(agy_payload=payload([finding()])), BLOCKING, self.stderr)
+        report = self.out['report_line']
+        block = self.dispute_block()
+        self.comments(gh_comment(7, block, 1), gh_comment(7, 'done', 2))
+        self.assertEqual(self.override(), self.OVERRIDDEN, self.stderr)
+        self.comments(gh_comment(7, block, 1), gh_comment(7, 'done', 2),
+                      gh_comment(7, request_block(), 3), gh_comment(7, 'done', 4))
+        return report, len(self.lines('agy-calls.jsonl'))
+
+    def assert_held(self, code, report, calls):
+        self.assertEqual(code, self.HELD, self.stderr)
+        self.assertEqual([s['state'] for s in self.lines('statuses.jsonl')], ['failure', 'success'],
+                         'a later round on the overridden head must not write the status')
+        self.assertEqual(len(self.lines('agy-calls.jsonl')), calls, 'a held head never calls agy')
+        self.assertEqual(self.out['verdict'], 'held')
+        self.assertTrue(self.out['status']['description'].startswith('human override'))
+        self.assertFalse(self.out['status']['set'])
+        self.assertEqual(self.out['report_line'], report, 'the earlier Gemini findings carry over')
+
+    def test_a_later_round_on_the_overridden_head_keeps_the_override(self):
+        report, calls = self.overridden_after_blocking()
+        code = self.run_runner(prior_text=report, agy_payload=payload([finding(prior_id='G1')]))
+        self.assert_held(code, report, calls)
+
+    def test_a_t3_round_on_the_overridden_head_is_held_too(self):
+        report, calls = self.overridden_after_blocking()
+        self.config['adversarial_reviewer']['backend'] = 't3'
+        self.assertEqual(self.run_runner('--print-request', prior_text=report), self.HELD, self.stderr)
+        self.assertNotIn('task', self.out)
+        path = os.path.join(self.dir, 'result.json')
+        with open(path, 'w') as stream:
+            stream.write(payload([finding(prior_id='G1')]))
+        self.assert_held(self.run_runner('--from-result', path, prior_text=report), report, calls)
+
+    def test_a_newer_runner_result_after_the_override_is_not_held(self):
+        report, _ = self.overridden_after_blocking()
+        with open(os.path.join(self.bin, 'statuses.jsonl'), 'a') as log:
+            log.write(json.dumps({'path': f'repos/acme/app/statuses/{SHA}', 'context': CONTEXT,
+                                  'state': 'failure', 'description': '1 blocking: G1 Blocker'}) + '\n')
+        self.assertEqual(self.run_runner(prior_text=report, agy_payload=payload([finding(prior_id='G1')])),
+                         BLOCKING, self.stderr)
+
+    def test_a_clean_success_is_not_a_hold(self):
+        self.assertEqual(self.run_runner(agy_payload=payload()), CLEAN, self.stderr)
+        self.assertEqual(self.run_runner(agy_payload=payload([finding()])), BLOCKING, self.stderr)
+
+    def test_a_new_head_needs_a_new_review(self):
+        report, calls = self.overridden_after_blocking()
+        self.write('heads', OTHER)
+        meta = json.loads(self.read('meta'))
+        self.write('meta', json.dumps(dict(meta, headRefOid=OTHER)))
+        code = self.run_runner(prior_text=report, head=OTHER, agy_payload=payload([finding(prior_id='G1')]))
+        self.assertEqual(code, BLOCKING, self.stderr)
+        self.assertEqual(self.lines('statuses.jsonl')[-1]['path'], f'repos/acme/app/statuses/{OTHER}')
 
 
 if __name__ == '__main__':
