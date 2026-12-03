@@ -370,7 +370,7 @@
   // `thought_level`: "low" | "medium" | "high" (default) | "xhigh". `timeout`:
   // how long one Adversarial review may run, default "20m".
   // The runner is `scripts/super-board-adversarial-review.py` (exits 0 clean, 10
-  // blocking, 11 failed open, 13 human override refused; see its header). It sets that status on the head.
+  // blocking, 11 failed open, 13 Claude dispute refused; see its header). It sets that status on the head.
   "adversarial_reviewer": {
     "enabled": false,
     "backend": "agy-cli",

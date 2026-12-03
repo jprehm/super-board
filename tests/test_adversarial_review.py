@@ -457,7 +457,7 @@ class RunnerTest(RunnerBase):
         self.assertEqual(self.lines('statuses.jsonl'), [])
 
     def test_print_request_takes_no_result_or_override(self):
-        self.assertEqual(self.run_runner('--print-request', '--human-override'), USAGE)
+        self.assertEqual(self.run_runner('--print-request', '--dispute', 'x.json'), USAGE)
         self.assertEqual(self.run_runner('--print-request', '--from-result', 'x.json'), USAGE)
 
     # --- edges ---------------------------------------------------------------------------
@@ -609,172 +609,142 @@ class RunnerTest(RunnerBase):
         self.assert_status('success', 'clean')
 
 
-REQUEST_SCOPE = 'c' * 64
+class ClaudeDisputeTest(RunnerBase):
+    """--dispute (ADR-0006): the one way the Reviewer sets super-review/adversarial to success itself,
+    when it disputes every blocking Gemini finding of this head's round with file:line proof."""
 
+    DISPUTED, REFUSED, HELD = 0, 13, 15
 
-def gh_comment(number, body, second, login='owner', actor='User'):
-    at = f'2026-11-30T00:00:{second:02d}Z'
-    return {'id': number * 100 + second, 'body': body, 'created_at': at, 'updated_at': at,
-            'user': {'login': login, 'type': actor}}
+    def blocking_round(self, findings=None):
+        """Round 1 on SHA: blocking findings, status failure; returns the runner output."""
+        findings = findings if findings is not None else [finding()]
+        self.assertEqual(self.run_runner(agy_payload=payload(findings)), BLOCKING, self.stderr)
+        return self.out
 
+    def dispute(self, proofs, round_out, *extra, **kwargs):
+        path = os.path.join(self.dir, 'dispute.json')
+        with open(path, 'w') as stream:
+            json.dump(proofs, stream)
+        return self.run_runner('--dispute', path, *extra, prior=round_out, **kwargs)
 
-def request_block(head=SHA):
-    marker = json.dumps({'head': head, 'pr': 7, 'repo': 'acme/app', 'scope': REQUEST_SCOPE},
-                        sort_keys=True, separators=(',', ':'))
-    return ('Reason tag: 🙋 needs you — merge policy: a human must approve\napproval-request: ' + marker)
+    def test_a_dispute_with_proof_sets_success_and_records_the_proof(self):
+        round_out = self.blocking_round()
+        calls = len(self.lines('agy-calls.jsonl'))
+        proof = 'calc.py:2 returns a + b on this head'
+        self.assertEqual(self.dispute({'G1': proof}, round_out), self.DISPUTED, self.stderr)
+        statuses = self.lines('statuses.jsonl')
+        self.assertEqual([s['state'] for s in statuses], ['failure', 'success'])
+        self.assertTrue(statuses[-1]['description'].startswith('Claude dispute — G1'))
+        self.assertLessEqual(len(statuses[-1]['description']), 140)
+        self.assertEqual(self.out['verdict'], 'claude-dispute')
+        self.assertEqual(self.out['disputed'], [{'id': 'G1', 'proof': proof}])
+        self.assertEqual(len(self.lines('agy-calls.jsonl')), calls, 'a dispute never calls agy')
+        line = json.loads(self.out['report_line'][len('<!-- super-review:adversarial '):-4])
+        self.assertEqual(line['head'], SHA)
+        self.assertEqual(line['findings'][0]['disputed'], proof, 'the report line records the dispute')
 
+    def test_every_blocking_finding_must_be_disputed(self):
+        round_out = self.blocking_round([finding(), finding(severity='Should-fix', line=1),
+                                         finding(severity='Nit')])
+        self.assertEqual(self.dispute({'G1': 'calc.py:2 fine'}, round_out), self.REFUSED, self.stderr)
+        self.assertEqual(self.out['undisputed'], ['G2'])
+        self.assertEqual([s['state'] for s in self.lines('statuses.jsonl')], ['failure'])
+        self.assertEqual(self.dispute({'G1': 'calc.py:2 fine', 'G2': 'calc.py:1 fine'}, round_out),
+                         self.DISPUTED, self.stderr)
 
-class HumanOverrideTest(RunnerBase):
-    """--human-override: the one way the Reviewer sets super-review/adversarial to success itself,
-    and only on a trusted `done` replying to the Reviewer's own dispute 🙋 for those G-ids."""
+    def test_a_proof_without_file_line_is_refused(self):
+        round_out = self.blocking_round()
+        for proof in ('', 'Gemini is wrong', 'see calc.py'):
+            with self.subTest(proof=proof):
+                self.assertEqual(self.dispute({'G1': proof}, round_out), self.REFUSED, self.stderr)
+                self.assertIn('file:line', self.out['reason'])
+        self.assertEqual([s['state'] for s in self.lines('statuses.jsonl')], ['failure'])
 
-    OVERRIDDEN, REFUSED, HELD = 0, 13, 15
+    def test_an_unknown_g_id_is_refused(self):
+        round_out = self.blocking_round()
+        self.assertEqual(self.dispute({'G1': 'calc.py:2 ok', 'G9': 'calc.py:2 ok'}, round_out),
+                         self.REFUSED, self.stderr)
+        self.assertIn('G9', self.out['reason'])
 
-    def setUp(self):
-        super().setUp()
-        self.pr_head(SHA)
-
-    def pr_head(self, head):
-        self.write('approval-pr', json.dumps([{'data': {'repository': {'defaultBranchRef': {'name': 'main'},
-            'pullRequest': {'headRefOid': head, 'state': 'OPEN', 'baseRefName': 'main', 'body': '',
-                            'closingIssuesReferences': {'pageInfo': {'hasNextPage': False, 'endCursor': None},
-                                                        'nodes': []}}}}}]))
-
-    def comments(self, *comments):
-        self.write('comments-7', json.dumps([list(comments)]))
-
-    def override(self, *extra, disputed='G1', **kwargs):
-        flags = ('--disputed', disputed) if disputed is not None else ()
-        return self.run_runner('--human-override', *flags, *extra, **kwargs)
-
-    def dispute_block(self, disputed='G1'):
-        """The 🙋 dispute block the Reviewer posts: the marker a refused override prints."""
-        saved = self.read('comments-7') if os.path.exists(os.path.join(self.bin, 'comments-7')) else None
-        self.comments()
-        self.assertEqual(self.override(disputed=disputed), self.REFUSED, self.stderr)
-        if saved is not None:
-            self.write('comments-7', saved)
-        return 'Reason tag: 🙋 needs you — the Reviewer disputes ' + disputed + '\n' + self.out['approval_request']
-
-    def test_a_trusted_done_on_the_dispute_sets_success_human_override(self):
-        self.comments(gh_comment(7, self.dispute_block(), 1), gh_comment(7, 'done', 2))
-        self.assertEqual(self.override(), self.OVERRIDDEN, self.stderr)
-        status = self.assert_status('success', 'human override')
-        self.assertTrue(status['description'].startswith('human override'))
-        self.assertEqual(self.out['verdict'], 'human-override')
-        self.assertEqual(self.out['approver'], 'owner')
-        self.assertEqual(self.out['disputed'], ['G1'])
-        self.assertEqual(self.lines('agy-calls.jsonl'), [], 'an override never calls agy')
-
-    def test_no_done_sets_nothing_and_prints_the_dispute_marker(self):
-        self.comments(gh_comment(7, self.dispute_block(), 1))
-        self.assertEqual(self.override(), self.REFUSED, self.stderr)
+    def test_no_failing_status_means_nothing_to_dispute(self):
+        # No review ran on this head, or it came back clean: a dispute never stands in for one.
+        round_out = self.blocking_round()
+        os.remove(os.path.join(self.bin, 'statuses.jsonl'))
+        self.assertEqual(self.dispute({'G1': 'calc.py:2 ok'}, round_out), self.REFUSED, self.stderr)
         self.assertEqual(self.lines('statuses.jsonl'), [])
-        self.assertEqual(self.out['verdict'], 'override-refused')
-        self.assertIn('done', self.out['reason'])
-        marker = self.out['approval_request']
-        self.assertTrue(marker.startswith('approval-request: '))
-        request = json.loads(marker[len('approval-request: '):])
-        self.assertEqual((request['repo'], request['pr'], request['head']), ('acme/app', 7, SHA))
-        self.assertRegex(request['scope'], r'^[0-9a-f]{64}$')
+        self.assertEqual(self.run_runner(agy_payload=payload()), CLEAN, self.stderr)
+        self.assertEqual(self.dispute({'G1': 'calc.py:2 ok'}, round_out), self.REFUSED, self.stderr)
+        self.assertEqual([s['state'] for s in self.lines('statuses.jsonl')], ['success'])
 
-    def test_a_done_on_another_needs_you_request_on_this_head_sets_nothing(self):
-        # A merge-policy, migration or any other 🙋 pinned to this head is not the dispute.
-        self.comments(gh_comment(7, request_block(), 1), gh_comment(7, 'done', 2))
-        self.assertEqual(self.override(), self.REFUSED, self.stderr)
-        self.assertEqual(self.lines('statuses.jsonl'), [])
-        self.assertIn('approval_request', self.out)
+    def test_a_prior_from_another_head_is_refused(self):
+        round_out = self.blocking_round()
+        self.assertEqual(self.dispute({'G1': 'calc.py:2 ok'}, dict(round_out, head=OTHER)),
+                         self.REFUSED, self.stderr)
+        self.assertIn('this head', self.out['reason'])
 
-    def test_a_done_on_a_dispute_of_other_g_ids_sets_nothing(self):
-        self.comments(gh_comment(7, self.dispute_block('G2'), 1), gh_comment(7, 'done', 2))
-        self.assertEqual(self.override(disputed='G1'), self.REFUSED, self.stderr)
-        self.assertEqual(self.lines('statuses.jsonl'), [])
+    def test_open_blockers_of_a_failed_open_round_can_be_disputed(self):
+        first = self.blocking_round()
+        self.assertEqual(self.run_runner(prior_text=first['report_line'], agy_mode='exit'),
+                         SKIPPED_BLOCKED, self.stderr)
+        self.assertEqual(self.dispute({'G1': 'calc.py:2 fixed'}, self.out), self.DISPUTED, self.stderr)
 
-    def test_a_dispute_superseded_by_a_newer_needs_you_request_sets_nothing(self):
-        self.comments(gh_comment(7, self.dispute_block(), 1), gh_comment(7, request_block(), 2),
-                      gh_comment(7, 'done', 3))
-        self.assertEqual(self.override(), self.REFUSED, self.stderr)
-        self.assertEqual(self.lines('statuses.jsonl'), [])
-
-    def test_disputed_ids_are_order_and_duplicate_free(self):
-        self.comments(gh_comment(7, self.dispute_block('G10,G2'), 1), gh_comment(7, 'done', 2))
-        self.assertEqual(self.override(disputed='G2, G10,G2'), self.OVERRIDDEN, self.stderr)
-        self.assertEqual(self.out['disputed'], ['G2', 'G10'])
-
-    def test_disputed_is_required_and_must_name_g_ids(self):
-        for disputed in (None, '', 'X1', 'G1,R3', 'g1'):
-            with self.subTest(disputed=disputed):
-                self.assertEqual(self.override(disputed=disputed), USAGE, self.stderr)
-        self.assertEqual(self.run_runner('--disputed', 'G1', agy_payload=payload()), USAGE)
-        self.assertEqual(self.lines('statuses.jsonl'), [])
-
-    def test_a_done_on_a_request_for_an_older_head_sets_nothing(self):
-        self.comments(gh_comment(7, request_block(OTHER), 1), gh_comment(7, 'done', 2))
-        self.assertEqual(self.override(), self.REFUSED, self.stderr)
-        self.assertEqual(self.lines('statuses.jsonl'), [])
-
-    def test_a_done_from_a_bot_or_without_a_request_sets_nothing(self):
-        block = self.dispute_block()
-        for comments in ([gh_comment(7, block, 1), gh_comment(7, 'done', 2, login='ci', actor='Bot')],
-                         [gh_comment(7, 'done', 2)]):
-            with self.subTest(comments=comments):
-                self.comments(*comments)
-                self.assertEqual(self.override(), self.REFUSED, self.stderr)
-                self.assertEqual(self.lines('statuses.jsonl'), [])
+    def test_bad_input_is_a_usage_error(self):
+        round_out = self.blocking_round()
+        for proofs in ({}, [], {'g1': 'calc.py:2'}, {'G1': 3}):
+            with self.subTest(proofs=proofs):
+                self.assertEqual(self.dispute(proofs, round_out), USAGE, self.stderr)
+        path = os.path.join(self.dir, 'dispute.json')
+        self.assertEqual(self.run_runner('--dispute', path), USAGE, 'a dispute needs --prior')
+        self.assertEqual(self.dispute({'G1': 'calc.py:2'}, round_out, '--no-status'), USAGE)
+        self.assertEqual([s['state'] for s in self.lines('statuses.jsonl')], ['failure'])
 
     def test_a_moved_head_sets_nothing(self):
-        self.pr_head(OTHER)
-        self.comments(gh_comment(7, request_block(OTHER), 1), gh_comment(7, 'done', 2))
-        self.assertEqual(self.override(), HEAD_MOVED, self.stderr)
-        self.assertEqual(self.lines('statuses.jsonl'), [])
+        round_out = self.blocking_round()
+        self.write('heads', OTHER)
+        self.assertEqual(self.dispute({'G1': 'calc.py:2 ok'}, round_out), HEAD_MOVED, self.stderr)
+        self.assertEqual([s['state'] for s in self.lines('statuses.jsonl')], ['failure'])
 
     def test_a_halted_run_sets_nothing(self):
-        self.comments(gh_comment(7, self.dispute_block(), 1), gh_comment(7, 'done', 2))
+        round_out = self.blocking_round()
         with open(os.path.join(self.dir, 'github-halt.json'), 'w') as stream:
             stream.write('{"reason": "test"}')
-        self.assertEqual(self.override(), 79, self.stderr)
-        self.assertEqual(self.lines('statuses.jsonl'), [])
+        self.assertEqual(self.dispute({'G1': 'calc.py:2 ok'}, round_out), 79, self.stderr)
+        self.assertEqual([s['state'] for s in self.lines('statuses.jsonl')], ['failure'])
 
-    def test_override_takes_no_findings_input(self):
-        self.comments(gh_comment(7, self.dispute_block(), 1), gh_comment(7, 'done', 2))
-        path = os.path.join(self.dir, 'result.json')
-        with open(path, 'w') as stream:
-            stream.write(payload())
-        self.assertEqual(self.override('--from-result', path), USAGE)
-        self.assertEqual(self.override(prior=[]), USAGE)
-        self.assertEqual(self.lines('statuses.jsonl'), [])
-
-
-    # --- a human override holds for its head (#44: no loop back to 🙋) ------------------
-
-    def overridden_after_blocking(self):
-        """Round 1 G1 blocking, the dispute done, the override set, then a newer merge-policy 🙋 done."""
-        self.assertEqual(self.run_runner(agy_payload=payload([finding()])), BLOCKING, self.stderr)
+    def test_gemini_never_sees_the_proof(self):
+        round_out = self.blocking_round()
+        self.assertEqual(self.dispute({'G1': 'calc.py:2 SECRET-PROOF'}, round_out), self.DISPUTED, self.stderr)
         report = self.out['report_line']
-        block = self.dispute_block()
-        self.comments(gh_comment(7, block, 1), gh_comment(7, 'done', 2))
-        self.assertEqual(self.override(), self.OVERRIDDEN, self.stderr)
-        self.comments(gh_comment(7, block, 1), gh_comment(7, 'done', 2),
-                      gh_comment(7, request_block(), 3), gh_comment(7, 'done', 4))
-        return report, len(self.lines('agy-calls.jsonl'))
+        self.write('heads', OTHER)
+        meta = json.loads(self.read('meta'))
+        self.write('meta', json.dumps(dict(meta, headRefOid=OTHER)))
+        self.run_runner(prior_text=report, head=OTHER, agy_payload=payload())
+        self.assertNotIn('SECRET-PROOF', json.dumps(self.lines('agy-calls.jsonl')[-1]))
 
-    def assert_held(self, code, report, calls):
+    # --- a dispute holds for its head ----------------------------------------------------
+
+    def disputed_after_blocking(self):
+        round_out = self.blocking_round()
+        self.assertEqual(self.dispute({'G1': 'calc.py:2 ok'}, round_out), self.DISPUTED, self.stderr)
+        return self.out['report_line'], len(self.lines('agy-calls.jsonl'))
+
+    def assert_held(self, code, report, calls, prefix='Claude dispute'):
         self.assertEqual(code, self.HELD, self.stderr)
         self.assertEqual([s['state'] for s in self.lines('statuses.jsonl')], ['failure', 'success'],
-                         'a later round on the overridden head must not write the status')
+                         'a later round on the disputed head must not write the status')
         self.assertEqual(len(self.lines('agy-calls.jsonl')), calls, 'a held head never calls agy')
         self.assertEqual(self.out['verdict'], 'held')
-        self.assertTrue(self.out['status']['description'].startswith('human override'))
+        self.assertTrue(self.out['status']['description'].startswith(prefix))
         self.assertFalse(self.out['status']['set'])
-        self.assertEqual(self.out['report_line'], report, 'the earlier Gemini findings carry over')
+        self.assertEqual(self.out['report_line'], report, 'the disputed findings carry over')
 
-    def test_a_later_round_on_the_overridden_head_keeps_the_override(self):
-        report, calls = self.overridden_after_blocking()
+    def test_a_later_round_on_the_disputed_head_is_held(self):
+        report, calls = self.disputed_after_blocking()
         code = self.run_runner(prior_text=report, agy_payload=payload([finding(prior_id='G1')]))
         self.assert_held(code, report, calls)
 
-    def test_a_t3_round_on_the_overridden_head_is_held_too(self):
-        report, calls = self.overridden_after_blocking()
+    def test_a_t3_round_on_the_disputed_head_is_held_too(self):
+        report, calls = self.disputed_after_blocking()
         self.config['adversarial_reviewer']['backend'] = 't3'
         self.assertEqual(self.run_runner('--print-request', prior_text=report), self.HELD, self.stderr)
         self.assertNotIn('task', self.out)
@@ -783,20 +753,25 @@ class HumanOverrideTest(RunnerBase):
             stream.write(payload([finding(prior_id='G1')]))
         self.assert_held(self.run_runner('--from-result', path, prior_text=report), report, calls)
 
-    def test_a_newer_runner_result_after_the_override_is_not_held(self):
-        report, _ = self.overridden_after_blocking()
+    def test_a_legacy_human_override_still_holds(self):
+        round_out = self.blocking_round()
+        with open(os.path.join(self.bin, 'statuses.jsonl'), 'a') as log:
+            log.write(json.dumps({'path': f'repos/acme/app/statuses/{SHA}', 'context': CONTEXT, 'state': 'success',
+                                  'description': 'human override — @owner commented done on the dispute of G1'}) + '\n')
+        calls = len(self.lines('agy-calls.jsonl'))
+        code = self.run_runner(prior_text=round_out['report_line'], agy_payload=payload([finding(prior_id='G1')]))
+        self.assert_held(code, round_out['report_line'], calls, prefix='human override')
+
+    def test_a_newer_runner_result_after_the_dispute_is_not_held(self):
+        report, _ = self.disputed_after_blocking()
         with open(os.path.join(self.bin, 'statuses.jsonl'), 'a') as log:
             log.write(json.dumps({'path': f'repos/acme/app/statuses/{SHA}', 'context': CONTEXT,
                                   'state': 'failure', 'description': '1 blocking: G1 Blocker'}) + '\n')
         self.assertEqual(self.run_runner(prior_text=report, agy_payload=payload([finding(prior_id='G1')])),
                          BLOCKING, self.stderr)
 
-    def test_a_clean_success_is_not_a_hold(self):
-        self.assertEqual(self.run_runner(agy_payload=payload()), CLEAN, self.stderr)
-        self.assertEqual(self.run_runner(agy_payload=payload([finding()])), BLOCKING, self.stderr)
-
     def test_a_new_head_needs_a_new_review(self):
-        report, calls = self.overridden_after_blocking()
+        report, calls = self.disputed_after_blocking()
         self.write('heads', OTHER)
         meta = json.loads(self.read('meta'))
         self.write('meta', json.dumps(dict(meta, headRefOid=OTHER)))

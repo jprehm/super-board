@@ -515,8 +515,8 @@ fi
 # The rollup lists the pinned head's statuses only, so a pass set on an older
 # head is simply missing here. Latest status of the context wins: SUCCESS goes
 # ahead; missing, PENDING/EXPECTED, FAILURE/ERROR → exit 23. The gate only reads
-# the status; the Adversarial review runner, or the Reviewer after a verified human
-# `done` on this head ("human override"), sets it.
+# the status; the Adversarial review runner sets it, including the Reviewer's
+# "Claude dispute" (runner --dispute, ADR-0006) of every blocking finding on this head.
 if [ "$ADVERSARIAL_ON" = true ]; then
   ADV=$(echo "$CHECKS" | jq -c --arg adv "$ADVERSARIAL_CONTEXT" '
     [.statusCheckRollup[] | select(.__typename == "StatusContext" and .context == $adv)]
