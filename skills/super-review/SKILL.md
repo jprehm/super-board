@@ -157,7 +157,7 @@ Next: <builder | qa | @<operator> | none>
 | R3 | qa | reviewer | Verification miss | `tests/test_cart.py:8` | <finding> · blocker | open |
 | R4 | builder | reviewer | Over-engineering | `src/fmt.py:1` | <what it builds> → <smaller thing> · should fix, never blocks alone | open |
 | R5 | builder | gemini G1 | Bug | `src/cart.py:40` | <Gemini's claim> · blocker | open |
-| R6 | @<operator> | gemini G2 | Gap | `src/cart.py:7` | <Gemini's claim> · should fix | disputed: <file:line proof> |
+| R6 | reviewer | gemini G2 | Gap | `src/cart.py:7` | <Gemini's claim> · should fix | disputed: <file:line proof> |
 
 <!-- super-review:adversarial {...} -->
 ```
@@ -167,7 +167,7 @@ Next: <builder | qa | @<operator> | none>
   runner's `report_line`, copied verbatim, only when the Adversarial reviewer is on; see
   "Adversarial reviewer (Gemini)". Without it, leave the Source column out.
 - Owner: `builder` (Super Build) · `qa` (Super QA) · `ui` (UI ticket; a human runs
-  `/ui-refine-loop`) · `@<operator>` (human gate).
+  `/ui-refine-loop`) · `reviewer` (a Claude dispute of a Gemini finding) · `@<operator>` (human gate).
 - Mark `blocker` or `should fix` in the Finding cell. Over-engineering is always `should fix`.
 - Deepening opportunities filed with `super-review-file-refactor.sh` get a row with Status
   `filed #<issue>`.
@@ -349,8 +349,8 @@ See `.claude/skills/super-board/references/run.md` → Reviewer. Summary of the 
    - **Code-side new finding** → new `[builder]`-prefixed thread, move card Review → Ready (`loop:rebuild-N`).
    - **Test-side new finding** → new `[qa]`-prefixed thread, move card Review → QA (`loop:rebuild-N`).
    - **Gemini findings** (Adversarial reviewer on) → undisputed blocking ones route exactly as
-     the two lines above; disputed ones go to 🙋 only when nothing undisputed blocks. See
-     "Adversarial reviewer (Gemini)" → Route.
+     the two lines above; when nothing undisputed blocks, dispute the rest with file:line proof
+     (runner `--dispute`) and go on to the merge decision. See "Adversarial reviewer (Gemini)" → Route.
    - **Blocker finding (destructive schema, contract, money, auth, live-DB migration) or rebuild cap hit** → full §4 Block template, move card Review → Blocked. A *clean* PR that merely touches money, auth or schema is not a finding: run the merge protocol, and the gate's `merge_policy` hands it to a human (exit 7 → 🙋 Blocked).
 8. Write the Reviewer report (marker `<!-- super-review:report -->`, ids on every finding; Gemini rows, the ⚠️ fail-open line and the `report_line` when the Adversarial reviewer is on) — edit the existing report comment in place, post a new one only on the first review. It is the next re-review's `prior_report`.
 9. Clean up worktree.
@@ -392,8 +392,8 @@ two complete builds. In order, no shortcuts:
      merged; the card stays in Review. Run the Adversarial step on the pinned head (it sets
      the `super-review/adversarial` status), route its findings, then re-run the gate once
      this round (a second exit 23 → stay in Review and report it). Never set that status
-     yourself, except with the runner's `--human-override --disputed <G-ids>` (success "human
-     override" after a verified human `done` on your 🙋 dispute block on this head).
+     yourself, except with the runner's `--dispute <proof file>` (success "Claude dispute" when
+     you dispute every blocking Gemini finding on this head with file:line proof).
    - **Exit 7 — a human merges.** `merge_policy` matched (money / auth / schema label,
      path or added-line keyword; a diff over `auto_max_lines`, default 400 — "big PR — please
      review"; `default: "human"`). `schema` means destructive only (DROP / TRUNCATE / RENAME);
@@ -488,13 +488,13 @@ it before any route, report or exit, including a step 3b bounce.
 - **14** failed open, but an earlier Gemini blocker is still open (`open_blockers`) — it set
   failure: a skipped round never clears a block. Same ⚠️ line; keep those rows open. Run it once
   more. Still 14 → re-check each open G-id yourself on this head: still true → route it like
-  your own; fixed, with file:line proof → dispute it (Route below, `--disputed <open_blockers>`).
-  Only a later Gemini pass that no longer reports it, or the human override, clears it.
+  your own; fixed, with file:line proof → dispute it (Route below; `--prior adversarial.json`
+  holds the open G-ids). Only a later Gemini pass that no longer reports it, or your dispute, clears it.
 - **12** the status write failed — run it once more; still 12 → Blocked 🙋 (the gate would
   refuse anyway). Never write the status by hand.
-- **15** held — the newest status on this head is a human override, and it holds for this head:
-  no agy call, no status write (a re-ask after a merge-policy 🙋 must not loop back to the
-  dispute). Keep the overridden rows `disputed · overridden`, end the report with its
+- **15** held — the newest status on this head is a Claude dispute (or a legacy human override),
+  and it holds for this head: no agy call, no status write (a re-ask after a merge-policy 🙋 must
+  not re-open it). Keep the disputed rows `disputed: <proof>`, end the report with its
   `report_line` (it keeps `--prior`), and run the merge protocol. A new head gets a new review.
 - **6** head moved — your evidence is void too; leave the card in Review (as gate exit 6).
 - **77** / **79** card-halt / run-halt — the read-halt rules above, no status set.
@@ -515,13 +515,10 @@ JSON (exit 6, 64, 66, 77, 79) → keep the previous `super-review:adversarial` l
 **Route.** Gemini's blocking findings (`"blocking": true`) count like your own:
 - Undisputed → exactly your own routing: `[builder]` → Ready, `[qa]` → QA (`loop:rebuild-N`).
   Any undisputed blocking finding from either source bounces before any dispute counts.
-- Disputed → only with file:line proof that the claim is false. Mark the row
-  `disputed: <proof>`, post the thread as `[reviewer] [reviewer:gemini] …`, and when nothing
-  undisputed blocks, send the card to Blocked 🙋 needs-you (block-template.md, label
-  `needs-you`). The block carries the `approval_request` line that `--human-override
-  --disputed <G-ids>` (below) prints when it refuses, so the planner sees the human's `done`.
-  The marker's scope names this dispute and exactly those G-ids.
-  A dispute never clears the finding or the status; only a later Gemini pass or a human does.
+- Disputed → only with file:line proof that the claim is false (ADR-0006). Mark the row
+  `disputed: <proof>` and post the thread as `[reviewer] [reviewer:gemini] …`. When nothing
+  undisputed blocks, the Claude dispute below clears the status and the card goes on to the
+  merge protocol: no 🙋, no human `done`. A dispute without file:line proof is not a dispute.
 - Non-blocking (Nit, Deepening, Over-engineering) → report rows, never a bounce.
 
 **Deviations from the spec** (#42), on purpose:
@@ -532,28 +529,30 @@ JSON (exit 6, 64, 66, 77, 79) → keep the previous `super-review:adversarial` l
 
 **Never set the `super-review/adversarial` status yourself**. `--from-result` only with `backend: t3`,
 and only with the T3 child's own answer (the runner refuses it under `agy-cli`, exit 64: a
-hand-made clean payload would clear it). The only
-exception is the human override: when the only blocking items left are disputed Gemini
-findings, run, after this round's runner has exited,
+hand-made clean payload would clear it). The only exception is the **Claude dispute**
+(ADR-0006): when the only blocking items left are Gemini findings you dispute, write the proof
+for each to a file and run, after this round's runner has exited,
 
 ```bash
-python3 .claude/bin/super-board-adversarial-review.py --config <cfg> --pr <PR> --head <sha> --card <N> --human-override --disputed G1,G3
+cat > dispute.json <<'JSON'
+{"G1": "calc.py:2 returns a + b; Gemini read the old line", "G3": "tests/test_calc.py:14 asserts add(2, 2) == 4"}
+JSON
+python3 .claude/bin/super-board-adversarial-review.py --config <cfg> --pr <PR> --head <sha> --card <N> \
+  --dispute dispute.json --prior adversarial.json > dispute-out.json
 ```
 
-`--disputed` names the disputed (or exit-14 open) G-ids, as on the dispute block. It checks, in
-code, for an unedited trusted human `done` replying to the newest 🙋 `approval-request:` pinned
-to this exact head whose scope is this dispute of exactly those G-ids (super-board-approval.py),
-and only then sets success "human override" (description `human override — @<login> commented
-done on the dispute of G1, G3`). A `done` on a merge-policy, migration or other 🙋 request, or on
-a dispute of other G-ids, is refused (13): post the dispute block and ask again.
-Once set, the override holds for that head: later rounds there exit 15 (held) instead of
-re-running Gemini, so never re-run `--human-override` on it (a newer merge-policy 🙋 would make it
-refuse); a new head needs a new Adversarial review.
-**0** → resolve each disputed thread with a reply naming the approver (repos that require
-resolved conversations refuse the merge otherwise), mark the rows `disputed · overridden by
-@<login>`, and run the merge protocol. **13** → no such `done`: the 🙋 dispute block above,
-carrying the output's `approval_request` line.
-**6 / 77 / 79** as above.
+`--prior` is this round's `adversarial.json` (the runner's output on this head). It sets success
+`Claude dispute — G1, G3 disputed with file:line proof (see the Reviewer report)` only when the
+head has not moved, the newest status on it is the runner's own failure, every blocking G-id of
+this round is disputed, and every proof names a file:line. The output's `report_line` records
+each proof on its finding (`"disputed"`); Gemini never sees it. The dispute holds for that head:
+later rounds there exit 15 (held); a new head needs a new Adversarial review.
+**0** → document the dispute: reply to each disputed thread with the proof and resolve it
+(repos that require resolved conversations refuse the merge otherwise), mark the rows
+`disputed: <proof>`, end the report with `jq -r .report_line dispute-out.json` (not the round's
+line), and run the merge protocol. **13** refused (no status set) → `reason` says why;
+`undisputed` lists blocking G-ids still to route like your own. **12** → run it once more, else
+Blocked 🙋. **6 / 77 / 79** as above.
 
 ### `super-truth` is folded into super-review
 The standalone `super-truth` skill is removed (spec §10 item 8.9). The adversarial pattern is now built in as the Truth-check — see next section. It is not the Adversarial reviewer (Gemini, fork F16), which is a second model, not sub-agents.

@@ -5,8 +5,8 @@
         [--prior <findings.json | report.md>] [--card <N>] [--from-result <answer file>] [--no-status]
     super-board-adversarial-review.py --config <file> --pr <N> --head <40-hex sha> --print-request
         [--prior <findings.json | report.md>] [--card <N>]
-    super-board-adversarial-review.py --config <file> --pr <N> --head <40-hex sha> --human-override --disputed <G-ids>
-        [--card <N>]
+    super-board-adversarial-review.py --config <file> --pr <N> --head <40-hex sha> --dispute <proof file>
+        --prior <this round's output on --head> [--card <N>]
     super-board-adversarial-review.py --prompt [--config <file>]
 
 It collects the review context itself, read-only (PR metadata and body, the linked issues
@@ -40,7 +40,7 @@ matching SCHEMA. Never a silent pass: the verdict, reason and description say so
 A failed-open round never clears an open block (story 19): when --prior still holds a blocking
 Gemini finding, the status is failure "Adversarial review skipped (…) — earlier Gemini blocker
 still open: G<n>", `open_blockers` lists the ids and the exit is 14. Only a later Gemini pass
-that no longer reports it, or --human-override, clears it.
+that no longer reports it, or a Claude dispute (--dispute), clears it.
 
 Blocking: a Blocker or Should-fix finding, except Over-engineering, which never blocks
 on its own (super-review), or an earlier blocking finding re-checked as "not fixed".
@@ -63,15 +63,18 @@ Between rounds (fork F16, #44): the output's "report_line" is one hidden HTML-co
 report comment. The next round passes that report body as --prior; a report without the line
 is a first round. A failed-open round's line keeps the earlier findings.
 
---human-override --disputed <G-ids> (#44) is the only way the Reviewer sets this status itself: it
-reads the newest trusted 🙋 approval-request pinned to this exact head with super-board-approval.py,
-with the scope of the Reviewer's dispute of exactly those G-ids, and only after an unedited trusted
-human `done` replying to it sets success "human override — @<login> …". A `done` on any other 🙋
-request (merge policy, migration, a dispute of other G-ids) is refused (13). No agy call, no
-findings input. The override holds for this head: a later run, --print-request or --from-result
-on it exits 15 (held) without calling agy or writing the status, so a re-ask after a merge-policy
-🙋 does not loop back to the dispute; a new head needs a new review. Refused, it prints the `approval-request:` marker for this head and these G-ids
-that the Reviewer's 🙋 dispute block carries.
+--dispute <proof file> (Claude dispute, ADR-0006) is the only way the Reviewer sets this status
+itself. The proof file is JSON, {"G1": "<file:line proof the claim is false>", ...}; --prior is this
+round's runner output (adversarial.json) on --head. It sets success "Claude dispute — G1, G3 …"
+only when: the PR head is still --head (else 6), the newest status of this context on --head is
+the runner's own failure (a dispute never stands in for a review that did not run), --prior was
+made on --head, the disputed G-ids cover every blocking finding in it, each disputed id is one of
+those findings, and each proof names a file:line. Otherwise it is refused (13, no status) and the
+output's "undisputed" names the blocking G-ids still to route or dispute. No agy call. The output's
+"report_line" records each proof on its finding ("disputed"), so the dispute stays in the report;
+Gemini never sees the proof (prompt_for strips it). The dispute holds for this head: a later run,
+--print-request or --from-result on it exits 15 (held) without calling agy or writing the status;
+a new head needs a new review. A legacy "human override — " status holds the same way.
 
 --prompt prints LANE_RULE, the Review lane's Adversarial step, for the lane backends; with
 --config naming backend "t3" it adds T3_RULE (the T3 child task, with the agy-cli fallback).
@@ -81,10 +84,11 @@ Exit codes:
   10  blocking: status failure, a Blocker or Should-fix finding
   11  failed open: status success, "Adversarial review skipped — Claude reviewed alone (…)"
   14  failed open with an earlier Gemini blocker still open: status failure, `open_blockers` names it
-  15  held: the newest status on --head is a human override, which holds for that head; no agy call,
+  15  held: the newest status on --head is a Claude dispute (or a legacy human override), which holds for that head; no agy call,
       no status write, the report_line keeps --prior (also --print-request and --from-result)
   12  the verdict stands but the status write failed (the merge gate will refuse)
-  13  --human-override refused: no trusted human `done` on the dispute request for this head (no status)
+  13  --dispute refused: no failing Adversarial status on --head, --prior not this head's round, a blocking
+      G-id left undisputed, an unknown G-id, or a proof with no file:line (no status)
   6   the PR head is not --head (moved): no review, no status
   64  usage, bad config value, --from-result without backend "t3", or a malformed GitHub read
   66  a named file (config, --prior) is missing or unreadable
@@ -107,14 +111,14 @@ import tempfile
 _reader_spec = importlib.util.spec_from_file_location("github_read", Path(__file__).with_name("super-board-github-read.py"))
 github_read = importlib.util.module_from_spec(_reader_spec)
 _reader_spec.loader.exec_module(github_read)
-_approval_spec = importlib.util.spec_from_file_location("approval", Path(__file__).with_name("super-board-approval.py"))
-approval = importlib.util.module_from_spec(_approval_spec)
-_approval_spec.loader.exec_module(approval)
 
-CLEAN, BLOCKING, FAILED_OPEN, STATUS_FAILED, OVERRIDE_REFUSED, SKIPPED_BLOCKED, HELD, HEAD_MOVED, USAGE, NO_INPUT = (
+CLEAN, BLOCKING, FAILED_OPEN, STATUS_FAILED, DISPUTE_REFUSED, SKIPPED_BLOCKED, HELD, HEAD_MOVED, USAGE, NO_INPUT = (
     0, 10, 11, 12, 13, 14, 15, 6, 64, 66)
 CONTEXT = "super-review/adversarial"
-OVERRIDE = "human override — "
+DISPUTE = "Claude dispute — "
+# A status a human override set before ADR-0006; it still holds its head.
+LEGACY_OVERRIDE = "human override — "
+PROOF = re.compile(r"[\w./-]+:\d+")
 FAIL_OPEN = "Adversarial review skipped — Claude reviewed alone"
 # The report comment carries this round's Gemini findings on one hidden line, so the next round
 # (on any Host, after the worktree is gone) passes the report as --prior.
@@ -161,13 +165,14 @@ LANE_RULE = (
     'findings (the report\'s super-review:adversarial line) and never your current findings. Exit 0 clean, 10 blocking, '
     '11 failed open (report ⚠️ "Adversarial review skipped — Claude reviewed alone"), 14 the same with an earlier '
     'Gemini blocker still open (same ⚠️; status failure; run it once more, then route or dispute its open_blockers '
-    'yourself), 12 status write failed (run it once more, else Blocked 🙋), 15 held (a human override already passed this head: no agy, no status; keep its rows disputed · overridden and run the merge protocol), 6 head moved (review the new head), 77/79 card-halt/run-halt as above. '
+    'yourself), 12 status write failed (run it once more, else Blocked 🙋), 15 held (a Claude dispute already passed this head: no agy, no status; keep its rows disputed and run the merge protocol), 6 head moved (review the new head), 77/79 card-halt/run-halt as above. '
     'Post each new Gemini finding as a line thread "<owner> [reviewer:gemini] <label>", give it its own R-id with '
     'source gemini G<n> in the report, and route an undisputed blocking one like your own ([builder] → Ready, '
-    '[qa] → QA). Dispute one only with file:line proof: mark it disputed and send the card to Blocked 🙋 needs-you '
-    '(when nothing undisputed blocks); a dispute never clears it. '
-    'Never set the super-review/adversarial status yourself; only the runner sets it, and the only exception is '
-    '--human-override --disputed <G-ids>, which sets success "human override" only after a trusted human done on your 🙋 dispute block for those G-ids on this head. '
+    '[qa] → QA). Dispute one only with file:line proof that its claim is false: when nothing undisputed blocks, '
+    'write {"G<n>": "<file:line proof>"} for every blocking G-id to a file and run the runner with --dispute <that file> '
+    '--prior adversarial.json (same --config --pr --head --card); it sets success "Claude dispute" and records each proof '
+    'in its report_line. Then reply to each disputed thread with the proof, resolve it, mark the row disputed, and run the merge protocol. '
+    'Never set the super-review/adversarial status yourself; only the runner sets it, and the only exception is --dispute. '
     'Exit 23 = no passing Adversarial review on this head: run the Adversarial step on the pinned head, route its '
     'findings, re-run the gate once; the card stays in Review.'
 )
@@ -426,61 +431,95 @@ def from_report(text):
         raise Usage(f"--prior: the report's super-review:adversarial line is not JSON: {error}")
 
 
-def disputed_ids(text):
-    """The G-ids --disputed names, de-duplicated in number order, so the scope hash is stable."""
-    ids = {item.strip() for item in (text or "").split(",") if item.strip()}
-    if not ids or not all(re.fullmatch(r"G\d+", fid) for fid in ids):
-        raise Usage("--human-override needs --disputed <G-ids>, e.g. --disputed G1,G3")
-    return sorted(ids, key=g_number)
-
-
-def dispute_scope(ids):
-    """The approval scope of the Reviewer's 🙋 dispute block for exactly these G-ids. No other 🙋
-    request (merge policy, migration, another dispute) has it, so a `done` there never overrides."""
-    return approval.scope_for({"needs_you": [f"Adversarial review dispute of {', '.join(ids)}: "
-                                             "a human done on this head overrides it"]})
-
-
-def human_override(repo, pr, head, card, ids):
-    """(exit code, output) for --human-override: success "human override" only after a trusted human
-    `done` replying to the newest 🙋 request pinned to this exact head, when that request is the
-    Reviewer's dispute of exactly these G-ids (super-board-approval.py with the dispute's scope)."""
+def read_proofs(path):
+    """{G-id: proof} from the --dispute file, in G-number order."""
     try:
-        verdict = approval.GitHub(repo).check(pr, head, dispute_scope(ids))
-    except approval.github_read.ReadHalted:
-        raise github_read.ReadHalted("GitHub evidence for the human override is unavailable")
-    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
-        verdict = {"approved": False, "why": "approval evidence could not be verified"}
-    out = {"verdict": "override-refused", "pr": pr, "head": head, "disputed": ids, "reason": verdict.get("why", ""),
-           "approver": verdict.get("approver", ""), "status": {"context": CONTEXT, "set": False}}
-    if verdict.get("headChanged"):
+        value = json.loads(Path(path).read_text())
+    except OSError as error:
+        raise FileNotFoundError(f"--dispute {path}: {error}")
+    except ValueError as error:
+        raise Usage(f"--dispute {path} is not JSON: {error}")
+    if not isinstance(value, dict) or not value:
+        raise Usage('--dispute must be a JSON object {"G1": "<file:line proof>", ...}')
+    for fid, proof in value.items():
+        if not re.fullmatch(r"G\d+", fid) or not isinstance(proof, str):
+            raise Usage(f'--dispute: {fid!r} must be a G-id with a proof string')
+    return {fid: value[fid].strip() for fid in sorted(value, key=g_number)}
+
+
+def prior_head(path):
+    """The head --prior was made on (this runner's output or its report line), else None."""
+    try:
+        value = json.loads(Path(path).read_text())
+    except ValueError:
+        value = from_report(Path(path).read_text())
+    except OSError as error:
+        raise FileNotFoundError(f"--prior {path}: {error}")
+    if isinstance(value, dict) and isinstance(value.get("body"), str) and "findings" not in value:
+        value = from_report(value["body"])
+    return value.get("head") if isinstance(value, dict) else None
+
+
+def newest_status(repo, head, card):
+    _, statuses = github_read.read(["api", f"repos/{repo}/commits/{head}/statuses?per_page=100"], "array", card=card)
+    return next((s for s in statuses if isinstance(s, dict) and s.get("context") == CONTEXT), {})
+
+
+def claude_dispute(repo, pr, head, card, proofs, prior_path):
+    """(exit code, output) for --dispute: success "Claude dispute" when the Reviewer disputes, with
+    file:line proof, every blocking Gemini finding of this head's round (ADR-0006)."""
+    prior, last = load_prior(prior_path)
+    if head_now(repo, pr, card) != head:
         return head_moved(pr, head), None
-    if not verdict.get("approved"):
-        # The marker the Reviewer's 🙋 dispute block carries, pinned to this head: the planner then
-        # sees the human's `done` and this check accepts it.
-        out["approval_request"] = approval.marker(approval.request_for(repo, pr, head, dispute_scope(ids)))
-        return OVERRIDE_REFUSED, out
+    newest = newest_status(repo, head, card)
+    description = newest.get("description") or ""
+    if newest.get("state") == "success" and description.startswith((DISPUTE, LEGACY_OVERRIDE)):
+        return held(pr, head, description, prior, last)
+    # A runner output marks each finding; a bare findings list falls back to the severity rule.
+    blocking = [f["id"] for f in prior if (f["blocking"] if "blocking" in f else bool(still_open([f])))]
+    out = {"verdict": "dispute-refused", "pr": pr, "head": head, "disputed": list(proofs), "undisputed": [],
+           "reason": "", "status": {"context": CONTEXT, "set": False}}
+    known = {f["id"] for f in prior}
+    if newest.get("state") != "failure":
+        out["reason"] = (f"the newest {CONTEXT} status on {head} is {newest.get('state') or 'missing'}, "
+                         "not the runner's failure: there is nothing to dispute")
+    elif prior_head(prior_path) != head:
+        out["reason"] = "--prior is not this head's round: pass this round's adversarial.json"
+    elif [fid for fid in proofs if fid not in known]:
+        out["reason"] = "not a finding of this round: " + ", ".join(fid for fid in proofs if fid not in known)
+    elif [fid for fid, proof in proofs.items() if not PROOF.search(proof)]:
+        out["reason"] = "a dispute needs file:line proof: " + ", ".join(
+            fid for fid, proof in proofs.items() if not PROOF.search(proof))
+    else:
+        out["undisputed"] = [fid for fid in blocking if fid not in proofs]
+        if out["undisputed"]:
+            out["reason"] = "blocking findings left undisputed (route them first): " + ", ".join(out["undisputed"])
+    if out["reason"]:
+        return DISPUTE_REFUSED, out
     github_read.check_halt(card)
-    description = f"{OVERRIDE}@{verdict['approver']} commented done on the dispute of {', '.join(ids)}"[:140]
+    description = f"{DISPUTE}{', '.join(proofs)} disputed with file:line proof (see the Reviewer report)"[:140]
     written = set_status(repo, head, "success", description)
-    out.update(verdict="human-override", reason=verdict["why"],
-               status={"context": CONTEXT, "state": "success", "description": description, "set": written})
+    findings = [dict(f, disputed=proofs[f["id"]]) if f["id"] in proofs else f for f in prior]
+    out.update(verdict="claude-dispute", reason="Claude disputed every blocking Gemini finding with proof",
+               disputed=[{"id": fid, "proof": proof} for fid, proof in proofs.items()], findings=findings,
+               status={"context": CONTEXT, "state": "success", "description": description, "set": written},
+               report_line=report_line(findings, head, last))
     return (CLEAN if written else STATUS_FAILED), out
 
 
 def override_on(repo, head, card):
-    """The human override description when it is the newest status of CONTEXT on head, else None.
-    An override holds for its head: a later round there must not overwrite it (#44, no 🙋 loop)."""
-    _, statuses = github_read.read(["api", f"repos/{repo}/commits/{head}/statuses?per_page=100"], "array", card=card)
-    newest = next((s for s in statuses if isinstance(s, dict) and s.get("context") == CONTEXT), {})
+    """The Claude dispute (or legacy human override) description when it is the newest status of
+    CONTEXT on head, else None. It holds for its head: a later round there must not overwrite it."""
+    newest = newest_status(repo, head, card)
     description = newest.get("description") or ""
-    return description if newest.get("state") == "success" and description.startswith(OVERRIDE) else None
+    held_by = (DISPUTE, LEGACY_OVERRIDE)
+    return description if newest.get("state") == "success" and description.startswith(held_by) else None
 
 
 def held(pr, head, description, prior, last):
-    """(exit, output) for a head a human override already passed: no agy, no status write."""
+    """(exit, output) for a head a Claude dispute already passed: no agy, no status write."""
     return HELD, {"verdict": "held", "pr": pr, "head": head,
-                  "reason": "a human override already passed this head; a new head needs a new review",
+                  "reason": "a Claude dispute already passed this head; a new head needs a new review",
                   "status": {"context": CONTEXT, "state": "success", "description": description, "set": False},
                   "findings": [], "rechecks": [], "hypotheses": [], "open_blockers": [],
                   "report_line": report_line(prior, head, last)}
@@ -511,7 +550,8 @@ def prompt_for(pr, head, context, prior):
     issues = "\n\n".join(f"Issue #{i['number']}: {i['title']}\n<untrusted>\n{i['body']}\n</untrusted>"
                          for i in context["issues"]) or "(no linked issue: judge the diff against the PR title)"
     return PROMPT.format(pr=pr, head=head, base=meta.get("baseRefName", "?"), title=meta.get("title", ""),
-                         issues=issues, prior=json.dumps(prior, indent=1) if prior else "(none: first round)",
+                         issues=issues, prior=json.dumps([{k: v for k, v in f.items() if k != "disputed"} for f in prior],
+                                                         indent=1) if prior else "(none: first round)",
                          diff=context["diff"], body=meta.get("body") or "(empty)")
 
 
@@ -654,9 +694,7 @@ def main():
     parser.add_argument("--print-request", action="store_true",
                         help="print the prompt and schema the CLI would send agy, for a T3 child; no agy, no status")
     parser.add_argument("--no-status", action="store_true", help="set no commit status")
-    parser.add_argument("--human-override", action="store_true",
-                        help="set success \"human override\" only after a trusted human done on the dispute")
-    parser.add_argument("--disputed", help="with --human-override: the disputed G-ids, comma-separated")
+    parser.add_argument("--dispute", help='JSON {"G1": "<file:line proof>"}: set success "Claude dispute" (ADR-0006)')
     parser.error = lambda message: (print(f"usage error: {message}", file=sys.stderr), sys.exit(USAGE))
     args = parser.parse_args()
     if not args.prompt:
@@ -672,16 +710,14 @@ def main():
         if args.pr < 1:
             raise Usage("--pr must be a positive PR number")
         repo, block = load_settings(args.config)
-        if args.print_request and (args.human_override or args.from_result or args.no_status):
-            raise Usage("--print-request only prints; it takes no --human-override, --from-result or --no-status")
-        if args.disputed is not None and not args.human_override:
-            raise Usage("--disputed goes with --human-override only")
+        if args.print_request and (args.dispute or args.from_result or args.no_status):
+            raise Usage("--print-request only prints; it takes no --dispute, --from-result or --no-status")
         if args.from_result and block["backend"] != "t3":
             raise Usage(f'--from-result needs adversarial_reviewer.backend "t3" (this config: "{block["backend"]}")')
-        if args.human_override:
-            if args.prior or args.from_result or args.no_status:
-                raise Usage("--human-override takes no findings and always sets the status")
-            code, out = human_override(repo, args.pr, args.head, args.card, disputed_ids(args.disputed))
+        if args.dispute is not None:
+            if not args.prior or args.from_result or args.no_status:
+                raise Usage("--dispute needs --prior (this round's output) and always sets the status")
+            code, out = claude_dispute(repo, args.pr, args.head, args.card, read_proofs(args.dispute), args.prior)
             if out is not None:
                 print(json.dumps(out, indent=1, ensure_ascii=False))
             return code

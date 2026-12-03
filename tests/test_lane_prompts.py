@@ -23,7 +23,7 @@ LANE = BIN / 'super-board-lane.sh'
 WAVE = BIN.parent / 'workflows' / 'super-board-wave.js'
 ADVERSARIAL = BIN / 'super-board-adversarial-review.py'
 # What the Adversarial step (fork F16) adds to a Review lane prompt; none of it may appear when it is off.
-ADVERSARIAL_MARKS = ('.claude/bin/super-board-adversarial-review.py', '[reviewer:gemini]', 'human override',
+ADVERSARIAL_MARKS = ('.claude/bin/super-board-adversarial-review.py', '[reviewer:gemini]', 'Claude dispute',
                      'super-review/adversarial', 'disputed', 'Exit 23')
 # What the T3 backend (#45) adds; none of it may appear under agy-cli.
 T3_MARKS = ('T3', 'delegate_task', 'antigravity', 'gemini-4-neon', '--print-request', '--from-result')
@@ -246,10 +246,11 @@ class RunnerPrintsTheAdversarialRule(unittest.TestCase):
         rule = adversarial_rule()
         self.assertIn('.claude/bin/super-board-adversarial-review.py', rule)
         self.assertIn('[reviewer:gemini]', rule)
-        self.assertRegex(rule, r'disputed[^.]*🙋 needs-you')
+        self.assertIn('Dispute one only with file:line proof', rule)
         self.assertIn('Never set the super-review/adversarial status yourself', rule)
-        self.assertIn('--human-override', rule)
-        self.assertIn('"human override"', rule)
+        self.assertIn('--dispute <that file> --prior adversarial.json', rule)
+        self.assertIn('"Claude dispute"', rule)
+        self.assertNotIn('needs-you', rule, 'a Claude dispute needs no human (ADR-0006)')
         self.assertIn('Exit 23 = no passing Adversarial review on this head: run the Adversarial step', rule)
 
     def test_t3_backend_adds_the_child_task_with_the_agy_cli_fallback(self):

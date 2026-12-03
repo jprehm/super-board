@@ -395,7 +395,7 @@ If a screenshot file is >5MB, downscale to ≤1920px wide before committing; Git
    - `[qa]` open → comment, move card Review → QA.
    - Both open → bounce to whichever is older; the other gets picked up later.
    - Clean up worktree, exit.
-2b. **Adversarial reviewer (Gemini, fork F16)** — only when `adversarial_reviewer.enabled`: start `.claude/bin/super-board-adversarial-review.py` in the background now (its `--prior` is `prior_report`'s body, never your current findings) and wait for it before any route, report or exit below. Post its findings as `[reviewer:gemini]` threads, add them to the report with Source `gemini G<n>`, route undisputed blocking ones like your own in step 7, send disputed ones to 🙋 needs-you, treat exit 14 (a skipped round with an earlier Gemini blocker still open; status stays failure) as super-review says, and never set the `super-review/adversarial` status yourself except with `--human-override --disputed <G-ids>` after a human `done` on that dispute. Full step: super-review → "Adversarial reviewer (Gemini)".
+2b. **Adversarial reviewer (Gemini, fork F16)** — only when `adversarial_reviewer.enabled`: start `.claude/bin/super-board-adversarial-review.py` in the background now (its `--prior` is `prior_report`'s body, never your current findings) and wait for it before any route, report or exit below. Post its findings as `[reviewer:gemini]` threads, add them to the report with Source `gemini G<n>`, route undisputed blocking ones like your own in step 7, dispute the rest with file:line proof through the runner's `--dispute` (success "Claude dispute", the proof recorded in the report; the card goes on to the merge protocol, no 🙋), treat exit 14 (a skipped round with an earlier Gemini blocker still open; status stays failure) as super-review says, and never set the `super-review/adversarial` status yourself except with `--dispute`. Full step: super-review → "Adversarial reviewer (Gemini)".
 3. Read the issue ACs and the raw diff (code + test files) FIRST and write 2–4 hypotheses of your own — what must hold, where it would break. Only then read the PR description, the `[builder] [report]` comment and Tester's handoff, and check each claim like a hypothesis. Spot-check Tester's evidence (one screenshot at least), read CLAUDE.md / AGENTS.md.
 3b. **Prior-report check (review remembers — added 2.5.0).** Load the last Reviewer report on this PR as `prior_report`. One call:
    ```
@@ -533,8 +533,8 @@ on the base branch**.
           one `adversarial-missing:` / `adversarial-pending:` / `adversarial-failed:` line.
           Leave the card in **Review**, run the Adversarial step on $HEAD (it sets the
           `super-review/adversarial` status), route its findings (step 2b), re-run the gate once this round. Never set
-          the status yourself, except with the runner's `--human-override --disputed <G-ids>` (success "human override") after a verified human
-          `done` on your 🙋 dispute block on this head.
+          the status yourself, except with the runner's `--dispute <proof file>` (success "Claude dispute") when you
+          dispute every blocking Gemini finding on this head with file:line proof.
    → do NOT leave a card in Review on exit 2, 3, 5, 7 or 8. A card left in Review is
      re-picked next tick and re-reviewed forever, which is the re-dispatch waste
      tracked in issue #10. Exits 4 and 6 are the exceptions: 4 simply queued, and

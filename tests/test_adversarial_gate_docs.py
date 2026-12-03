@@ -96,11 +96,12 @@ class ReviewerActsOnTheAdversarialReview(unittest.TestCase):
         self.assertIn('| ID | Owner | Source |', flat(self.skill))
         self.assertIn('⚠️ Adversarial review skipped — Claude reviewed alone', self.skill)
 
-    def test_step_routes_undisputed_like_own_and_disputed_to_needs_you(self):
+    def test_step_routes_undisputed_like_own_and_disputed_to_the_merge(self):
+        # ADR-0006: a Claude dispute with file:line proof clears the block; no 🙋, no human done.
         self.assertIn('`[builder]` → Ready', self.step)
         self.assertIn('`[qa]` → QA', self.step)
-        self.assertRegex(self.step, r'disputed.*🙋 needs-you')
-        self.assertIn('approval-request:', self.step)
+        self.assertIn('no 🙋, no human `done`', self.step)
+        self.assertNotIn('approval-request:', self.step)
 
     def test_a_skipped_round_with_an_open_blocker_is_routed(self):
         # Story 19: exit 14 keeps an earlier Gemini blocker open; only a Gemini pass or a human clears it.
@@ -108,10 +109,10 @@ class ReviewerActsOnTheAdversarialReview(unittest.TestCase):
         self.assertIn('open_blockers', self.step)
         self.assertIn('exit 11 or 14', flat(self.skill))
 
-    def test_the_override_is_tied_to_the_dispute(self):
-        # Stories 15, 20: only a done on the dispute 🙋 for those G-ids overrides, never another 🙋.
-        self.assertIn('--human-override --disputed', self.step)
-        self.assertNotIn("the gate's own 🙋 request counts", self.step)
+    def test_the_dispute_needs_proof_for_every_blocking_finding(self):
+        self.assertIn('--dispute dispute.json --prior adversarial.json', self.step)
+        self.assertIn('every blocking G-id of this round is disputed', self.step)
+        self.assertIn('every proof names a file:line', self.step)
         self.assertIn('merge-policy', self.step)
 
     def test_deviations_from_the_spec_are_written_down(self):
@@ -119,9 +120,10 @@ class ReviewerActsOnTheAdversarialReview(unittest.TestCase):
         self.assertRegex(self.step, r'(?i)story 13.*Gate 1')
         self.assertRegex(self.step, r'(?i)backend: t3.*plan mode.*accepted risk')
 
-    def test_only_the_human_override_sets_the_status(self):
-        self.assertIn('--human-override', self.step)
-        self.assertIn('"human override"', self.step)
+    def test_only_the_claude_dispute_sets_the_status(self):
+        self.assertIn('--dispute', self.step)
+        self.assertNotIn('--human-override', self.step)
+        self.assertIn('Claude dispute', self.step)
         self.assertIn('Never set the `super-review/adversarial` status yourself', self.step)
         self.assertIn('--from-result', self.step)
 
@@ -133,8 +135,9 @@ class ReviewerActsOnTheAdversarialReview(unittest.TestCase):
         self.assertIn('jq -r .report_line adversarial.json', self.step)
         self.assertIn('keep the previous `super-review:adversarial` line', self.step)
 
-    def test_an_override_resolves_the_disputed_thread(self):
-        self.assertIn('resolve each disputed thread', self.step)
+    def test_a_dispute_is_documented_on_its_thread_and_in_the_report(self):
+        self.assertIn('reply to each disputed thread with the proof and resolve it', self.step)
+        self.assertIn('jq -r .report_line dispute-out.json', self.step)
 
     def test_runner_exits_are_routed(self):
         for code in ('**0**', '**10**', '**11**', '**12**', '**13**', '**6**', '**77**', '**79**', '**64**'):
