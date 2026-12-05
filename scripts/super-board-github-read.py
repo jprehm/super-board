@@ -26,6 +26,12 @@ SB_GITHUB_READ_STRICT=1 caller still write the board-wide marker and exit 79.
 `--resume --card <N>` rechecks that card's failed read and archives only its marker;
 `--card-halts` prints the live card markers as {"<N>": record}.
 `--card <N> --prompt` prints the card-scope rule every lane prompt carries (fork F13, keystone #1003).
+
+Fork F17 (keystone #1245): run from a folder that is not a git checkout (a lane's
+temp folder), the helper falls back to the checkout it lives in, the real path behind
+`.claude/bin/`. gh runs there and the halt markers land there, so the planner and
+every other lane see them. gh refusing for lack of a repository fails that one call
+(exit 64): retrying cannot fix where the helper was run from.
 """
 from __future__ import annotations
 
@@ -87,11 +93,29 @@ FORMS = {
 }
 
 
+def checkout_root(path):
+    """The top of the git checkout holding path, or None."""
+    try:
+        result = subprocess.run(['git', 'rev-parse', '--show-toplevel'], capture_output=True,
+                                text=True, timeout=5, cwd=path)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return Path(result.stdout.strip()) if result.returncode == 0 and result.stdout.strip() else None
+
+
+def repo_path():
+    """SB_REPO_PATH or the working folder; outside a checkout, the checkout this script lives in."""
+    start = Path(os.environ.get('SB_REPO_PATH') or Path.cwd())
+    if checkout_root(start):
+        return start
+    return checkout_root(Path(__file__).resolve().parent) or start
+
+
 def halt_path():
     override = os.environ.get('SB_GITHUB_HALT_FILE')
     if override:
         return Path(override)
-    cwd = Path(os.environ.get('SB_REPO_PATH') or Path.cwd())
+    cwd = repo_path()
     result = subprocess.run(['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'],
                             capture_output=True, text=True, timeout=5, cwd=cwd)
     if result.returncode != 0:
@@ -219,6 +243,9 @@ def literal_placeholders(args):
 UNKNOWN_FIELD = 'Unknown JSON field'
 
 
+NO_REPO = re.compile(r'not a git repository|no git remotes found|none of the git remotes configured')
+
+
 def soft_failure(stderr, diagnostic, kind):
     """The message for a failed read that is the caller's answer, not an outage; None otherwise."""
     if UNKNOWN_FIELD in stderr:
@@ -229,6 +256,9 @@ def soft_failure(stderr, diagnostic, kind):
     if 'terminal escape sequences' in stderr:
         return (f'{stderr.strip()[:500]}\nThis call failed, the run continues. Plain-text output (job logs) '
                 'is not JSON evidence: read it with plain gh outside this helper.')
+    if NO_REPO.search(stderr):
+        return (f'{stderr.strip()[:500]}\nThis call failed, the run continues. gh could not tell which '
+                'repository to read: run the helper from a checkout, or pass --repo <owner/repo>.')
     return None
 
 
@@ -477,7 +507,7 @@ def read(args, kind='json', meta=None, recovering=False, card=None):
             # gh refuses to pipe a diff whose committed logs hold terminal escape codes.
             if command[:2] == ['pr', 'diff'] and '--allow-escape-sequences' not in command:
                 command.append('--allow-escape-sequences')
-            result = subprocess.run(['gh', *command], capture_output=True, timeout=30)
+            result = subprocess.run(['gh', *command], capture_output=True, timeout=30, cwd=repo_path())
             # Decode by hand: text=True turns a lone \r inside a diff line into \n.
             result.stdout = result.stdout.decode('utf-8', 'replace')
             result.stderr = result.stderr.decode('utf-8', 'replace')
