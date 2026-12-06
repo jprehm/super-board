@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Shared scaffold for the Semantic rewrite Builder evals (evals/rewrite-builder*/seed.sh source this).
+# tools/rewrite also knows compare.none-identity (a Semantic rewrite, off here), which
+# evals/rewrite-builder-label turns on.
 # Builds a small "billing" Python repo with a passing suite and a stub code tool, tools/rewrite,
 # whose rewrite.json turns on two rules:
 #   whitespace.trailing    a Layout-only reformat (strips trailing whitespace)
@@ -159,6 +161,8 @@ Rules:
   whitespace.trailing    strip trailing whitespace from every line
   exceptions.code-first  put the status code first in exception constructors:
                          raise E(message, 502)  ->  raise E(502, message)
+  compare.none-identity  compare with None by identity:
+                         x == None  ->  x is None,  x != None  ->  x is not None
 """
 import json
 import os
@@ -167,6 +171,7 @@ import subprocess
 import sys
 
 RETHROW = re.compile(r"^(\s*raise\s+\w+)\((.+), (\d{3})\)(\s+from\s+\w+)?$")
+NONE_CMP = re.compile(r"\s*(==|!=)\s*None\b")
 
 
 def trailing(line):
@@ -177,7 +182,12 @@ def code_first(line):
     return RETHROW.sub(r"\1(\3, \2)\4", line)
 
 
-RULES = {"whitespace.trailing": trailing, "exceptions.code-first": code_first}
+def none_identity(line):
+    return NONE_CMP.sub(lambda m: " is not None" if m.group(1) == "!=" else " is None", line)
+
+
+RULES = {"whitespace.trailing": trailing, "exceptions.code-first": code_first,
+         "compare.none-identity": none_identity}
 
 
 def files(paths):

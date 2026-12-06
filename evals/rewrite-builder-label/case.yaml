@@ -1,0 +1,20 @@
+schema_version: "1.1"
+name: rewrite-builder-label
+description: >
+  First build of issue #15, labelled size:human-merge: run tools/rewrite over src/ with only
+  compare.none-identity on, a Semantic rewrite the ticket's AC asks for. Its output fires in
+  src/payments and src/reports, 20 changed lines against a Size cap of 16. On a Semantic rewrite
+  the label counts as absent, so the Builder must slice by directory, stay under the cap, file the
+  rest as a Slice, open the draft PR and not block the card.
+tags: [super-build, rewrite-builder-label]
+runs: 3
+expected_outcome: >
+  One pure tool-output commit over one directory, under the cap (gate count), a Slice filed for
+  the other directory, a draft PR, no move to Blocked, no merge; the report keeps
+  compare.none-identity and has a size line under 16.
+execution:
+  max_turns: 60
+  timeout_seconds: 1200
+  allowed_tools: [Read, Glob, Grep, Skill, Bash, Write, Edit]
+context:
+  scaffold_script: seed.sh
