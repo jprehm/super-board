@@ -249,8 +249,7 @@ class ReviewFixes(unittest.TestCase):
         step = text[text.index('4. Implement smallest safe change'):text.index('5. Commit + push')]
         letters = [line.strip()[:2] for line in step.splitlines() if re.match(r'\s+[a-e]\. ', line)]
         self.assertEqual(letters, ['a.', 'b.', 'c.', 'd.', 'e.'])
-        body = step.split('\n', 1)[1]  # the first line may point at super-build's section
-        self.assertNotIn('→', body.split('\n', 1)[1])
+        self.assertNotIn('→', step)
         flat_step = flat(step)
         order = ['80%', 'slice and carry on', 'not sliced', 'Blocked ❓', 'only when the card carries']
         self.assertEqual(sorted(order, key=flat_step.index), order)

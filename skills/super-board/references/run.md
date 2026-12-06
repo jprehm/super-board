@@ -317,7 +317,7 @@ column), never built unchecked. `qa` cards are not pre-flighted: nothing is buil
 3c. Runs a tool over code whose rule config enables a **Semantic rewrite** rule (ticket says so
     or not)? Build it as a clean, sampled run (super-build → "Tool run (Semantic rewrite)").
 4. Implement smallest safe change covering ACs, under the Size cap (`merge_policy.auto_max_lines`).
-   Same rules as super-build → "Keep each PR small"; the size count (step 5) reports `target` and `over_target`.
+   Same rules as super-build's "Keep each PR small"; the size count (step 5) reports `target` and `over_target`.
    a. Aim for at most 80% of the cap (Headroom). There is no target when the cap is 0.
    b. On crossing 80% (`over_target`), slice and carry on. Keep the Slice built. File each moved
       group of criteria as one Slice with `.claude/bin/super-board-card.sh --config <cfg> slice <card> "<title>" <body-file>`

@@ -163,7 +163,7 @@ item_id() {  # $1 = issue
   [ -n "$ITEM_ID" ] || read_card "$1"
 }
 
-mutate() {  # plain gh, one try: a retried write would file a second Slice
+mutate() {  # plain gh, one try per call; callers own any retry (slice never retries: it would file a second Slice)
   local out
   out=$(gh api graphql "$@" 2>&1) || { echo "$out" >&2; return 69; }
   echo "$out" | no_errors || { echo "$out" >&2; return 69; }
