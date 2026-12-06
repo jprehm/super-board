@@ -178,7 +178,7 @@ def test_gemini_source_label_example_matches_the_header():
 
 def test_comment_examples_follow_the_header():
     """Lane comments have headers; author notes use three labels without a routing prefix."""
-    machine = re.compile(r"^(Local tests|gh-quota-on-exit|blocked-by|root-cause-hash|Rules kept|Rules dropped):|^\||^$|^<!--")
+    machine = re.compile(r"^(Local tests|gh-quota-on-exit|blocked-by|root-cause-hash|size|Rules kept|Rules dropped):|^\||^$|^<!--")
     run_md = (REF / "run.md").read_text(encoding="utf-8")
     checked = 0
     author_notes = 0

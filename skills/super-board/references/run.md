@@ -319,7 +319,8 @@ column), never built unchecked. `qa` cards are not pre-flighted: nothing is buil
    the Size cap (`merge_policy.auto_max_lines`). Growing past it mid-build → stop,
    push what you have, propose the split (vertical slices via `/to-tickets`) in a PR comment and
    move the card to Blocked `❓` — never push on past the cap (super-build → "Keep each PR small").
-5. Commit + push (always). Commits follow writing-standard.md § 1 (`✨ [feat] chat: stream replies` + short bullets).
+5. Commit + push (always). After each commit run `python3 .claude/bin/super-board-merge-policy.py --config <cfg> --local`
+   (the merge gate's own count; `git fetch` first) and keep its `report` for the `size:` line. Commits follow writing-standard.md § 1 (`✨ [feat] chat: stream replies` + short bullets).
 6. Open draft PR linked to the issue with the PR description template (title in commit-subject format, every block filled).
 7. Follow [PR author notes](pr-author-notes.md), then post the `[builder] [report]` PR comment (see "Commenting cadence").
 8. Post a short status comment on the issue with the PR URL.
@@ -333,7 +334,8 @@ column), never built unchecked. `qa` cards are not pre-flighted: nothing is buil
 3. For each unresolved `[builder]` thread: read file:line + suggested fix, apply, resolve thread via graphql mutation.
 4. Address any new failure feedback from Tester's latest `❌` comment.
    (A Reviewer bounce reaches you as those same `[builder]` threads, listed in the latest `<!-- super-review:report -->` comment. A finding the Reviewer re-opened as `not fixed` was resolved without a fix last time — fix the code, not just the thread.)
-5. Commit + push to same branch.
+5. Commit, then run `python3 .claude/bin/super-board-merge-policy.py --config <cfg> --local` before the push, then push to same branch.
+   Over the Size cap → say so in the report and carry on to QA; the merge gate parks the PR.
 6. Verify ALL `[builder]` threads are resolved. If not, return to step 3.
 7. Refresh [PR author notes](pr-author-notes.md), rewrite `status`, `solution`, `history` blocks; post `[builder] [report]` PR + issue comments. Move Building → QA. Clean up worktree.
 
@@ -579,7 +581,8 @@ Next: <builder | qa | reviewer | @<operator> | none>
 - ≤ 8 lines. Evidence before prose. An unchecked thing is never implied to pass.
 - NEVER list changed files — the PR shows them. No restating the issue, no adjectives.
 - Machine lines go last and do not count: `Local tests:` (Tester and Builder, the exact command
-  the Reviewer reruns), `gh-quota-on-exit:`, `blocked-by:`, and on a tool-run build
+  the Reviewer reruns), `size: N / cap` (Builder, first build and rebuild: the `report` of the
+  local size count), `gh-quota-on-exit:`, `blocked-by:`, and on a tool-run build
   `Rules kept:` / `Rules dropped:` (each rule, and why it was dropped).
 - Run the prose through `humanizer` when installed (else the plain-words rules in
   writing-standard.md).
@@ -594,6 +597,7 @@ Did: added /api/stream and the client SSE consumer; no schema change, no new dep
 ❌ Not done: AC2 TTFB under load — no load harness here
 Next: qa
 Local tests: npm test --run streaming
+size: 312 / 350
 gh-quota-on-exit: graphql=4120/5000 rest=4870/5000
 ```
 
@@ -605,6 +609,7 @@ Did: ran rector over app/ in its own commit `def5678`; one hand fix-up `0a1b2c3`
 ✅ Done: AC1 strict comparisons applied · full suite green before and after
 Next: qa
 Local tests: vendor/bin/phpunit
+size: 188 / 350
 Rules kept: StrictComparisonRector
 Rules dropped: ThrowWithPreviousExceptionRector — swaps a rethrow's message and code on an untested path; no AC asks for it
 ```

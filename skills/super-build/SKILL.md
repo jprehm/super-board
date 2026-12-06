@@ -243,7 +243,7 @@ Follow spec `.claude/skills/super-board/references/run.md` → Builder (first pa
 3. Docs check (section below) — if the ticket touches a third-party surface, an upgrade, or auth/billing, read the current official docs first.
 3b. Runs a tool over code whose rule config enables a **Semantic rewrite** rule? Follow "Tool run (Semantic rewrite)" below.
 4. Implement smallest safe change covering ACs — under the PR size cap (section below).
-5. Commit + push (always).
+5. Commit + push (always). Run the size count (below) after each commit.
 6. Open **draft PR** with the PR description template from `run.md` — title in commit-subject format, every marker block filled, `Docs:` bullets in Solution, Door + Blast radius in Risk.
 7. Follow [PR author notes](../super-board/references/pr-author-notes.md), then post the `[builder] [report]` PR comment + the short issue comment with the PR URL (writing-standard.md § 4).
 8. Move card Ready/Building → QA.
@@ -254,8 +254,11 @@ additions + deletions; lockfiles, generated files, snapshots and migration SQL d
 `merge_policy.size_exclude`. A PR over the cap is never auto-merged: the merge gate parks it in
 Blocked 🙋 "big PR — please review".
 
-Check `git diff --shortstat origin/<base>...HEAD` (minus excluded files) before each push. If the
-change grows past the cap mid-build, **stop — do not push on**. Commit and push what you have on
+Measure with the gate's own count, never by hand: after each commit (first build) and before
+each push (rebuild), `git fetch` then run `python3 .claude/bin/super-board-merge-policy.py --config <cfg> --local`. It prints
+`size`, `cap`, `over` and `report` (`size: N / cap`); the report goes in every `[builder] [report]`
+as its `size:` line. If a first
+build grows past the cap, **stop — do not push on**. Commit and push what you have on
 the branch, leave the PR as a draft, and post a PR comment proposing the split: the vertical
 slices (each thin end to end, under the cap, with its own ACs), which slice this PR keeps, and
 `/to-tickets` as the way to file the rest. Then move the card to Blocked with `❓` ("too big —
@@ -269,8 +272,8 @@ Triggered when card returns to Ready/Building with `loop:rebuild-N` label.
    gh api graphql -f query='mutation($threadId:ID!){resolveReviewThread(input:{threadId:$threadId}){thread{isResolved}}}' -f threadId="<thread-id>"
    ```
 3. Address any new failure feedback from Tester's latest ❌ comment.
-4. Commit + push to same branch. Verify ALL `[builder]` threads are resolved before exit.
-5. Refresh [PR author notes](../super-board/references/pr-author-notes.md), rewrite your PR body blocks (`super-board-pr-body.sh`), post `[builder] [report]` PR + issue comments. Move card Ready/Building → QA.
+4. Commit, run the size count (above) before the push, then push to same branch. Verify ALL `[builder]` threads are resolved before exit.
+5. Refresh [PR author notes](../super-board/references/pr-author-notes.md), rewrite your PR body blocks (`super-board-pr-body.sh`), post `[builder] [report]` PR + issue comments with the `size: N / cap` line. Over the Size cap on a rebuild → say so in the report and carry on: no stop, no Blocked; the merge gate parks the PR. Move card Ready/Building → QA.
 
 ### Docs before outside-tool code (every ticket)
 Before writing code, decide whether the ticket touches any of:
