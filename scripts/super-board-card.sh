@@ -24,6 +24,14 @@
 #     ids                     print {projectId, fieldId, options:{name:id}} (cached)
 #     items                   the whole board in `gh project item-list --format json` shape
 #                             ({items:[{id,status,labels,title,content:{type,number,title,url,repository}}],totalCount})
+#     slice <card> <title> <body-file>
+#                             file one Slice of an oversized card (F11): a new issue whose body
+#                             opens with `Split from #<card>`, made a sub-issue of the card's
+#                             parent when its title has `[epic]` (else of the card), put on
+#                             this board in Backlog — never further; a person promotes it.
+#                             Prints `sliced #<new> from #<card> under #<parent> → Backlog`.
+#                             Writes are tried once: a failure after the create exits 69
+#                             naming the filed issue, so it is finished by hand, not re-filed.
 #
 # Owner/number/repo come from --config (project.owner, project.number,
 # repo.remote), else $BUILD_LOOP_OWNER / $BUILD_LOOP_PROJECT and the origin remote.
@@ -48,13 +56,13 @@ while [ $# -gt 0 ]; do
     --owner)  OWNER="$2"; shift 2 ;;
     --number) NUMBER="$2"; shift 2 ;;
     --repo)   REPO="$2"; shift 2 ;;
-    -h|--help) sed -n '2,38p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,46p' "$0"; exit 0 ;;
     --) shift; break ;;
     -*) echo "unknown flag: $1" >&2; exit 64 ;;
     *) break ;;
   esac
 done
-VERB="${1:-}"; [ -n "$VERB" ] || { echo "usage: super-board-card.sh <move|status|item-id|ids|items> …" >&2; exit 64; }
+VERB="${1:-}"; [ -n "$VERB" ] || { echo "usage: super-board-card.sh <move|status|item-id|ids|items|slice> …" >&2; exit 64; }
 shift
 
 if [ -n "$CONFIG" ]; then
@@ -204,7 +212,50 @@ items() {  # whole board, gh item-list shape, ~1 point per 100 cards
     || { echo "board read incomplete" >&2; return 69; }
 }
 
+mutate() {  # plain gh, one try: a retried write would file a second Slice
+  local out
+  out=$(gh api graphql -H 'GraphQL-Features: sub_issues' "$@" 2>&1) || { echo "$out" >&2; return 69; }
+  echo "$out" | no_errors || { echo "$out" >&2; return 69; }
+  echo "$out"
+}
+
+slice() {  # $1 = card, $2 = title, $3 = body file
+  local card="$1" title="$2" body="$3" out card_id repo_id parent_id parent_n new new_id new_n item opt
+  [ -n "$REPO" ] || { echo "repo unknown: pass --repo or a config with repo.remote" >&2; return 66; }
+  out=$(gh_read api graphql -f query='query($owner:String!,$name:String!,$issue:Int!){
+      repository(owner:$owner,name:$name){ id issue(number:$issue){ id number parent{ id number title } } } }' \
+      -F owner="${REPO%%/*}" -F name="${REPO##*/}" -F issue="$card") || return $?
+  echo "$out" | no_errors || { echo "card read for #$card returned errors" >&2; return 69; }
+  card_id=$(echo "$out" | jq -r '.data.repository.issue.id // empty')
+  [ -n "$card_id" ] || { echo "#$card is not an issue in $REPO" >&2; return 3; }
+  repo_id=$(echo "$out" | jq -r '.data.repository.id')
+  if echo "$out" | jq -e '(.data.repository.issue.parent.title // "") | contains("[epic]")' >/dev/null; then
+    parent_id=$(echo "$out" | jq -r '.data.repository.issue.parent.id')
+    parent_n=$(echo "$out" | jq -r '.data.repository.issue.parent.number')
+  else parent_id="$card_id"; parent_n="$card"; fi
+  load_ids || return $?
+  opt=$(echo "$OPTIONS_JSON" | jq -r '.Backlog // empty')
+  [ -n "$opt" ] || { echo "Status option 'Backlog' is not on project $OWNER/$NUMBER" >&2; return 3; }
+
+  new=$(mutate -f query='mutation($repositoryId:ID!,$title:String!,$body:String!){
+      createIssue(input:{repositoryId:$repositoryId,title:$title,body:$body}){ issue{ id number url } } }' \
+      -f repositoryId="$repo_id" -f title="$title" -f body="$(printf 'Split from #%s.\n\n' "$card"; cat "$body")") || return 69
+  new_id=$(echo "$new" | jq -r '.data.createIssue.issue.id'); new_n=$(echo "$new" | jq -r '.data.createIssue.issue.number')
+  echo "filed #$new_n" >&2
+  local left="slice #$new_n is filed; finish it by hand (sub-issue of #$parent_n, Backlog), never re-file it"
+  mutate -f query='mutation($issueId:ID!,$subIssueId:ID!){ addSubIssue(input:{issueId:$issueId,subIssueId:$subIssueId}){ subIssue{ number } } }' \
+      -f issueId="$parent_id" -f subIssueId="$new_id" >/dev/null || { echo "$left" >&2; return 69; }
+  item=$(mutate -f query='mutation($projectId:ID!,$contentId:ID!){ addProjectV2ItemById(input:{projectId:$projectId,contentId:$contentId}){ item{ id } } }' \
+      -f projectId="$PROJECT_ID" -f contentId="$new_id") || { echo "$left" >&2; return 69; }
+  item=$(echo "$item" | jq -r '.data.addProjectV2ItemById.item.id')
+  set_status "$item" "$opt" || { echo "$left" >&2; return 69; }
+  echo "sliced #$new_n from #$card under #$parent_n → Backlog"
+}
+
 case "$VERB" in
+  slice)   [ $# -eq 3 ] || { echo "usage: slice <card> <title> <body-file> (always Backlog)" >&2; exit 64; }
+           [ -r "$3" ] || { echo "body file not found: $3" >&2; exit 64; }
+           slice "$1" "$2" "$3" ;;
   move)    [ $# -eq 2 ] || { echo "usage: move <issue> <Status>" >&2; exit 64; }; move "$1" "$2" ;;
   status)  [ $# -eq 1 ] || { echo "usage: status <issue>" >&2; exit 64; }; read_card "$1"; echo "$STATUS_NAME" ;;
   item-id) [ $# -eq 1 ] || { echo "usage: item-id <issue>" >&2; exit 64; }; item_id "$1"; echo "$ITEM_ID" ;;
