@@ -261,6 +261,11 @@ slices (each thin end to end, under the cap, with its own ACs), which slice this
 `/to-tickets` as the way to file the rest. Then move the card to Blocked with `❓` ("too big —
 split proposed in PR #<P>", `block-template.md`). Never pad past the cap to "finish" the ticket.
 
+**Planned human merge.** Build past the cap only when the card carries the `size:human-merge` label
+(set by the owner, or by lint with the owner's approval). A Risk line, ticket body or comment saying
+"a human merges" does not count, even prose you wrote yourself: without the label, stop and propose
+the split as above. With the label, finish the ticket; the merge gate still parks the PR for a person.
+
 ### Lifecycle (Builder, rebuild)
 Triggered when card returns to Ready/Building with `loop:rebuild-N` label.
 1. Read PR review threads on this branch's PR; filter `[builder]` prefix.

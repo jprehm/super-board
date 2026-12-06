@@ -5,6 +5,10 @@ Run: python3 tests/test_card_sizing_docs.py
 Ticket #60: every rule, template and ticket-format row quotes the Size cap by reference
 (`merge_policy.auto_max_lines`), never as a number. Onboarding alone keeps 400, as the
 default value it offers. Nothing here calls GitHub.
+
+Ticket #62: only the `size:human-merge` label (a Planned human merge) lets the Builder build
+past the Size cap; lint criterion 15 offers it or a split, and sizes ports and moves as
+additions plus deletions; onboarding creates the label.
 """
 from pathlib import Path
 import re
@@ -61,6 +65,70 @@ class SizeCapQuotedByReference(unittest.TestCase):
         for name, text in places.items():
             with self.subTest(place=name):
                 self.assertIn(CAP_REF, text)
+
+
+LABEL = '`size:human-merge`'
+BUILDER_RULE = 'only when the card carries the `size:human-merge` label'
+
+
+def section(path, heading):
+    """From `heading` to the next same-level heading, whitespace-flattened."""
+    text = path.read_text()
+    text = text[text.index(heading):]
+    level = heading.split(' ')[0]
+    end = text.find(f'\n{level} ', len(heading))
+    return flat(text if end < 0 else text[:end])
+
+
+def between(path, start, end):
+    """From `start` up to `end`, whitespace-flattened."""
+    text = flat(path.read_text())
+    text = text[text.index(start):]
+    return text[:text.index(end)]
+
+
+class PlannedHumanMergeLabel(unittest.TestCase):
+    def test_builder_builds_past_the_cap_only_with_the_label_never_on_prose(self):
+        places = {
+            'super-build Keep each PR small': section(SKILLS / 'super-build' / 'SKILL.md',
+                                                      '### Keep each PR small'),
+            'run Builder step 4': between(REFS / 'run.md', '4. Implement smallest safe change', '5. Commit + push'),
+        }
+        for name, text in places.items():
+            with self.subTest(place=name):
+                self.assertIn(BUILDER_RULE, text)
+                self.assertIn('"a human merges"', text)
+        keep = places['super-build Keep each PR small']
+        for word in ('Risk line', 'comment', 'does not count'):
+            with self.subTest(word=word):
+                self.assertIn(word, keep)
+
+    def test_lint_criterion_15_offers_a_split_or_the_label_with_owner_approval(self):
+        places = {
+            'lint table row 15': line_with(REFS / 'lint.md', '| 15 | Too big'),
+            'lint criterion 15 section': section(REFS / 'lint.md', '## Criterion 15'),
+            'lint Phase 4 routing row': line_with(REFS / 'lint.md', '| Ticket too big (criterion #15) |'),
+        }
+        for name, text in places.items():
+            with self.subTest(place=name):
+                self.assertIn('/to-tickets', text)
+                self.assertIn(LABEL, text)
+                self.assertIn("owner's approval", text)
+        self.assertIn('only after the owner approves', places['lint criterion 15 section'])
+        self.assertIn('already carries `size:human-merge` is not held', places['lint criterion 15 section'])
+
+    def test_lint_criterion_15_sizes_a_port_or_move_as_additions_plus_deletions(self):
+        text = section(REFS / 'lint.md', '## Criterion 15')
+        for phrase in ('port or move', 'additions plus deletions', 'Worked example',
+                       '450 deleted + 450 added = 900 changed lines'):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, text)
+
+    def test_onboarding_names_the_label_it_creates(self):
+        onboard = REFS / 'onboard.md'
+        for anchor in ('│ Labels: feature', 'Reuse → board-migrate', '`gh label list` has'):
+            with self.subTest(anchor=anchor):
+                self.assertIn('size:human-merge', block_from(onboard, anchor, 200))
 
 
 if __name__ == '__main__':

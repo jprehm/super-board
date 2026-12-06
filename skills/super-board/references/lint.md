@@ -99,7 +99,7 @@ An issue is flagged if any of these apply. An issue can fail multiple criteria; 
 | 12 | Sub-agent ambiguity flag | "this could mean ≥2 different things" | Surface both interpretations |
 | 13 | `## Blocked by` missing, empty, or unparseable | No section; or `- None — but #26 must merge first` | Rewrite to `- #N — why` bullets, or a bare `- None.` |
 | 14 | An AC proves behaviour against a fake, and no card owns the real thing | "proven with a fake repository, no database" | Name the ticket that builds it, or offer to file one |
-| 15 | Too big: likely over the Size cap (`merge_policy.auto_max_lines`), or spans many areas | "Add billing page, webhook handler, admin UI and email templates" | Hold with ❓ and split via `/to-tickets` into vertical slices |
+| 15 | Too big: likely over the Size cap (`merge_policy.auto_max_lines`), or spans many areas | "Add billing page, webhook handler, admin UI and email templates" | Hold with ❓ and offer a split via `/to-tickets` into vertical slices, or the `size:human-merge` label with the owner's approval |
 | 16 | Ticket sections missing (writing-standard.md § 3): `## Problem`, `## Context`, `## Fix`, `## Risk` — and `## Evidence` (the folded 12-row table) on a bug | Body has "What to build" and ACs only | Rewrite into the ticket format; draft Problem/Fix from the body, ask for Who and Risk |
 | 17 | Acceptance Criteria not a checklist | ACs as prose or plain `-` bullets | Rewrite as `- [ ] <checkable outcome>`, one per line |
 | 18 | Context steps not lettered under Where, more than one step per line, or chained with arrows | "Where: /x — sign in → open Receipts → drop file" | Rewrite as `- **Where:** …` then `  - a. Sign in` / `  - b. …`, one per line; embed the screenshot (raw URL pinned to a sha), never link it |
@@ -158,10 +158,21 @@ Flag a ticket as **too big** when either holds:
 - **Spans many areas** — touches three or more separate areas (say UI, API, database, background
   job, email) where each could ship and be checked alone.
 
+Estimate a port or move as additions plus deletions, not source lines: each moved line is deleted
+in one place and added in another. Worked example: moving a 450-line module is
+450 deleted + 450 added = 900 changed lines, over a Size cap of 800 though the module is 450 lines.
+
 What lint does: hold the ticket with ❓ (Blocked, `block-template.md`, reason "too big — split
-first") and offer to split it with `/to-tickets` into vertical slices — each slice thin end to end,
-independently mergeable, under the cap, with its own ACs and a `## Blocked by` line. The original
-ticket closes, or becomes the first slice, once the user approves the split.
+first") and offer two fixes:
+
+- **Split** with `/to-tickets` into vertical slices — each slice thin end to end, independently
+  mergeable, under the cap, with its own ACs and a `## Blocked by` line. The original ticket
+  closes, or becomes the first slice, once the user approves the split.
+- **Planned human merge** — the `size:human-merge` label, with the owner's approval: the owner
+  will review and merge the big PR by hand. Lint adds the label only after the owner approves it
+  (`[a] approve` in Phase 4), never on its own and never because ticket prose says "a human merges".
+
+A ticket that already carries `size:human-merge` is not held for size or offered the fixes again.
 
 ## Criterion 20 — tool runs
 
@@ -195,7 +206,7 @@ One **Semantic rewrite** family plus any number of Layout-only families is fine,
 | Bug ticket, no repro steps | `mattpocock-skills:diagnosing-bugs` |
 | Issue needing fundamental rethink (criteria #10, #11) | `mattpocock-skills:grilling` |
 | Issue with multiple interpretations (criterion #12) | `mattpocock-skills:grilling` |
-| Ticket too big (criterion #15) | `/to-tickets` (split into vertical slices) |
+| Ticket too big (criterion #15) | `/to-tickets` (split into vertical slices), or the `size:human-merge` label with the owner's approval |
 | Ticket format (criteria #16–18) | Inline rewrite into `ticket-format.md` (sub-agent in lint itself) |
 | Tool-run ticket (criterion #20) | Inline rewrite (add `## Tool run`), or `/to-tickets` (one card per **Semantic rewrite** family) |
 | Unsettled expensive design (criterion #19) | [Design preflight](design-preflight.md) with `mattpocock-skills:codebase-design`; `mattpocock-skills:domain-modeling` only for terminology/ADR work |
