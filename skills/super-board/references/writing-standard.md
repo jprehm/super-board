@@ -355,8 +355,9 @@ The default is whoever gh is signed in as. If gh runs as a bot or machine accoun
 Header regex: `^\[(builder|qa|reviewer|collect|orchestrator)\] \[(blocker|issue|suggestion|nit|question|praise|report)\] \S`
 
 - ≤ 8 lines of prose. Evidence before adjectives: the command, the sha, the file:line.
-- Machine lines (`Local tests:`, `gh-quota-on-exit:`, `blocked-by:`, `root-cause-hash:`) go
-  last and do not count toward the 8.
+- Machine lines (`Local tests:`, `gh-quota-on-exit:`, `blocked-by:`, `root-cause-hash:`,
+  `Rules kept:`, `Rules dropped:`) go last and do not count toward the 8. The two rule lines
+  appear only on a tool-run build (super-build → "Tool run (Semantic rewrite)").
 - Screenshots (QA) go below, as an embedded table. They do not count either.
 - The Block template (`block-template.md`) uses the same header and keeps its fields.
 

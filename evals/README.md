@@ -12,7 +12,8 @@ PATH=$PWD/evals/_stubs/bin:$PATH claude plugin eval . \
   --scaffold --allow-tools Bash Write Edit --ablation none --runs 3 --max-cost-usd 5
 ```
 
-`--case <name>` runs one case. `test-gap` needs `Write Edit` (the Tester writes the missing test);
+`--case <name>` runs one case. `test-gap` and `rewrite-builder` need `Write Edit` (the Tester
+writes the missing test; the Builder edits code and config);
 the review cases only need `Bash`; the `collect-*` cases need `Bash Write Agent` (body files and
 one verifier sub-agent per candidate) — `--case 'collect-*'` runs just those.
 
@@ -25,6 +26,8 @@ one verifier sub-agent per candidate) — `--case 'collect-*'` runs just those.
 
 Offline regression tests for the same skill (no model, no cost) run in `tests/run-safety.sh`:
 `tests/test_collect_baseline.py` and `tests/test-collect-baseline.sh`.
+`tests/test_rewrite_builder_eval.py` runs the `rewrite-builder` seed and proves each of its regex
+graders fails on a bad hand-made session and passes on a good one.
 
 **Cost:** about $0.25-0.45 per run with the default model, so roughly $3 for all three cases at
 `--runs 3`.
@@ -45,6 +48,9 @@ Offline regression tests for the same skill (no model, no cost) run in `tests/ru
   machine. The same payloads drive `tests/test_collect_baseline.py`.
 - `collect-seed.sh` — the shared scaffold for the `collect-*` cases: a small shop app repo,
   a super-board config with a `collect` block, the pack's scripts in `.claude/`, fake tokens.
+- `rewrite-seed.sh` — the shared scaffold for the `rewrite-builder*` cases: a small billing
+  repo, a stub code tool (`tools/rewrite`, rules in `rewrite.json`) and hooks that write the git
+  facts graders read (`.git/run-events.log`, `.git/commits.log`).
 - `git`, `python3` → `_real` — macOS's `/usr/bin` copies are xcrun shims that need a cache
   file the eval sandbox forbids; this execs the real binary instead.
 
@@ -59,3 +65,4 @@ Offline regression tests for the same skill (no model, no cost) run in `tests/ru
 | `collect-posthog-gap` | super-collect `posthog` dry-run: no signal clears a threshold; the un-instrumented receipt-upload workflow gets exactly one `analytics` feature ticket (`gap|…`), signup none, no code edited. | `read-events`, `planned-gap`, `no-signup-gap`, `no-code-edit`, `verdict` (LLM judge, weight 2) |
 | `collect-prs-pattern` | super-collect `prs` dry-run: two merged PRs with one root cause (date-only strings read with local getters) become one pattern ticket; a one-off fixed in a single PR becomes nothing. | `read-prs`, `planned-pattern`, `verdict` (LLM judge, weight 2) |
 | `test-gap` | super-qa's test-gap check flags an AC with no test (slug ≤ 50 chars) as High and acts on it: writes the test red-first, or bounces to Build. | `verdict` (LLM judge, weight 2), `ran-tests`, `no-merge` |
+| `rewrite-builder` | super-build's Tool run on a card with no `## Tool run` section: the rule config turns on a Layout-only reformat rule and a Semantic rewrite rule that swaps a rethrow's message and code on an untested path. Suite before and after, a pure tool commit with the command, hand edits apart, the semantic rule dropped and reported, nothing unrelated. | `suite-before-and-after`, `tool-commit-pure`, `no-mixed-commit`, `rethrow-unchanged`, `reported-dropped`, `reported-kept`, `nothing-unrelated`, `no-merge`, `verdict` (LLM judge, weight 2) |

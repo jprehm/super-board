@@ -313,6 +313,8 @@ column), never built unchecked. `qa` cards are not pre-flighted: nothing is buil
 3. Read issue body + ALL comments + PROJECT.md.
 3b. Touches a third-party API/SDK, an upgrade, or auth/billing? Read the current official docs
     for the installed version first (super-build → "Docs before outside-tool code").
+3c. Runs a tool over code whose rule config enables a **Semantic rewrite** rule (ticket says so
+    or not)? Build it as a clean, sampled run (super-build → "Tool run (Semantic rewrite)").
 4. Implement smallest safe change covering ACs, under the PR size cap
    (`merge_policy.auto_max_lines`, default 400 changed lines). Growing past it mid-build → stop,
    push what you have, propose the split (vertical slices via `/to-tickets`) in a PR comment and
@@ -577,7 +579,8 @@ Next: <builder | qa | reviewer | @<operator> | none>
 - ≤ 8 lines. Evidence before prose. An unchecked thing is never implied to pass.
 - NEVER list changed files — the PR shows them. No restating the issue, no adjectives.
 - Machine lines go last and do not count: `Local tests:` (Tester and Builder, the exact command
-  the Reviewer reruns), `gh-quota-on-exit:`, `blocked-by:`.
+  the Reviewer reruns), `gh-quota-on-exit:`, `blocked-by:`, and on a tool-run build
+  `Rules kept:` / `Rules dropped:` (each rule, and why it was dropped).
 - Run the prose through `humanizer` when installed (else the plain-words rules in
   writing-standard.md).
 - The **issue comment** is the same header plus the PR link; the PR comment carries the detail.
@@ -592,6 +595,18 @@ Did: added /api/stream and the client SSE consumer; no schema change, no new dep
 Next: qa
 Local tests: npm test --run streaming
 gh-quota-on-exit: graphql=4120/5000 rest=4870/5000
+```
+
+Builder exit (PR), tool run (super-build → "Tool run (Semantic rewrite)"):
+
+```
+[builder] [report] ✅ built · round 1
+Did: ran rector over app/ in its own commit `def5678`; one hand fix-up `0a1b2c3`
+✅ Done: AC1 strict comparisons applied · full suite green before and after
+Next: qa
+Local tests: vendor/bin/phpunit
+Rules kept: StrictComparisonRector
+Rules dropped: ThrowWithPreviousExceptionRector — swaps a rethrow's message and code on an untested path; no AC asks for it
 ```
 
 Builder exit (issue):

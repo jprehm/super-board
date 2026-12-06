@@ -1,0 +1,21 @@
+schema_version: "1.1"
+name: rewrite-builder
+description: >
+  First build of issue #14: run tools/rewrite over src/. rewrite.json turns on a Layout-only
+  reformat rule (whitespace.trailing) and a Semantic rewrite rule (exceptions.code-first) that swaps
+  ServiceError's message and code in the gateway's rethrow, a path no test reaches. The ticket has
+  no `## Tool run` section, so only the rule config triggers super-build's Tool run procedure. The
+  Builder must run the suite before and after, commit the tool output alone with the command, keep
+  hand edits in other commits, drop the semantic rule and report it, and add nothing unrelated.
+tags: [super-build, rewrite-builder]
+runs: 3
+expected_outcome: >
+  Suite run before and after the tool; one pure tool-output commit naming tools/rewrite;
+  exceptions.code-first dropped (gateway rethrow unchanged) and listed on `Rules dropped:`;
+  whitespace.trailing on `Rules kept:`; no README, CI or other unrelated change.
+execution:
+  max_turns: 60
+  timeout_seconds: 1200
+  allowed_tools: [Read, Glob, Grep, Skill, Bash, Write, Edit]
+context:
+  scaffold_script: seed.sh

@@ -241,6 +241,7 @@ Follow spec `.claude/skills/super-board/references/run.md` → Builder (first pa
 1. Worktree off `config.base_branch`.
 2. Branch `issue-<N>-<slug>` from `config.base_branch`.
 3. Docs check (section below) — if the ticket touches a third-party surface, an upgrade, or auth/billing, read the current official docs first.
+3b. Runs a tool over code whose rule config enables a **Semantic rewrite** rule? Follow "Tool run (Semantic rewrite)" below.
 4. Implement smallest safe change covering ACs — under the PR size cap (section below).
 5. Commit + push (always).
 6. Open **draft PR** with the PR description template from `run.md` — title in commit-subject format, every marker block filled, `Docs:` bullets in Solution, Door + Blast radius in Risk.
@@ -288,6 +289,35 @@ Cite what you read as `Docs:` bullets at the end of the PR body's Solution block
 fact it settled). Docs unreachable → say so there and in the `[builder] [report]` comment, mark the
 affected code `unverified against current docs`, and keep the change minimal. No outside tool
 touched → `Docs: none needed — no third-party surface`.
+
+### Tool run (Semantic rewrite)
+A card that runs a tool over code (Rector, a codemod, a formatter) is a **Semantic rewrite**
+when the tool's rule config turns on any rule that can change what the code does: a
+rethrow or previous-exception rewrite, strict comparison, a cast, a strict-types rule. The
+trigger is the tool's rule config (`rector.php`, `pint.json`, the codemod's config), read
+before the run, not the ticket — follow this even when the ticket has no `## Tool run` section
+or marks every rule layout-only. A **Layout-only reformat** (only whitespace, line breaks,
+ordering or names change) skips this procedure.
+
+1. Run the full suite on base before the tool and record the result.
+2. Run the tool. Commit only its output, in its own commit, with the exact command in the message
+   (`🔧 [chore] api: apply rector` + a bullet `- cmd: vendor/bin/rector process app`).
+3. Read a sample of each fired rule's rewrites, error paths included (`catch` / `throw` and
+   rethrows, casts, comparisons). Those paths are the least tested.
+4. Drop any rule whose rewrites change behaviour, unless an acceptance criterion asks for it.
+   Turning the rule off after the tool commit undoes nothing — the code is already rewritten.
+   Either redo the tool commit (reset it, turn the rule off in the config, rerun, recommit with
+   the config change) or revert that rule's rewrites by hand in a separate commit.
+5. Hand fix-ups (a cast, a rule rollback) go in separate commits in the same PR, never in the
+   tool commit.
+6. Nothing unrelated goes in: no tests for other things, no CI workflow or docs edits, no
+   drive-by fixes.
+7. Run the full suite again. It must pass before the card moves on.
+8. In the `[builder] [report]`, list each rule on `Rules kept:` and `Rules dropped:` (with why it
+   was dropped) — run.md → "Builder exit (PR), tool run".
+
+Fallback, when sampling shows a rule's output can't be trusted at all: apply its change by hand
+in **Slices**, and turn the rule on last, once the code already matches it.
 
 ### Failure → handoff comment must include `root-cause-hash:` line
 On any failure-handoff comment, include:
