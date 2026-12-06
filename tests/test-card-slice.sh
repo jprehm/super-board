@@ -111,4 +111,11 @@ RC=0; card slice 70 "slice" "$TMP/body.md" >/dev/null 2>&1 || RC=$?
 [ "$RC" = 69 ] && [ "$(calls create)" = 1 ] || fail "failed create must exit 69 after one try (rc=$RC, $(calls create) creates)"
 ok "a failed create is tried once"
 
+# 9 — a halted run files nothing: the card read stops at the halt (exit 79).
+reset; echo '{"reason":"earlier outage"}' > "$TMP/halt.json"
+RC=0; card slice 70 "slice" "$TMP/body.md" >/dev/null 2>&1 || RC=$?
+[ "$RC" = 79 ] && [ "$(calls create)" = 0 ] || fail "halted run must exit 79 before any write (rc=$RC, $(calls create) creates)"
+rm -f "$TMP/halt.json"
+ok "a halted run files nothing (79)"
+
 echo "PASS: $pass card slice checks"

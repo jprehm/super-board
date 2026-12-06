@@ -214,7 +214,7 @@ items() {  # whole board, gh item-list shape, ~1 point per 100 cards
 
 mutate() {  # plain gh, one try: a retried write would file a second Slice
   local out
-  out=$(gh api graphql -H 'GraphQL-Features: sub_issues' "$@" 2>&1) || { echo "$out" >&2; return 69; }
+  out=$(gh api graphql "$@" 2>&1) || { echo "$out" >&2; return 69; }
   echo "$out" | no_errors || { echo "$out" >&2; return 69; }
   echo "$out"
 }

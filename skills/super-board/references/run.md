@@ -317,7 +317,7 @@ column), never built unchecked. `qa` cards are not pre-flighted: nothing is buil
     or not)? Build it as a clean, sampled run (super-build → "Tool run (Semantic rewrite)").
 4. Implement smallest safe change covering ACs, under
    the Size cap (`merge_policy.auto_max_lines`), aiming for at most 80% of it (Headroom; no
-   target when the cap is 0). Crossing 80% → slice, never stop (super-build → "Keep each PR small"):
+   target when the cap is 0). Crossing 80% → slice and carry on (super-build → "Keep each PR small"):
    keep the Slice built; file each moved group of criteria as one Slice with
    `.claude/bin/super-board-card.sh --config <cfg> slice <card> "<title>" <body-file>` (body opens
    `Split from #<card>`; sub-issue of the card's `[epic]` parent, else of the card; Backlog); comment
