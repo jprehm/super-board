@@ -181,6 +181,50 @@ class BuilderReportHasRuleLines(unittest.TestCase):
         self.assertIn('`Rules dropped:`', machine)
 
 
+class SemanticRewriteRefusesHumanMerge(unittest.TestCase):
+    """#68: `size:human-merge` never lets a Semantic rewrite skip slicing; a Layout-only reformat keeps it."""
+
+    LABEL = '`size:human-merge`'
+
+    def test_lint_criterion_15_never_offers_the_label_on_a_semantic_rewrite(self):
+        text = LINT.read_text()
+        for place, body in (('row 15', table_row(text, '15')),
+                            ('section', section(text, '## Criterion 15 — too big'))):
+            with self.subTest(place=place):
+                self.assertIn('never on a **Semantic rewrite**', body)
+
+    def test_lint_criterion_20_flags_a_semantic_rewrite_carrying_the_label(self):
+        text = LINT.read_text()
+        row = table_row(text, '20')
+        body = section(text, '## Criterion 20 — tool runs')
+        for place, words in (('row 20', ('**Semantic rewrite** card carrying ' + self.LABEL,
+                                         'drop the label')),
+                             ('section', ('**Semantic rewrite** card carrying ' + self.LABEL,
+                                          'Drop the label', 'one card per family',
+                                          'Builder slices', '**Layout-only reformat**',
+                                          'may keep the label'))):
+            for word in words:
+                with self.subTest(place=place, word=word):
+                    self.assertIn(word, row if place == 'row 20' else body)
+
+    def test_builder_treats_the_label_as_absent_on_a_semantic_rewrite(self):
+        text = SUPER_BUILD.read_text(encoding='utf-8')
+        small = flat(subsection(text, '### Keep each PR small'))
+        for word in ('On a **Semantic rewrite**', 'treat ' + self.LABEL + ' as absent',
+                     'by rule family first, then by directory',
+                     'A **Layout-only reformat** with the label'):
+            with self.subTest(place='Keep each PR small', word=word):
+                self.assertIn(word, small)
+        tool_run = flat(subsection(text, '### Tool run (Semantic rewrite)'))
+        self.assertIn(self.LABEL + ' does not apply', tool_run)
+
+    def test_run_md_first_pass_mirrors_the_refusal(self):
+        text = flat(RUN.read_text(encoding='utf-8'))
+        step = text[text.index('4. Implement smallest safe change covering ACs'):]
+        step = step[:step.index('5. Commit + push')]
+        self.assertIn('never on a **Semantic rewrite**', step)
+        self.assertIn('rule family, then by directory', step)
+
 
 if __name__ == '__main__':
     unittest.main()

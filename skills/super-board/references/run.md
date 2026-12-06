@@ -324,10 +324,11 @@ column), never built unchecked. `qa` cards are not pre-flighted: nothing is buil
    `Split from #<card>`; sub-issue of the card's `[epic]` parent, else of the card; Backlog); comment
    what moved; then rewrite the card's Acceptance Criteria to the kept list and carry on to QA.
    No criterion is dropped: each is kept or in one filed Slice.
-   A card labelled `size:human-merge`, or a change recorded as unsplittable under the cap (lands
-   between 80% and 100%), is not sliced. Unsplittable past the cap without the label → Blocked ❓.
+   A card labelled `size:human-merge` (not a **Semantic rewrite**), or a change recorded as
+   unsplittable under the cap (lands between 80% and 100%), is not sliced. Unsplittable past the cap without the label → Blocked ❓.
    Build past it only when the card carries the `size:human-merge` label (Planned human merge);
-   prose saying "a human merges" never allows it.
+   prose saying "a human merges" never allows it. The label counts never on a **Semantic rewrite**
+   (step 3c): slice it by rule family, then by directory.
 5. Commit + push (always). After each commit run `python3 .claude/bin/super-board-merge-policy.py --config <cfg> --local`
    (the merge gate's own count; `git fetch` first) and keep its `report` for the `size:` line. Commits follow writing-standard.md § 1 (`✨ [feat] chat: stream replies` + short bullets).
 6. Open draft PR linked to the issue with the PR description template (title in commit-subject format, every block filled).

@@ -99,12 +99,12 @@ An issue is flagged if any of these apply. An issue can fail multiple criteria; 
 | 12 | Sub-agent ambiguity flag | "this could mean ≥2 different things" | Surface both interpretations |
 | 13 | `## Blocked by` missing, empty, or unparseable | No section; or `- None — but #26 must merge first` | Rewrite to `- #N — why` bullets, or a bare `- None.` |
 | 14 | An AC proves behaviour against a fake, and no card owns the real thing | "proven with a fake repository, no database" | Name the ticket that builds it, or offer to file one |
-| 15 | Too big: likely over the Size cap (`merge_policy.auto_max_lines`), or spans many areas | "Add billing page, webhook handler, admin UI and email templates" | Hold with ❓ and offer a split via `/to-tickets` into vertical slices, or the `size:human-merge` label with the owner's approval |
+| 15 | Too big: likely over the Size cap (`merge_policy.auto_max_lines`), or spans many areas | "Add billing page, webhook handler, admin UI and email templates" | Hold with ❓ and offer a split via `/to-tickets` into vertical slices, or the `size:human-merge` label with the owner's approval (never on a **Semantic rewrite**: criterion 20) |
 | 16 | Ticket sections missing (writing-standard.md § 3): `## Problem`, `## Context`, `## Fix`, `## Risk` — and `## Evidence` (the folded 12-row table) on a bug | Body has "What to build" and ACs only | Rewrite into the ticket format; draft Problem/Fix from the body, ask for Who and Risk |
 | 17 | Acceptance Criteria not a checklist | ACs as prose or plain `-` bullets | Rewrite as `- [ ] <checkable outcome>`, one per line |
 | 18 | Context steps not lettered under Where, more than one step per line, or chained with arrows | "Where: /x — sign in → open Receipts → drop file" | Rewrite as `- **Where:** …` then `  - a. Sign in` / `  - b. …`, one per line; embed the screenshot (raw URL pinned to a sha), never link it |
 | 19 | Unsettled new ownership boundary, new/changed public interface, or architecture expensive to reverse; no adequate applicable design record | Two callers could each own the new shared state, with no recorded choice | Follow [design preflight](design-preflight.md); compare two sketches and propose a choice in Context |
-| 20 | Tool run: runs a tool over code (formatter, Rector, codemod) with no `## Tool run` section, or bundles more than one **Semantic rewrite** family | "Run Rector over src/billing", no section; or `strict_comparison` + `declare_strict_types` in one card | Add the `## Tool run` section (command, each family marked); or split into one card per **Semantic rewrite** family |
+| 20 | Tool run: runs a tool over code (formatter, Rector, codemod) with no `## Tool run` section, or bundles more than one **Semantic rewrite** family, or is a **Semantic rewrite** card carrying `size:human-merge` | "Run Rector over src/billing", no section; or `strict_comparison` + `declare_strict_types` in one card | Add the `## Tool run` section (command, each family marked); or split into one card per **Semantic rewrite** family; or drop the label and let the Builder slice |
 
 Criterion 19 is conditional. Read the current flow, owners/callers and applicable specs/ADRs
 before flagging it. Labels alone do not trigger it. Ordinary bugs, mechanical refactors and
@@ -174,6 +174,9 @@ first") and offer two fixes:
 
 A ticket that already carries `size:human-merge` is not held for size or offered the fixes again.
 
+Offer the label never on a **Semantic rewrite** card (criterion 20): a human merge does not
+protect a rewrite that changes what the code does. Offer the split only; the Builder slices it.
+
 ## Criterion 20 — tool runs
 
 A ticket that runs a tool over code (a formatter, Rector, a codemod) must carry a `## Tool run`
@@ -185,13 +188,17 @@ judges from the tool's actual rule config.
   formatter rule such as `strict_comparison`, `declare_strict_types` or `mb_str_functions`.
 - **Layout-only reformat** — rules that change only whitespace, line breaks, ordering or names.
 
-Flag the ticket when either holds:
+Flag the ticket when any holds:
 
 - **No section** — the title, Fix or ACs run a tool over code and there is no `## Tool run`.
   Propose the section: draft the command and the families from the body, ask the author to
   confirm each family's mark.
 - **Bundled families** — more than one **Semantic rewrite** family in one ticket. Propose one
   card per family via `/to-tickets`, each with its own `## Tool run` and ACs.
+- **Label on a rewrite** — a **Semantic rewrite** card carrying `size:human-merge`: a human
+  merge does not catch a rewrite that changes behaviour. Drop the label; the Builder slices the
+  card under the Size cap (one card per family, then by directory). Never offer or approve the
+  label for one. A whole-tree **Layout-only reformat** may keep the label.
 
 One **Semantic rewrite** family plus any number of Layout-only families is fine, and several
 **Layout-only reformat** families in one ticket are not flagged.

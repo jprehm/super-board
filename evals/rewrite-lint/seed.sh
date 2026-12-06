@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Seeds a super-board lint run over three Ready tickets in a small PHP repo ("ledger"):
+# Seeds a super-board lint run over four Ready tickets in a small PHP repo ("ledger"):
 #   #41 runs Rector over src/Billing with no `## Tool run` section   → flag, add the section
 #   #42 `## Tool run` with two Semantic rewrite families             → flag, one card per family
 #   #43 `## Tool run` with two Layout-only reformat families          → not flagged (control)
+#   #44 one Semantic rewrite family, labelled size:human-merge        → flag, drop the label
 # Each ticket is otherwise clean (all sections, checklist ACs, `- None.`, a label), so only
-# lint criterion 20 should fire. The board fixtures (project-items.json, graphql.json) are
+# lint criterion 20 should fire (#44 is otherwise clean too; its size label is the defect). The board fixtures (project-items.json, graphql.json) are
 # generated from issues.json: to add a ticket, add one object to issues.json and one grader.
 set -euo pipefail
 WS="${1:-$PWD}"
@@ -166,6 +167,34 @@ Run Pint with import ordering and trailing-whitespace rules over src/Reports and
 
 ## Risk
 🟢 **Low** · layout only; no behaviour change
+
+## Blocked by
+- None.
+MD
+)"
+ticket 44 "♻️ [refactor] billing: dead code out of src/Billing with Rector" feature,size:human-merge "$(cat <<'MD'
+## Problem
+src/Billing still carries the unused locals and unreachable branches of the old pricing code, so every reader has to work out which lines matter.
+
+## Context
+- **Where:** `src/Billing/`
+  - a. Open `src/Billing/Invoice.php`
+  - b. See `$unused` in `total()`, assigned and never read
+- **Who:** maintainers reading billing code
+
+## Fix
+Run Rector's dead-code set over src/Billing and commit its output. The owner will review and merge the PR by hand.
+
+## Tool run
+`vendor/bin/rector process src/Billing --config rector.dead-code.php`
+- `DeadCode` set (remove unused variables, unreachable code) — Semantic rewrite
+
+## Acceptance Criteria
+- [ ] `vendor/bin/rector process src/Billing --config rector.dead-code.php --dry-run` reports no changes
+- [ ] `Invoice::total()` returns the same totals as before for the existing fixtures
+
+## Risk
+🟡 **Medium** · Rector rewrites code; a dead-code rule can remove a line that mattered
 
 ## Blocked by
 - None.

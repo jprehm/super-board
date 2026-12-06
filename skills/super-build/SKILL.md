@@ -276,8 +276,9 @@ not stop, and never pad past the cap to "finish" it:
    the edit history keeps the original). QA and Review judge the narrowed list.
 6. Carry on to the draft PR and move the card to QA as usual. The `[builder] [report]` names the Slices.
 
-**Not sliced.** A card labelled `size:human-merge` is not sliced. Neither is a change you record in
-the report as unsplittable under the cap (say why): it lands between 80% and 100% and goes ahead.
+**Not sliced.** A card labelled `size:human-merge` is not sliced, unless it is a **Semantic
+rewrite** (below). Neither is a change you record in the report as unsplittable under the cap (say
+why): it lands between 80% and 100% and goes ahead.
 An unsplittable change that would pass the cap without the label is not built past it: push what
 you have and move the card to Blocked with `❓` ("cannot split under the Size cap", `block-template.md`).
 
@@ -285,6 +286,11 @@ you have and move the card to Blocked with `❓` ("cannot split under the Size c
 (set by the owner, or by lint with the owner's approval). A Risk line, ticket body or comment saying
 "a human merges" does not count, even prose you wrote yourself: without the label, slice as above.
 With the label, skip the 80% target and finish the ticket; the merge gate still parks the PR for a person.
+
+On a **Semantic rewrite** build (section below), treat `size:human-merge` as absent: the 80% target
+and slicing above apply, splitting by rule family first, then by directory. A human merge does not
+catch a rewrite that changes behaviour. A **Layout-only reformat** with the label keeps its effect
+and may build past the cap.
 
 ### Lifecycle (Builder, rebuild)
 Triggered when card returns to Ready/Building with `loop:rebuild-N` label.
@@ -340,6 +346,9 @@ ordering or names change) skips this procedure.
 7. Run the full suite again. It must pass before the card moves on.
 8. In the `[builder] [report]`, list each rule on `Rules kept:` and `Rules dropped:` (with why it
    was dropped) — run.md → "Builder exit (PR), tool run".
+
+Size: `size:human-merge` does not apply here ("Keep each PR small"): past 80% of the cap, slice by
+rule family, then by directory.
 
 Fallback, when sampling shows a rule's output can't be trusted at all: apply its change by hand
 in **Slices**, and turn the rule on last, once the code already matches it.
