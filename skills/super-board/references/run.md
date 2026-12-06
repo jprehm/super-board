@@ -319,6 +319,8 @@ column), never built unchecked. `qa` cards are not pre-flighted: nothing is buil
    the Size cap (`merge_policy.auto_max_lines`). Growing past it mid-build → stop,
    push what you have, propose the split (vertical slices via `/to-tickets`) in a PR comment and
    move the card to Blocked `❓` — never push on past the cap (super-build → "Keep each PR small").
+   Build past it only when the card carries the `size:human-merge` label (Planned human merge);
+   prose saying "a human merges" never allows it.
 5. Commit + push (always). After each commit run `python3 .claude/bin/super-board-merge-policy.py --config <cfg> --local`
    (the merge gate's own count; `git fetch` first) and keep its `report` for the `size:` line. Commits follow writing-standard.md § 1 (`✨ [feat] chat: stream replies` + short bullets).
 6. Open draft PR linked to the issue with the PR description template (title in commit-subject format, every block filled).

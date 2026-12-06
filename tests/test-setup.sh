@@ -212,7 +212,8 @@ jq '.projects = [.projects[0]]' "$GH_STATE" > "$WORK/s" && mv "$WORK/s" "$GH_STA
 PATH="$WORK/bin:$PATH" python3 "$SETUP" board-rank --owner eric | q '.recommend == null' \
   || fail "a board with 1 of 7 columns should not be recommended"
 
-# 8 — board-migrate: adds missing columns, creates the three labels, maps old labels,
+# 8 — board-migrate: adds missing columns, creates the three type labels and size:human-merge,
+#     maps old labels,
 #     labels a qa-only board's cards qa, moves Skipped cards to Done, removes Skipped,
 #     and restores every status the option rewrite cleared. No card is lost.
 cat > "$GH_STATE" <<'JSON'
@@ -222,18 +223,20 @@ cat > "$GH_STATE" <<'JSON'
                  {"id":"b","name":"Blocked","color":"RED","description":""},{"id":"s","name":"Skipped","color":"GRAY","description":""}]},
  "items":[{"id":"I1","status":"Skipped","content":{"type":"Issue","number":1}},
           {"id":"I2","status":"Ready","labels":["build"],"content":{"type":"Issue","number":2}},
-          {"id":"I3","status":"Ready","content":{"type":"Issue","number":3}},
+          {"id":"I3","status":"Ready","labels":["size:human-merge"],"content":{"type":"Issue","number":3}},
           {"id":"I4","status":"Review","labels":["qa"],"content":{"type":"Issue","number":4}}]}
 JSON
 : > "$GH_LOG"
 CFG="$WORK/books.json"
 echo '{"project":{"owner":"eric","number":2},"repo":{"remote":"https://github.com/eric/books.git"},"_qa_all":true}' > "$CFG"
 OUT=$(PATH="$WORK/bin:$PATH" python3 "$SETUP" board-migrate --root "$WORK/board8" --config "$CFG")
-echo "$OUT" | q '.added_columns == ["Backlog","Building"] and .labels_created == ["qa","feature"]' || fail "columns/labels wrong: $OUT"
+echo "$OUT" | q '.added_columns == ["Backlog","Building"] and .labels_created == ["qa","feature","size:human-merge"]' || fail "columns/labels wrong: $OUT"
+grep -q -- "label create size:human-merge --repo eric/books" "$GH_LOG" || fail "onboarding creates the size:human-merge label"
+q '.labels | index("size:human-merge")' "$GH_STATE" || fail "size:human-merge should exist after migrate"
 echo "$OUT" | q '.labels_mapped == 1 and .qa_labelled == 1 and .skipped_moved == 1 and .skipped_removed == true' \
   || fail "mapping / qa-all / Skipped counts wrong: $OUT"
 grep -q -- "issue edit 2 --repo eric/books --add-label feature --remove-label build" "$GH_LOG" || fail "build should map to feature"
-grep -q -- "issue edit 3 --repo eric/books --add-label qa" "$GH_LOG" || fail "an unlabelled card on a qa-only board gets qa"
+grep -q -- "issue edit 3 --repo eric/books --add-label qa" "$GH_LOG" || fail "a card with no type label (size:human-merge is not one) on a qa-only board gets qa"
 q '[.options["2"][].name] == ["Backlog","Ready","Building","QA","Review","Blocked","Done"]' "$GH_STATE" \
   || fail "options should be the v3 seven, Skipped gone: $(jq -c '.options["2"]' "$GH_STATE")"
 q '[.items[] | {(.id): .status}] | add == {"I1":"Done","I2":"Ready","I3":"Ready","I4":"Review"}' "$GH_STATE" \
@@ -245,7 +248,7 @@ q 'has("_qa_all") | not' "$CFG" || fail "the qa-all marker is dropped once appli
 
 # 9 — a brand-new board: --prune-empty swaps GitHub's default Todo / In Progress for the seven.
 cat > "$GH_STATE" <<'JSON'
-{"projects":[],"labels":["qa","bug","feature"],
+{"projects":[],"labels":["qa","bug","feature","size:human-merge"],
  "options":{"2":[{"id":"t","name":"Todo","color":"GRAY","description":""},{"id":"p","name":"In Progress","color":"YELLOW","description":""},
                  {"id":"d","name":"Done","color":"GREEN","description":""}]},"items":[]}
 JSON
