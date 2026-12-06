@@ -395,7 +395,7 @@ two complete builds. In order, no shortcuts:
      yourself, except with the runner's `--dispute <proof file>` (success "Claude dispute" when
      you dispute every blocking Gemini finding on this head with file:line proof).
    - **Exit 7 — a human merges.** `merge_policy` matched (money / auth / schema label,
-     path or added-line keyword; a diff over `auto_max_lines`, default 400 — "big PR — please
+     path or added-line keyword; a diff over the Size cap (`merge_policy.auto_max_lines`) — "big PR — please
      review"; `default: "human"`). `schema` means destructive only (DROP / TRUNCATE / RENAME);
      an additive migration follows `migrations.allowed_envs`, and a live DB is always human.
      Card → **Blocked** with the 🙋 template: `Why blocked` quotes the gate's
