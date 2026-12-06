@@ -118,4 +118,12 @@ RC=0; card slice 70 "slice" "$TMP/body.md" >/dev/null 2>&1 || RC=$?
 rm -f "$TMP/halt.json"
 ok "a halted run files nothing (79)"
 
+# 10 — the card itself is halted (a lane read for it failed): its reads still answer, but
+# slice runs the `--check --card <card>` gate before its first write, so nothing is filed.
+reset; echo '{"reason":"lane read failed"}' > "$TMP/github-halt-card-72.json"
+RC=0; card slice 72 "slice" "$TMP/body.md" >/dev/null 2>&1 || RC=$?
+[ "$RC" = 77 ] && [ "$(calls create)" = 0 ] || fail "halted card must stop before any write (rc=$RC, $(calls create) creates)"
+rm -f "$TMP/github-halt-card-72.json"
+ok "a halted card files nothing (--check before writes)"
+
 echo "PASS: $pass card slice checks"
