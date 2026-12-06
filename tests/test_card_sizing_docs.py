@@ -9,6 +9,10 @@ default value it offers. Nothing here calls GitHub.
 Ticket #62: only the `size:human-merge` label (a Planned human merge) lets the Builder build
 past the Size cap; lint criterion 15 offers it or a split, and sizes ports and moves as
 additions plus deletions; onboarding creates the label.
+
+Ticket #63: a first build aims for 80% of the Size cap (Headroom). Crossing it, the Builder
+keeps its Slice, files the moved criteria as Backlog sub-issues with `super-board-card.sh slice`,
+comments what moved, narrows the card and moves it to QA, never Blocked. Rebuilds never slice.
 """
 from pathlib import Path
 import re
@@ -129,6 +133,52 @@ class PlannedHumanMergeLabel(unittest.TestCase):
         for anchor in ('│ Labels: feature', 'Reuse → board-migrate', '`gh label list` has'):
             with self.subTest(anchor=anchor):
                 self.assertIn('size:human-merge', block_from(onboard, anchor, 200))
+
+
+SLICE_CALL = '.claude/bin/super-board-card.sh --config <cfg> slice'
+
+
+class SliceAnOversizedCard(unittest.TestCase):
+    def places(self):
+        return {
+            'super-build Keep each PR small': section(SKILLS / 'super-build' / 'SKILL.md',
+                                                      '### Keep each PR small'),
+            'run Builder step 4': between(REFS / 'run.md', '4. Implement smallest safe change', '5. Commit + push'),
+        }
+
+    def test_first_build_slices_at_80_percent_and_goes_to_qa_not_blocked(self):
+        for name, text in self.places().items():
+            for phrase in ('80%', 'cap is 0', SLICE_CALL, 'Split from #', '`[epic]`', 'Backlog',
+                           'QA', 'what moved', 'No criterion is dropped', 'unsplittable', 'between 80% and 100%',
+                           LABEL, 'not sliced'):
+                with self.subTest(place=name, phrase=phrase):
+                    self.assertIn(phrase, text)
+            for stale in ('do not push on', 'propose the split', 'split proposed'):
+                with self.subTest(place=name, stale=stale):
+                    self.assertNotIn(stale, text)
+
+    def test_slices_are_filed_before_the_card_is_narrowed(self):
+        for name, text in self.places().items():
+            with self.subTest(place=name):
+                self.assertLess(text.index(SLICE_CALL), text.index('Acceptance Criteria'))
+
+    def test_first_pass_lifecycle_points_at_the_slice_rule(self):
+        step = between(SKILLS / 'super-build' / 'SKILL.md', '4. Implement smallest safe change', '5. Commit + push')
+        for phrase in ('80%', 'slice'):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, step)
+
+    def test_rebuilds_never_slice(self):
+        places = {
+            'super-build rebuild': section(SKILLS / 'super-build' / 'SKILL.md', '### Lifecycle (Builder, rebuild)'),
+            'run rebuild': section(REFS / 'run.md', '### Builder (rebuild)'),
+        }
+        for name, text in places.items():
+            with self.subTest(place=name):
+                self.assertNotIn(' slice', text)
+
+    def test_price_list_names_the_slice_verb(self):
+        self.assertIn('super-board-card.sh slice', (REFS / 'rate-limit-etiquette.md').read_text())
 
 
 if __name__ == '__main__':

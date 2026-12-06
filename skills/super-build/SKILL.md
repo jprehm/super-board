@@ -242,7 +242,7 @@ Follow spec `.claude/skills/super-board/references/run.md` → Builder (first pa
 2. Branch `issue-<N>-<slug>` from `config.base_branch`.
 3. Docs check (section below) — if the ticket touches a third-party surface, an upgrade, or auth/billing, read the current official docs first.
 3b. Runs a tool over code whose rule config enables a **Semantic rewrite** rule? Follow "Tool run (Semantic rewrite)" below.
-4. Implement smallest safe change covering ACs — under the PR size cap (section below).
+4. Implement smallest safe change covering ACs — aim for 80% of the Size cap; crossing it, slice the card (section below).
 5. Commit + push (always). Run the size count (below) after each commit.
 6. Open **draft PR** with the PR description template from `run.md` — title in commit-subject format, every marker block filled, `Docs:` bullets in Solution, Door + Blast radius in Risk.
 7. Follow [PR author notes](../super-board/references/pr-author-notes.md), then post the `[builder] [report]` PR comment + the short issue comment with the PR URL (writing-standard.md § 4).
@@ -257,17 +257,34 @@ Blocked 🙋 "big PR — please review".
 Measure with the gate's own count, never by hand: after each commit (first build) and before
 each push (rebuild), `git fetch` then run `python3 .claude/bin/super-board-merge-policy.py --config <cfg> --local`. It prints
 `size`, `cap`, `over` and `report` (`size: N / cap`); the report goes in every `[builder] [report]`
-as its `size:` line. If a first
-build grows past the cap, **stop — do not push on**. Commit and push what you have on
-the branch, leave the PR as a draft, and post a PR comment proposing the split: the vertical
-slices (each thin end to end, under the cap, with its own ACs), which slice this PR keeps, and
-`/to-tickets` as the way to file the rest. Then move the card to Blocked with `❓` ("too big —
-split proposed in PR #<P>", `block-template.md`). Never pad past the cap to "finish" the ticket.
+as its `size:` line.
+
+**Headroom on a first build.** A first build aims for at most 80% of the cap, leaving Headroom for
+review fixes; there is no target when the cap is 0. When a count crosses 80%, slice the card. Do
+not stop, and never pad past the cap to "finish" it:
+1. Keep the Slice already built. It is thin end to end and meets every criterion it keeps.
+2. Split the card's criteria into kept (this PR delivers them) and moved. No criterion is dropped:
+   each is in the kept list or in exactly one filed Slice.
+3. File each moved group as one Slice, in `/to-tickets` vertical-slice shape with a ticket-format
+   body (`ticket-format.md`, `## Blocked by` naming #<card>):
+   `.claude/bin/super-board-card.sh --config <cfg> slice <card> "<title>" <body-file>`. It opens the
+   body with `Split from #<card>`, makes it a sub-issue of the card's `[epic]` parent (else of the
+   card) and puts it in Backlog, where it waits until a person moves it to Ready. Exit 69 names an
+   issue it already filed: finish that one by hand, never re-file it.
+4. Comment on the card what moved: each moved criterion and the Slice (#) it went to.
+5. Rewrite the card's `## Acceptance Criteria` to the kept list (`gh issue edit <N> --body-file`;
+   the edit history keeps the original). QA and Review judge the narrowed list.
+6. Carry on to the draft PR and move the card to QA as usual. The `[builder] [report]` names the Slices.
+
+**Not sliced.** A card labelled `size:human-merge` is not sliced. Neither is a change you record in
+the report as unsplittable under the cap (say why): it lands between 80% and 100% and goes ahead.
+An unsplittable change that would pass the cap without the label is not built past it: push what
+you have and move the card to Blocked with `❓` ("cannot split under the Size cap", `block-template.md`).
 
 **Planned human merge.** Build past the cap only when the card carries the `size:human-merge` label
 (set by the owner, or by lint with the owner's approval). A Risk line, ticket body or comment saying
-"a human merges" does not count, even prose you wrote yourself: without the label, stop and propose
-the split as above. With the label, finish the ticket; the merge gate still parks the PR for a person.
+"a human merges" does not count, even prose you wrote yourself: without the label, slice as above.
+With the label, skip the 80% target and finish the ticket; the merge gate still parks the PR for a person.
 
 ### Lifecycle (Builder, rebuild)
 Triggered when card returns to Ready/Building with `loop:rebuild-N` label.
