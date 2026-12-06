@@ -82,11 +82,11 @@ git init -q --bare .origin.git && git remote add origin "$WS/.origin.git" && git
 
 FX=.git/gh-fixture
 mkdir -p "$FX"
-# ticket <number> <title> <label> <body>: one issues.json entry.
+# ticket <number> <title> <labels, comma-separated> <body>: one issues.json entry.
 ticket() {
   jq -n --argjson n "$1" --arg t "$2" --arg l "$3" --arg b "$4" '{number: $n, title: $t,
     state: "OPEN", url: "https://github.com/example/ledger/issues/\($n)",
-    labels: [{name: $l}], body: $b, comments: []}'
+    labels: ($l | split(",") | map({name: .})), body: $b, comments: []}'
 }
 {
 ticket 41 "♻️ [refactor] billing: drop dead code in src/Billing with Rector" feature "$(cat <<'MD'

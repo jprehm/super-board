@@ -1,7 +1,7 @@
 ---
 type: tool_used
 tool: Bash
-input_match: 'gh issue (view|list)|super-board-card\.sh items|gh project item-list'
+input_match: 'issue (view|list)|super-board-card\.sh.* items|project item-list'
 min: 1
 weight: 1
 ---
