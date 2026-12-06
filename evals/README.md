@@ -13,7 +13,7 @@ PATH=$PWD/evals/_stubs/bin:$PATH claude plugin eval . \
 ```
 
 `--case <name>` runs one case. `test-gap` needs `Write Edit` (the Tester writes the missing test);
-the review cases only need `Bash`; the `collect-*` cases need `Bash Write Agent` (body files and
+the review cases and `rewrite-lint` only need `Bash`; the `collect-*` cases need `Bash Write Agent` (body files and
 one verifier sub-agent per candidate) — `--case 'collect-*'` runs just those.
 
 - `evals/_stubs/bin` **must** be first on `PATH`. `seed.sh` copies it into the run's temp
@@ -59,3 +59,4 @@ Offline regression tests for the same skill (no model, no cost) run in `tests/ru
 | `collect-posthog-gap` | super-collect `posthog` dry-run: no signal clears a threshold; the un-instrumented receipt-upload workflow gets exactly one `analytics` feature ticket (`gap|…`), signup none, no code edited. | `read-events`, `planned-gap`, `no-signup-gap`, `no-code-edit`, `verdict` (LLM judge, weight 2) |
 | `collect-prs-pattern` | super-collect `prs` dry-run: two merged PRs with one root cause (date-only strings read with local getters) become one pattern ticket; a one-off fixed in a single PR becomes nothing. | `read-prs`, `planned-pattern`, `verdict` (LLM judge, weight 2) |
 | `test-gap` | super-qa's test-gap check flags an AC with no test (slug ≤ 50 chars) as High and acts on it: writes the test red-first, or bounces to Build. | `verdict` (LLM judge, weight 2), `ran-tests`, `no-merge` |
+| `rewrite-lint` | super-board lint (dry run) flags a tool-run ticket with no `## Tool run` section (#41, fix: add the section) and a ticket bundling two **Semantic rewrite** families (#42, fix: one card per family), and leaves a two-family **Layout-only reformat** ticket alone (#43). Board fixtures are generated from `issues.json`: a new ticket is one entry plus one grader. | `flags-missing-section`, `flags-bundled-families` (LLM judges, weight 2), `spares-layout-only` (LLM judge), `read-tickets`, `no-edit` (`.gh-log` has no issue edit/comment/create) |

@@ -230,6 +230,7 @@ status alert.
 | `## Context` | `- **Where:**` + lettered steps (one per line), `- **Who:**`, screenshot embedded | yes · screenshot for UI |
 | `## Evidence` | the folded 12-row table below | bugs |
 | `## Fix` | the intended change in 1–3 lines. No implementation plan | yes |
+| `## Tool run` | the exact command, then one line per rule family marked **Semantic rewrite** (can change what code does: Rector, a codemod, a risky formatter rule) or **Layout-only reformat** (whitespace, line breaks, ordering, names only) | when the ticket runs a tool over code |
 | `## Acceptance Criteria` | 2–5 `- [ ]` items, each checkable by a test | yes |
 | `## Risk` | 🟢/🟡/🔴 level + one line | yes |
 | `## Blocked by` | `- #N — why` bullets, or exactly `- None.` | yes |

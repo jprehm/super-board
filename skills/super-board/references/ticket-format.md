@@ -19,6 +19,10 @@ it into the target's `docs/agents/issue-tracker.md` under `## Ticket format` (th
 ## Fix
 <the intended change in 1–3 lines>
 
+## Tool run                ← only when the ticket runs a tool over code
+`<exact command>`
+- <rule family> — Semantic rewrite        ← or: — Layout-only reformat
+
 ## Acceptance Criteria
 - [ ] <checkable outcome a test can assert>
 - [ ] <checkable outcome>
@@ -35,6 +39,7 @@ it into the target's `docs/agents/issue-tracker.md` under `## Ticket format` (th
 | Title | `<emoji> [<kind>] <scope>: <what>` · ≤ 70 chars · no ticket number · e.g. `🐛 [bug] receipts: spinner never stops over 10 MB` |
 | Context | lettered steps under Where, ONE per line · NEVER arrows · screenshot embedded for UI, NEVER linked |
 | Bugs | add `## Evidence`: the folded 12-row table (writing-standard.md § 3) · a missing row says `n/a — why` |
+| Tool run | required when the ticket runs a tool over code (formatter, Rector, codemod) · the command, then each rule family marked **Semantic rewrite** or **Layout-only reformat** · one **Semantic rewrite** family per card |
 | Acceptance Criteria | 2–5 `- [ ]` lines · each checkable · NEVER "works well", "is fast" |
 | Risk | 🟢 Low · 🟡 Medium · 🔴 High + one line |
 | Blocked by | `- #N — why` bullets, or a bare `- None.` · NEVER "None — but #N first" |
