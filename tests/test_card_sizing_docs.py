@@ -13,6 +13,10 @@ additions plus deletions; onboarding creates the label.
 Ticket #63: a first build aims for 80% of the Size cap (Headroom). Crossing it, the Builder
 keeps its Slice, files the moved criteria as Backlog sub-issues with `super-board-card.sh slice`,
 comments what moved, narrows the card and moves it to QA, never Blocked. Rebuilds never slice.
+
+Ticket #64: pre-flight never holds a card for size. A card judged over the cap proceeds with
+the manifest-row note "expected over the cap, so the Builder will slice"; a `size:human-merge`
+card gets no note. Lint criterion 15 still splits.
 """
 from pathlib import Path
 import re
@@ -179,6 +183,39 @@ class SliceAnOversizedCard(unittest.TestCase):
 
     def test_price_list_names_the_slice_verb(self):
         self.assertIn('super-board-card.sh slice', (REFS / 'rate-limit-etiquette.md').read_text())
+
+
+OVER_CAP_NOTE = 'expected over the cap, so the Builder will slice'
+
+
+class PreflightNeverHoldsForSize(unittest.TestCase):
+    def preflight(self):
+        return section(REFS / 'run.md', '### Builder pre-flight')
+
+    def test_no_too_big_hold_and_the_other_holds_remain(self):
+        text = self.preflight()
+        self.assertNotIn('`hold` — too big', text)
+        for row in ('`hold` — done', '`hold` — in progress', '`hold` — unclear'):
+            with self.subTest(row=row):
+                self.assertIn(row, text)
+
+    def test_question_5_proceeds_with_the_manifest_note(self):
+        q5 = line_with(REFS / 'run.md', '| 5 | Too big? |')
+        self.assertIn('never a hold', q5)
+        self.assertIn(OVER_CAP_NOTE, q5)
+        row = line_with(REFS / 'run.md', '| `proceed` — over the cap |')
+        for word in (OVER_CAP_NOTE, 'manifest row', '`size:human-merge`'):
+            with self.subTest(word=word):
+                self.assertIn(word, row)
+        self.assertIn('never into a `hold` for size', self.preflight())
+
+    def test_the_manifest_row_carries_the_note(self):
+        row = line_with(REFS / 'run-workflow.md', '| #N | <lanesRun> |')
+        self.assertIn('<note>', row)
+
+    def test_lint_criterion_15_still_splits(self):
+        self.assertIn('/to-tickets', line_with(REFS / 'lint.md', '| 15 | Too big'))
+        self.assertIn('/to-tickets', section(REFS / 'lint.md', '## Criterion 15'))
 
 
 if __name__ == '__main__':

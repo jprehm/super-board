@@ -275,14 +275,15 @@ The script asks four questions and the agent adds a fifth; the agent owns the ju
 | 2 | Already in progress? | open PR on another branch closes `#N` or has the same title; a card in Building/QA/Review (or a lower-numbered Ready peer) with the same title | same feature, different words — not merely the same files |
 | 3 | File overlap? | open PR touches files the card names; a lower-numbered card in the same `--issues` batch names the same files | expected files from reading the issue (`--files`); the same overlap with a Ready peer in another batch |
 | 4 | Unclear? | no `## Acceptance Criteria` bullets | AC that contradicts the current code (cite `file:line`) |
-| 5 | Too big? | — | likely over the Size cap (`merge_policy.auto_max_lines`) (lockfiles, generated, snapshots, migration SQL excluded) or spans many areas (UI + API + DB + jobs …) — lint.md criterion 15 |
+| 5 | Too big? | — | likely over the Size cap (`merge_policy.auto_max_lines`) (lockfiles, generated, snapshots, migration SQL excluded) or spans many areas (UI + API + DB + jobs …) — never a hold: the card proceeds with the note "expected over the cap, so the Builder will slice" |
 
 **Two Ready cards that overlap each other, neither with an open PR, go one at a time.** The
 lower-numbered card proceeds; only the other is sequenced, with `blocked-by: #<lower>`, and the
 wave-start sweep frees it once the lower one closes. Sequencing each against the other leaves
 both with nothing to wait on and neither built — the same deadlock comes back every wave.
 
-The agent may turn a `proceed` into a `hold` on evidence. It may turn a mechanical `hold` into
+The agent may turn a `proceed` into a `hold` on evidence, but never into a `hold` for size: the
+Builder slices an over-cap card (Builder step 4), and lint criterion 15 splits it with the owner. It may turn a mechanical `hold` into
 `proceed` only by naming why the match is a different feature. Its own branch's PR
 (`issue-<N>-*`) is the card coming back, never its own duplicate.
 
@@ -291,10 +292,10 @@ The agent may turn a `proceed` into a `hold` on evidence. It may turn a mechanic
 | Verdict | Action | Block template (`block-template.md`) |
 |---|---|---|
 | `proceed` | nothing; the Builder starts | — |
+| `proceed` — over the cap | the Builder starts; return `note` "expected over the cap, so the Builder will slice" for the card's manifest row. A card labelled `size:human-merge` gets no note | — |
 | `hold` — done | move card to Blocked | `👯` · names the merged PR / closed issue · Owner: @<operator> (close as duplicate) · `blocked-by: -` |
 | `hold` — in progress | move card to Blocked | `👯` · names the open PR / card · `blocked-by: <the issue that PR or card closes>` — the sweep returns it when that closes, and pre-flight then finds it done |
 | `hold` — unclear | move card to Blocked | `❓` · the missing AC or the contradiction with `file:line` · `blocked-by: -` |
-| `hold` — too big | move card to Blocked | `❓` · "too big — likely over <cap> changed lines / spans <areas>" · suggests splitting with `/to-tickets` into vertical slices, each under the cap · `blocked-by: -` |
 | `sequence` — `blockedBy` non-empty | move card to Blocked | `⏳` · the overlapping PR and files · `blocked-by: <blockedBy>` — the wave-start sweep frees it |
 | `sequence` — `blockedBy` empty | proceed (card stays Ready, return column `Ready`), comment `⚠️ expected conflict with PR #<P> on <files> — the merge gate will rebase` | — |
 | `halted` | script exit 79: required evidence unavailable; leave the card untouched, stop this run, resume explicitly after recovery | — |

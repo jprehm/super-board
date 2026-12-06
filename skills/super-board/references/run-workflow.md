@@ -351,7 +351,8 @@ Repeat until a done condition or halt gate fires:
    (`gh issue edit <n> --remove-assignee <bot_identity>`, idempotent).
    Append one line per card to the run manifest
    `docs/super-board/runs/<date>-<slug>.md`:
-   `| #N | <lanesRun> | <finalStatus> | <column> | <detail> |`.
+   `| #N | <lanesRun> | <finalStatus> | <column> | <detail> | <note> |` (`note` is pre-flight's
+   over-cap note, blank when null).
    Then the GitHub-limit step-down: save the returned `cards` to a temp file and run
    `bash .claude/bin/super-board-throttle.sh --config <config-path> --results <file>`.
    `hit: true` (GraphQL at 0, or a lane failed on the limit) has already written
