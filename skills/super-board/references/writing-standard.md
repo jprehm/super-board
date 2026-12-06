@@ -230,6 +230,7 @@ status alert.
 | `## Context` | `- **Where:**` + lettered steps (one per line), `- **Who:**`, screenshot embedded | yes · screenshot for UI |
 | `## Evidence` | the folded 12-row table below | bugs |
 | `## Fix` | the intended change in 1–3 lines. No implementation plan | yes |
+| `## Tool run` | the exact command, then one line per rule family marked **Semantic rewrite** (can change what code does: Rector, a codemod, a risky formatter rule) or **Layout-only reformat** (whitespace, line breaks, ordering, names only) | when the ticket runs a tool over code |
 | `## Acceptance Criteria` | 2–5 `- [ ]` items, each checkable by a test | yes |
 | `## Risk` | 🟢/🟡/🔴 level + one line | yes |
 | `## Blocked by` | `- #N — why` bullets, or exactly `- None.` | yes |
@@ -355,8 +356,11 @@ The default is whoever gh is signed in as. If gh runs as a bot or machine accoun
 Header regex: `^\[(builder|qa|reviewer|collect|orchestrator)\] \[(blocker|issue|suggestion|nit|question|praise|report)\] \S`
 
 - ≤ 8 lines of prose. Evidence before adjectives: the command, the sha, the file:line.
-- Machine lines (`Local tests:`, `gh-quota-on-exit:`, `blocked-by:`, `root-cause-hash:`) go
-  last and do not count toward the 8.
+- Machine lines (`Local tests:`, `gh-quota-on-exit:`, `blocked-by:`, `root-cause-hash:`,
+  `size:`, `Rules kept:`, `Rules dropped:`) go last and do not count toward the 8. The two rule
+  lines appear only on a tool-run build (super-build → "Tool run (Semantic rewrite)").
+  `size: N / cap` is on every Builder report: the merge gate's own count (`--local` mode of
+  `super-board-merge-policy.py`) against the Size cap.
 - Screenshots (QA) go below, as an embedded table. They do not count either.
 - The Block template (`block-template.md`) uses the same header and keeps its fields.
 

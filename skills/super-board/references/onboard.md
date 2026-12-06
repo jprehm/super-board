@@ -233,7 +233,7 @@ Write it atomically (temp file + rename) after every answer. A halt never loses 
 3. 🗂️ BOARD — one question: which board
    ├─ One checklist line, one labels line, no question about either:
    │      Columns: ✓ Backlog ✓ Ready ✓ Building ✓ QA ✓ Review ✓ Blocked ✓ Done
-   │      Labels: feature · bug · qa (qa skips Building; no label = feature)
+   │      Labels: feature · bug · qa (qa skips Building; no label = feature) · size:human-merge
    ├─ python3 $SB/super-board-setup.py board-rank --owner <owner>   (boards ranked by matching
    │    columns; `recommend` = the best with ≥ 4 of 7)
    │  python3 $SB/super-board-setup.py names                         (two names from
@@ -245,7 +245,7 @@ Write it atomically (temp file + rename) after every answer. A halt never loses 
    │    • Create a new board named "<names[1]>"
    │    "Other" = Type a name.
    ├─ Reuse → board-migrate --owner <o> --number <n> --repo <owner/repo>: adds the missing
-   │    columns, the three labels, keeps every card. Prints `<title> ready`.
+   │    columns, the three type labels and size:human-merge, keeps every card. Prints `<title> ready`.
    └─ New → gh project create --owner <o> --title "<name>", link it to the repo, then
       board-migrate --prune-empty on it (the seven columns replace GitHub's default Todo /
       In Progress; labels). Prints its URL.
@@ -496,7 +496,7 @@ remove a pending recovery record; use its saved state to reconcile a conflict be
    `migrations`), has no `variant`, and `columns` is the seven.
 2. **Active pointer** — `.claude/super-board/active` holds exactly the slug + `\n`.
 3. **Board columns and labels** — `gh project field-list <n> --owner <o>` returns Backlog, Ready,
-   Building, QA, Review, Blocked, Done (no Skipped); `gh label list` has qa, bug, feature.
+   Building, QA, Review, Blocked, Done (no Skipped); `gh label list` has qa, bug, feature, size:human-merge.
 4. **Setup green** — `python3 .claude/bin/super-board-setup.py check` exits 0 (or only `needs`
    the user declined).
 5. **Workflow runtime** — unless `worker_backend` is `"claude-p"`, the step-1 `node --check` passes.

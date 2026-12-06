@@ -308,6 +308,8 @@ const runLane = async (lane, card, model, history) => {
 // sequence (card → Blocked with `blocked-by:` the overlapping PR's issue, so the
 // wave-start sweep frees it; or proceed with a conflict note when that PR closes
 // no issue) · skipped (pre-flight blind — card stays Ready for the next wave).
+// Too big is never a hold: the card proceeds with an over-cap `note` that the
+// summary carries to the manifest row, and the Builder slices (fork F11).
 // A card the agent did not answer for is skipped, never built unchecked.
 const PREFLIGHT_SCHEMA = {
   type: 'object',
@@ -322,6 +324,7 @@ const PREFLIGHT_SCHEMA = {
           column: { type: 'string' },
           blockedBy: { type: 'array', items: { type: 'integer' } },
           detail: { type: 'string' },
+          note: { type: 'string' },
         },
         required: ['number', 'verdict', 'detail'],
       },
@@ -330,6 +333,7 @@ const PREFLIGHT_SCHEMA = {
   required: ['verdicts'],
 }
 const PREFLIGHT_BATCH = 5
+const OVER_CAP_NOTE = 'expected over the cap, so the Builder will slice'
 const preflightModel = (input.tier || 'medium') === 'low' ? 'haiku' : 'sonnet'
 const preflightPrompt = (batch) => [
   SKILLS_CHECK(batch),
@@ -338,6 +342,7 @@ const preflightPrompt = (batch) => [
   `Read .claude/skills/super-board/references/run.md → "Builder pre-flight" and follow it EXACTLY. You write no code.`,
   `Other cards in this wave: ${JSON.stringify(input.cards.map(({ number, status, title }) => ({ number, status, title })))}`,
   `Run .claude/bin/super-board-preflight.sh --config ${input.configPath} --issues ${batch.map((c) => c.number).join(',')} --inflight <file> once for the whole batch, then judge its candidates semantically. Pass --config, never --repo with config.repo (it is an object).`,
+  `Too big (question 5) is never a hold: return proceed with note "${OVER_CAP_NOTE}". A card labelled size:human-merge gets no note.`,
   `hold / sequence-behind → post the Block template (block-template.md) and move the card to Blocked yourself.`,
   OPERATOR,
   ...HOST,
@@ -373,6 +378,13 @@ const preflightGo = (card) => {
   if (v.verdict === 'proceed') return true
   return v.verdict === 'sequence' && (v.column === 'Ready' ||
     (!v.column && Array.isArray(v.blockedBy) && v.blockedBy.length === 0))
+}
+// The manifest-row note for a card that proceeds. A Planned human merge is meant to
+// be over the cap, so it gets none.
+const preflightNote = (card) => {
+  const v = verdicts.get(card.number)
+  if (!v || !v.note || labelsOf(card).includes('size:human-merge')) return null
+  return v.note
 }
 const preflightExit = (card) => {
   const v = verdicts.get(card.number) ||
@@ -410,6 +422,7 @@ const results = await pipeline(
   // from wherever it landed (the board is the loop state, not this script).
   async (prev, card) => {
     const history = []
+    let note = null
     if (halted) return { number: card.number, history: [{ lane: 'none', status: 'halted', column: card.status, detail: 'run halted; preserve current work and resume explicitly' }] }
     const model = tierFor(prev && prev.cls)
     let at = card.status
@@ -419,8 +432,9 @@ const results = await pipeline(
         history.push(preflightExit(card))
         return { number: card.number, history }
       }
+      note = preflightNote(card)
       const b = await runLane('build', card, model, history)
-      if (b.status !== 'advanced') return { number: card.number, history }
+      if (b.status !== 'advanced') return { number: card.number, history, note }
       at = 'QA'
     }
     // A `qa`-labelled card skips Building: Ready → QA, Tester first
@@ -428,7 +442,7 @@ const results = await pipeline(
     if (at === 'Ready' && readyLane(card) === 'qa') at = 'QA'
     if (at === 'QA') {
       const q = await runLane('qa', card, model, history)
-      if (q.status !== 'advanced') return { number: card.number, history }
+      if (q.status !== 'advanced') return { number: card.number, history, note }
       at = 'Review'
     }
     if (at === 'Review') {
@@ -436,7 +450,7 @@ const results = await pipeline(
       // gate holds the mutex for the merge alone (see the note above).
       await runLane('review', card, undefined, history)
     }
-    return { number: card.number, history }
+    return { number: card.number, history, note }
   }
 )
 
@@ -452,6 +466,7 @@ const summary = results.filter(Boolean).map((r) => {
     prUrl: last.prUrl || null,
     priorFindings: last.priorFindings || null,
     lanesRun: r.history.map((h) => `${h.lane}:${h.status}`).join(' → ') || 'none',
+    note: r.note || null,
   }
 })
 log(`wave complete: ${summary.length} cards — ` +

@@ -296,7 +296,9 @@ Repeat until a done condition or halt gate fires:
    and moves held/sequenced cards to Blocked itself (run.md → "Builder pre-flight"). The summary
    reports those as `preflight:blocked`; `preflight:failed` means pre-flight was blind and the card
    stays in Ready for the next wave. Sequenced cards carry a `blocked-by:` line, so this same sweep
-   frees them when the overlapping PR's issue closes.
+   frees them when the overlapping PR's issue closes. Too big is never a hold: the card proceeds
+   with the size note "expected over the cap, so the Builder will slice" on its manifest row
+   (none on a `size:human-merge` card).
    Wave width is every card the dependency graph says is free, in flight
    first (Review → QA → Ready), cut to `max_workers` when it is set (0 or
    absent = no cap). `max_workers` is the GitHub-limit valve: step 5 lowers it
@@ -351,7 +353,8 @@ Repeat until a done condition or halt gate fires:
    (`gh issue edit <n> --remove-assignee <bot_identity>`, idempotent).
    Append one line per card to the run manifest
    `docs/super-board/runs/<date>-<slug>.md`:
-   `| #N | <lanesRun> | <finalStatus> | <column> | <detail> |`.
+   `| #N | <lanesRun> | <finalStatus> | <column> | <detail> | <note> |` (`note` is pre-flight's
+   over-cap note, blank when null).
    Then the GitHub-limit step-down: save the returned `cards` to a temp file and run
    `bash .claude/bin/super-board-throttle.sh --config <config-path> --results <file>`.
    `hit: true` (GraphQL at 0, or a lane failed on the limit) has already written
@@ -426,6 +429,7 @@ don't stall on prompts:
     "Bash(python3 .claude/bin/super-board-verification-ready.py:*)",
     "Bash(python3 .claude/bin/super-board-skills-ready.py:*)",
     "Bash(python3 .claude/bin/super-board-adversarial-review.py:*)",
+    "Bash(python3 .claude/bin/super-board-merge-policy.py:*)",
     "Bash(bash .claude/bin/super-board-usage.sh:*)",
     "Bash(bash .claude/bin/super-board-throttle.sh:*)",
     "Bash(bash .claude/bin/super-board-codex-lane.sh:*)",

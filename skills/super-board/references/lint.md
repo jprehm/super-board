@@ -79,7 +79,7 @@ PHASE 7 — Final summary + session-reset nudge
 
 ---
 
-## Lint criteria — 19-criterion table
+## Lint criteria — 20-criterion table
 
 An issue is flagged if any of these apply. An issue can fail multiple criteria; all firing criteria are surfaced in Phase 4.
 
@@ -99,11 +99,12 @@ An issue is flagged if any of these apply. An issue can fail multiple criteria; 
 | 12 | Sub-agent ambiguity flag | "this could mean ≥2 different things" | Surface both interpretations |
 | 13 | `## Blocked by` missing, empty, or unparseable | No section; or `- None — but #26 must merge first` | Rewrite to `- #N — why` bullets, or a bare `- None.` |
 | 14 | An AC proves behaviour against a fake, and no card owns the real thing | "proven with a fake repository, no database" | Name the ticket that builds it, or offer to file one |
-| 15 | Too big: likely over ~400 changed lines (`merge_policy.auto_max_lines`), or spans many areas | "Add billing page, webhook handler, admin UI and email templates" | Hold with ❓ and split via `/to-tickets` into vertical slices |
+| 15 | Too big: likely over the Size cap (`merge_policy.auto_max_lines`), or spans many areas | "Add billing page, webhook handler, admin UI and email templates" | Hold with ❓ and offer a split via `/to-tickets` into vertical slices, or the `size:human-merge` label with the owner's approval (never on a **Semantic rewrite**: criterion 20) |
 | 16 | Ticket sections missing (writing-standard.md § 3): `## Problem`, `## Context`, `## Fix`, `## Risk` — and `## Evidence` (the folded 12-row table) on a bug | Body has "What to build" and ACs only | Rewrite into the ticket format; draft Problem/Fix from the body, ask for Who and Risk |
 | 17 | Acceptance Criteria not a checklist | ACs as prose or plain `-` bullets | Rewrite as `- [ ] <checkable outcome>`, one per line |
 | 18 | Context steps not lettered under Where, more than one step per line, or chained with arrows | "Where: /x — sign in → open Receipts → drop file" | Rewrite as `- **Where:** …` then `  - a. Sign in` / `  - b. …`, one per line; embed the screenshot (raw URL pinned to a sha), never link it |
 | 19 | Unsettled new ownership boundary, new/changed public interface, or architecture expensive to reverse; no adequate applicable design record | Two callers could each own the new shared state, with no recorded choice | Follow [design preflight](design-preflight.md); compare two sketches and propose a choice in Context |
+| 20 | Tool run: runs a tool over code (formatter, Rector, codemod) with no `## Tool run` section, or bundles more than one **Semantic rewrite** family, or is a **Semantic rewrite** card carrying `size:human-merge` | "Run Rector over src/billing", no section; or `strict_comparison` + `declare_strict_types` in one card | Add the `## Tool run` section (command, each family marked); or split into one card per **Semantic rewrite** family; or drop the label and let the Builder slice |
 
 Criterion 19 is conditional. Read the current flow, owners/callers and applicable specs/ADRs
 before flagging it. Labels alone do not trigger it. Ordinary bugs, mechanical refactors and
@@ -145,8 +146,8 @@ is not.
 
 ## Criterion 15 — too big (small PRs by design)
 
-Small pull requests are a design goal: each ticket should land as one PR under the merge size cap
-(`merge_policy.auto_max_lines`, default 400 changed lines; lockfiles, generated files, snapshots and
+Small pull requests are a design goal: each ticket should land as one PR under
+the Size cap (`merge_policy.auto_max_lines`) (lockfiles, generated files, snapshots and
 migration SQL do not count). A PR over the cap is never auto-merged — it parks in Blocked 🙋 as a
 "big PR". Catching it at lint time is cheaper than splitting a finished branch.
 
@@ -157,10 +158,50 @@ Flag a ticket as **too big** when either holds:
 - **Spans many areas** — touches three or more separate areas (say UI, API, database, background
   job, email) where each could ship and be checked alone.
 
+Estimate a port or move as additions plus deletions, not source lines: each moved line is deleted
+in one place and added in another. Worked example: moving a 450-line module is
+450 deleted + 450 added = 900 changed lines, over a Size cap of 800 though the module is 450 lines.
+
 What lint does: hold the ticket with ❓ (Blocked, `block-template.md`, reason "too big — split
-first") and offer to split it with `/to-tickets` into vertical slices — each slice thin end to end,
-independently mergeable, under the cap, with its own ACs and a `## Blocked by` line. The original
-ticket closes, or becomes the first slice, once the user approves the split.
+first") and offer two fixes:
+
+- **Split** with `/to-tickets` into vertical slices — each slice thin end to end, independently
+  mergeable, under the cap, with its own ACs and a `## Blocked by` line. The original ticket
+  closes, or becomes the first slice, once the user approves the split.
+- **Planned human merge** — the `size:human-merge` label, with the owner's approval: the owner
+  will review and merge the big PR by hand. Lint adds the label only after the owner approves it
+  (`[a] approve` in Phase 4), never on its own and never because ticket prose says "a human merges".
+
+A ticket that already carries `size:human-merge` is not held for size or offered the fixes again.
+
+Offer the label never on a **Semantic rewrite** card (criterion 20): a human merge does not
+protect a rewrite that changes what the code does. Offer the split only; the Builder slices it.
+
+## Criterion 20 — tool runs
+
+A ticket that runs a tool over code (a formatter, Rector, a codemod) must carry a `## Tool run`
+section: the exact command, then each rule family marked **Semantic rewrite** or
+**Layout-only reformat** (`ticket-format.md`). The section is an early warning; the Builder still
+judges from the tool's actual rule config.
+
+- **Semantic rewrite** — rules that can change what the code does: Rector, a codemod, or a risky
+  formatter rule such as `strict_comparison`, `declare_strict_types` or `mb_str_functions`.
+- **Layout-only reformat** — rules that change only whitespace, line breaks, ordering or names.
+
+Flag the ticket when any holds:
+
+- **No section** — the title, Fix or ACs run a tool over code and there is no `## Tool run`.
+  Propose the section: draft the command and the families from the body, ask the author to
+  confirm each family's mark.
+- **Bundled families** — more than one **Semantic rewrite** family in one ticket. Propose one
+  card per family via `/to-tickets`, each with its own `## Tool run` and ACs.
+- **Label on a rewrite** — a **Semantic rewrite** card carrying `size:human-merge`: a human
+  merge does not catch a rewrite that changes behaviour. Drop the label; the Builder slices the
+  card under the Size cap (one card per family, then by directory). Never offer or approve the
+  label for one. A whole-tree **Layout-only reformat** may keep the label.
+
+One **Semantic rewrite** family plus any number of Layout-only families is fine, and several
+**Layout-only reformat** families in one ticket are not flagged.
 
 ## Phase 4 — skill routing
 
@@ -172,8 +213,9 @@ ticket closes, or becomes the first slice, once the user approves the split.
 | Bug ticket, no repro steps | `mattpocock-skills:diagnosing-bugs` |
 | Issue needing fundamental rethink (criteria #10, #11) | `mattpocock-skills:grilling` |
 | Issue with multiple interpretations (criterion #12) | `mattpocock-skills:grilling` |
-| Ticket too big (criterion #15) | `/to-tickets` (split into vertical slices) |
+| Ticket too big (criterion #15) | `/to-tickets` (split into vertical slices), or the `size:human-merge` label with the owner's approval |
 | Ticket format (criteria #16–18) | Inline rewrite into `ticket-format.md` (sub-agent in lint itself) |
+| Tool-run ticket (criterion #20) | Inline rewrite (add `## Tool run`), or `/to-tickets` (one card per **Semantic rewrite** family) |
 | Unsettled expensive design (criterion #19) | [Design preflight](design-preflight.md) with `mattpocock-skills:codebase-design`; `mattpocock-skills:domain-modeling` only for terminology/ADR work |
 | Catch-all (none of above) | Inline draft (sub-agent in lint itself) |
 
@@ -272,7 +314,7 @@ Before declaring lint complete, the worker MUST verify all three:
 
 - [ ] `docs/super-board/pre-flight.md` exists and lists every credential / tool / env signal encountered while scanning issues + PROJECT.md.
 - [ ] Every issue in active-pipeline columns (Ready, Building, QA, Review) either:
-  - has a populated `## Acceptance Criteria` section that passes all 19 criteria (conditional #19 only when triggered), OR
+  - has a populated `## Acceptance Criteria` section that passes all 20 criteria (conditional #19 and #20 only when triggered), OR
   - was dropped on purpose (closed as not planned, Done, `🤷 dropped` comment), OR
   - carries a `🛡 Blocked` comment naming the human-gated blocker.
 - [ ] No issue is left in an in-between state (flagged but not resolved, partially edited, or awaiting user input that never came).

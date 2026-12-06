@@ -275,14 +275,15 @@ The script asks four questions and the agent adds a fifth; the agent owns the ju
 | 2 | Already in progress? | open PR on another branch closes `#N` or has the same title; a card in Building/QA/Review (or a lower-numbered Ready peer) with the same title | same feature, different words — not merely the same files |
 | 3 | File overlap? | open PR touches files the card names; a lower-numbered card in the same `--issues` batch names the same files | expected files from reading the issue (`--files`); the same overlap with a Ready peer in another batch |
 | 4 | Unclear? | no `## Acceptance Criteria` bullets | AC that contradicts the current code (cite `file:line`) |
-| 5 | Too big? | — | likely over ~400 changed lines (`merge_policy.auto_max_lines`; lockfiles, generated, snapshots, migration SQL excluded) or spans many areas (UI + API + DB + jobs …) — lint.md criterion 15 |
+| 5 | Too big? | — | likely over the Size cap (`merge_policy.auto_max_lines`) (lockfiles, generated, snapshots, migration SQL excluded) or spans many areas (UI + API + DB + jobs …) — never a hold: the card proceeds with the note "expected over the cap, so the Builder will slice" |
 
 **Two Ready cards that overlap each other, neither with an open PR, go one at a time.** The
 lower-numbered card proceeds; only the other is sequenced, with `blocked-by: #<lower>`, and the
 wave-start sweep frees it once the lower one closes. Sequencing each against the other leaves
 both with nothing to wait on and neither built — the same deadlock comes back every wave.
 
-The agent may turn a `proceed` into a `hold` on evidence. It may turn a mechanical `hold` into
+The agent may turn a `proceed` into a `hold` on evidence, but never into a `hold` for size: the
+Builder slices an over-cap card (Builder step 4), and lint criterion 15 splits it with the owner. It may turn a mechanical `hold` into
 `proceed` only by naming why the match is a different feature. Its own branch's PR
 (`issue-<N>-*`) is the card coming back, never its own duplicate.
 
@@ -291,10 +292,10 @@ The agent may turn a `proceed` into a `hold` on evidence. It may turn a mechanic
 | Verdict | Action | Block template (`block-template.md`) |
 |---|---|---|
 | `proceed` | nothing; the Builder starts | — |
+| `proceed` — over the cap | the Builder starts; return `note` "expected over the cap, so the Builder will slice" for the card's manifest row. A card labelled `size:human-merge` gets no note | — |
 | `hold` — done | move card to Blocked | `👯` · names the merged PR / closed issue · Owner: @<operator> (close as duplicate) · `blocked-by: -` |
 | `hold` — in progress | move card to Blocked | `👯` · names the open PR / card · `blocked-by: <the issue that PR or card closes>` — the sweep returns it when that closes, and pre-flight then finds it done |
 | `hold` — unclear | move card to Blocked | `❓` · the missing AC or the contradiction with `file:line` · `blocked-by: -` |
-| `hold` — too big | move card to Blocked | `❓` · "too big — likely over <cap> changed lines / spans <areas>" · suggests splitting with `/to-tickets` into vertical slices, each under the cap · `blocked-by: -` |
 | `sequence` — `blockedBy` non-empty | move card to Blocked | `⏳` · the overlapping PR and files · `blocked-by: <blockedBy>` — the wave-start sweep frees it |
 | `sequence` — `blockedBy` empty | proceed (card stays Ready, return column `Ready`), comment `⚠️ expected conflict with PR #<P> on <files> — the merge gate will rebase` | — |
 | `halted` | script exit 79: required evidence unavailable; leave the card untouched, stop this run, resume explicitly after recovery | — |
@@ -313,11 +314,25 @@ column), never built unchecked. `qa` cards are not pre-flighted: nothing is buil
 3. Read issue body + ALL comments + PROJECT.md.
 3b. Touches a third-party API/SDK, an upgrade, or auth/billing? Read the current official docs
     for the installed version first (super-build → "Docs before outside-tool code").
-4. Implement smallest safe change covering ACs, under the PR size cap
-   (`merge_policy.auto_max_lines`, default 400 changed lines). Growing past it mid-build → stop,
-   push what you have, propose the split (vertical slices via `/to-tickets`) in a PR comment and
-   move the card to Blocked `❓` — never push on past the cap (super-build → "Keep each PR small").
-5. Commit + push (always). Commits follow writing-standard.md § 1 (`✨ [feat] chat: stream replies` + short bullets).
+3c. Runs a tool over code whose rule config enables a **Semantic rewrite** rule (ticket says so
+    or not)? Build it as a clean, sampled run (super-build → "Tool run (Semantic rewrite)").
+4. Implement smallest safe change covering ACs, under the Size cap (`merge_policy.auto_max_lines`).
+   Same rules as super-build's "Keep each PR small"; the size count (step 5) reports `target` and `over_target`.
+   a. Aim for at most 80% of the cap (Headroom). There is no target when the cap is 0.
+   b. On crossing 80% (`over_target`), slice and carry on. Keep the Slice built. File each moved
+      group of criteria as one Slice with `.claude/bin/super-board-card.sh --config <cfg> slice <card> "<title>" <body-file>`
+      (body opens `Split from #<card>`; sub-issue of the card's `[epic]` parent, else of the card; Backlog).
+      Comment what moved. Narrow the card's Acceptance Criteria to the kept list. Go to QA.
+      No criterion is dropped: each is kept or in one filed Slice.
+   c. A card is not sliced when it carries the `size:human-merge` label (never on a **Semantic
+      rewrite**, step 3c: there the label is ignored and you slice by rule family, then by directory),
+      or when the report records the change as unsplittable under the cap (it lands between 80% and 100%).
+   d. An unsplittable change that would pass the cap without the label: push what you have and move
+      the card to Blocked ❓ ("cannot split under the Size cap", block-template.md).
+   e. Build past the cap only when the card carries the `size:human-merge` label (Planned human merge).
+      Prose saying "a human merges" never allows it.
+5. Commit + push (always). After each commit run `python3 .claude/bin/super-board-merge-policy.py --config <cfg> --local`
+   (the merge gate's own count; `git fetch` first) and keep its `report` for the `size:` line. Commits follow writing-standard.md § 1 (`✨ [feat] chat: stream replies` + short bullets).
 6. Open draft PR linked to the issue with the PR description template (title in commit-subject format, every block filled).
 7. Follow [PR author notes](pr-author-notes.md), then post the `[builder] [report]` PR comment (see "Commenting cadence").
 8. Post a short status comment on the issue with the PR URL.
@@ -331,7 +346,8 @@ column), never built unchecked. `qa` cards are not pre-flighted: nothing is buil
 3. For each unresolved `[builder]` thread: read file:line + suggested fix, apply, resolve thread via graphql mutation.
 4. Address any new failure feedback from Tester's latest `❌` comment.
    (A Reviewer bounce reaches you as those same `[builder]` threads, listed in the latest `<!-- super-review:report -->` comment. A finding the Reviewer re-opened as `not fixed` was resolved without a fix last time — fix the code, not just the thread.)
-5. Commit + push to same branch.
+5. Commit, then run `python3 .claude/bin/super-board-merge-policy.py --config <cfg> --local` before the push, then push to same branch.
+   Over the Size cap: say so in the report and carry on to QA; the merge gate parks the PR.
 6. Verify ALL `[builder]` threads are resolved. If not, return to step 3.
 7. Refresh [PR author notes](pr-author-notes.md), rewrite `status`, `solution`, `history` blocks; post `[builder] [report]` PR + issue comments. Move Building → QA. Clean up worktree.
 
@@ -577,7 +593,9 @@ Next: <builder | qa | reviewer | @<operator> | none>
 - ≤ 8 lines. Evidence before prose. An unchecked thing is never implied to pass.
 - NEVER list changed files — the PR shows them. No restating the issue, no adjectives.
 - Machine lines go last and do not count: `Local tests:` (Tester and Builder, the exact command
-  the Reviewer reruns), `gh-quota-on-exit:`, `blocked-by:`.
+  the Reviewer reruns), `size: N / cap` (Builder, first build and rebuild: the `report` of the
+  local size count), `gh-quota-on-exit:`, `blocked-by:`, and on a tool-run build
+  `Rules kept:` / `Rules dropped:` (each rule, and why it was dropped).
 - Run the prose through `humanizer` when installed (else the plain-words rules in
   writing-standard.md).
 - The **issue comment** is the same header plus the PR link; the PR comment carries the detail.
@@ -591,7 +609,21 @@ Did: added /api/stream and the client SSE consumer; no schema change, no new dep
 ❌ Not done: AC2 TTFB under load — no load harness here
 Next: qa
 Local tests: npm test --run streaming
+size: 312 / 350
 gh-quota-on-exit: graphql=4120/5000 rest=4870/5000
+```
+
+Builder exit (PR), tool run (super-build → "Tool run (Semantic rewrite)"):
+
+```
+[builder] [report] ✅ built · round 1
+Did: ran rector over app/ in its own commit `def5678`; one hand fix-up `0a1b2c3`
+✅ Done: AC1 strict comparisons applied · full suite green before and after
+Next: qa
+Local tests: vendor/bin/phpunit
+size: 188 / 350
+Rules kept: StrictComparisonRector
+Rules dropped: ThrowWithPreviousExceptionRector — swaps a rethrow's message and code on an untested path; no AC asks for it
 ```
 
 Builder exit (issue):

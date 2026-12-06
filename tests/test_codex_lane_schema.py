@@ -38,7 +38,11 @@ def main():
     lane_props, stage_props = lane['properties'], stage['properties']
     assert lane_props['status']['enum'] == stage_props['status']['enum'], (
         lane_props['status']['enum'], stage_props['status']['enum'])
-    assert sorted(lane_props) == sorted(stage_props), (sorted(lane_props), sorted(stage_props))
+    # `note` is lane-only: the Codex Builder pre-flights inline and returns the #64 over-cap
+    # note itself; the Claude workflow gets it from its separate pre-flight agent instead.
+    assert set(lane_props) - set(stage_props) == {'note'}, (sorted(lane_props), sorted(stage_props))
+    assert set(stage_props) <= set(lane_props), (sorted(lane_props), sorted(stage_props))
+    assert lane_props['note'] == {'type': ['string', 'null']}, lane_props['note']
     findings = next(option for option in lane_props['priorFindings']['anyOf'] if option['type'] == 'object')
     assert sorted(findings['properties']) == sorted(stage_props['priorFindings']['properties'])
     assert set(stage['required']) <= set(lane['required'])

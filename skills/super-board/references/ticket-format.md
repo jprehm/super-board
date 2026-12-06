@@ -19,6 +19,10 @@ it into the target's `docs/agents/issue-tracker.md` under `## Ticket format` (th
 ## Fix
 <the intended change in 1–3 lines>
 
+## Tool run                ← only when the ticket runs a tool over code
+`<exact command>`
+- <rule family> — Semantic rewrite        ← or: — Layout-only reformat
+
 ## Acceptance Criteria
 - [ ] <checkable outcome a test can assert>
 - [ ] <checkable outcome>
@@ -35,12 +39,13 @@ it into the target's `docs/agents/issue-tracker.md` under `## Ticket format` (th
 | Title | `<emoji> [<kind>] <scope>: <what>` · ≤ 70 chars · no ticket number · e.g. `🐛 [bug] receipts: spinner never stops over 10 MB` |
 | Context | lettered steps under Where, ONE per line · NEVER arrows · screenshot embedded for UI, NEVER linked |
 | Bugs | add `## Evidence`: the folded 12-row table (writing-standard.md § 3) · a missing row says `n/a — why` |
+| Tool run | required when the ticket runs a tool over code (formatter, Rector, codemod) · the command, then each rule family marked **Semantic rewrite** or **Layout-only reformat** · one **Semantic rewrite** family per card |
 | Acceptance Criteria | 2–5 `- [ ]` lines · each checkable · NEVER "works well", "is fast" |
 | Risk | 🟢 Low · 🟡 Medium · 🔴 High + one line |
 | Blocked by | `- #N — why` bullets, or a bare `- None.` · NEVER "None — but #N first" |
 | Labels | `money`, `auth`, `schema` route the merge to a human (merge_policy) · `schema` = destructive only (DROP/TRUNCATE/RENAME); additive migrations need no label |
 | Human-only step | a `needs-you: <command>` line in the PR body → 🙋 Blocked until done |
-| Size | one card = one PR under 400 changed lines (`merge_policy.auto_max_lines`) · bigger → split with `/to-tickets` |
+| Size | one card = one PR under the Size cap (`merge_policy.auto_max_lines`) · bigger: split into vertical slices with `/to-tickets`, or add the `size:human-merge` label with the owner's approval · NEVER the label on a **Semantic rewrite** (lint criteria 15 and 20) |
 
 For recurring PR fixes, keep these sections. Context names the permitting shared boundary
 and prior failing input/action; Evidence cites the prior PRs/findings. Fix names the intended

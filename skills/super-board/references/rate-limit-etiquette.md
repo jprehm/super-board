@@ -20,6 +20,7 @@ wave spent ~2,850 of 5,000 points (~950 a card) and the board stalled an hour:
 | `gh issue comment` · `gh pr comment` · `gh issue edit` · `gh pr ready` | ~2 (lookup + mutation) |
 | `super-board-card.sh move` | 1 (3 the first time an issue is seen) |
 | `super-board-card.sh status` · `items` | 1 · ~1 per 100 cards |
+| `super-board-card.sh slice` | 1 read + 4 mutations (create, sub-issue, add to board, Backlog); 1 more read for `load_ids` on a cold cache |
 | `gh api repos/...` (REST) | 0 — the separate 5,000/hr core bucket |
 
 The rules that follow from it:
