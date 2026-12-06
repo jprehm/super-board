@@ -63,6 +63,16 @@ SB_CODEX_TEST_STATUS=bounced wave --config "$T/config.json" --codex >"$T/out" ||
 jq -e '.cards[0].finalStatus == "bounced"' "$T/out" >/dev/null || fail 'bounced path bounces'
 check bounced false
 
+# #64: the over-cap pre-flight note the Builder returns reaches the card's summary row;
+# a card with no build lane, or a Planned human merge (size:human-merge), carries none.
+NOTE='expected over the cap, so the Builder will slice'
+SB_CODEX_TEST_NOTE="$NOTE" wave --config "$T/config.json" --codex >"$T/out" || fail 'noted wave'
+jq -e --arg n "$NOTE" '.cards[0].note == $n and .cards[1].note == null' "$T/out" >/dev/null || fail 'build-lane note reaches the summary row'
+check noted false
+SB_CODEX_TEST_NOTE="$NOTE" bash "$KIT/scripts/super-board-codex-wave.sh" --config "$T/config.json" --codex \
+  --cards '[{"number":3,"status":"Ready","title":"planned","labels":["size:human-merge"]}]' >"$T/out" 2>"$T/stderr" || fail 'human-merge wave'
+jq -e '.cards[0].note == null' "$T/out" >/dev/null || fail 'size:human-merge card gets no note'
+
 RC=0; SB_CODEX_TEST_GRADE_EXIT=79 wave --config "$T/config.json" --codex >"$T/out" || RC=$?
 [ "$RC" -eq 79 ] && jq -e '.cards[0].detail | contains("while grading")' "$T/out" >/dev/null || fail 'halted while grading'
 check halted-grading true
