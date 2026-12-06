@@ -89,6 +89,23 @@ const by = (out, n) => out.cards.find((c) => c.number === n)
   let threw = false
   try { await run({ configPath: 'c.json', variant: 'qa-only', cards: [card(1)] }, {}) } catch { threw = true }
   threw || fail('variant qa-only must be refused')
+
+  // 11 — size is never a hold: a proceed carrying the over-cap note builds, and the note
+  //      reaches the summary for the manifest row. A size:human-merge card gets no note.
+  const NOTE = 'expected over the cap, so the Builder will slice'
+  const big = await run({ configPath: 'c.json',
+    cards: [card(1), card(2, 'Ready', { labels: ['size:human-merge'] }), card(3)] }, {
+      1: { verdict: 'proceed', detail: 'clean', note: NOTE },
+      2: { verdict: 'proceed', detail: 'clean', note: NOTE },
+      3: { verdict: 'proceed', detail: 'clean' },
+    })
+  ;['build:#1', 'build:#2', 'build:#3'].every((l) => big.labels.includes(l)) || fail('over-cap cards must build: ' + big.labels)
+  by(big.out, 1).note === NOTE || fail('#1 summary must carry the over-cap note: ' + JSON.stringify(by(big.out, 1)))
+  by(big.out, 1).lanesRun === 'build:advanced → qa:advanced → review:advanced' || fail('the note must not add a lane: ' + by(big.out, 1).lanesRun)
+  by(big.out, 2).note === null || fail('#2 size:human-merge must get no note: ' + JSON.stringify(by(big.out, 2)))
+  by(big.out, 3).note === null || fail('#3 without a note must report note null')
+  const pf = big.prompts[big.labels.find((l) => l.startsWith('preflight'))]
+  ;(/never a hold/.test(pf) && pf.includes(NOTE) && /size:human-merge/.test(pf)) || fail('pre-flight prompt must say size is never a hold and name the note')
 })().catch((e) => fail(e.stack))
 JS
-echo "PASS: test-wave-preflight.sh (10 scenarios)"
+echo "PASS: test-wave-preflight.sh (11 scenarios)"
