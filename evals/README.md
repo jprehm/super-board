@@ -29,8 +29,10 @@ Offline regression tests for the same skill (no model, no cost) run in `tests/ru
 `tests/test_rewrite_builder_eval.py` runs the `rewrite-builder` seed and proves each of its regex
 graders fails on a bad hand-made session and passes on a good one.
 
-**Cost:** about $0.25-0.45 per run with the default model, so roughly $3 for all three cases at
-`--runs 3`.
+**Cost:** about $0.25-0.45 per run with the default model, so roughly $8-14 for all ten cases at
+`--runs 3` (30 runs). That is an estimate, not a measurement: the `collect-*` cases start one
+verifier sub-agent per candidate and the `rewrite-builder*` cases edit code, so they sit at the
+top of the range or above it. Run one case with `--case <name>` to check before a full run.
 
 ## Stubs (`_stubs/bin/`)
 
