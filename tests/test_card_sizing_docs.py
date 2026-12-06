@@ -17,6 +17,10 @@ comments what moved, narrows the card and moves it to QA, never Blocked. Rebuild
 Ticket #64: pre-flight never holds a card for size. A card judged over the cap proceeds with
 the manifest-row note "expected over the cap, so the Builder will slice"; a `size:human-merge`
 card gets no note. Lint criterion 15 still splits.
+
+Review fixes: a Slice is gated only by the move to Ready (its `## Blocked by` is `- None.`); the
+Builder files Slices with the card verb because the lane is non-interactive; run.md step 4 is
+lettered sub-lines with no arrows; the ticket-format Size row matches lint 15.
 """
 from pathlib import Path
 import re
@@ -216,6 +220,49 @@ class PreflightNeverHoldsForSize(unittest.TestCase):
     def test_lint_criterion_15_still_splits(self):
         self.assertIn('/to-tickets', line_with(REFS / 'lint.md', '| 15 | Too big'))
         self.assertIn('/to-tickets', section(REFS / 'lint.md', '## Criterion 15'))
+
+
+class ReviewFixes(unittest.TestCase):
+    def keep(self):
+        return section(SKILLS / 'super-build' / 'SKILL.md', '### Keep each PR small')
+
+    def test_a_slice_is_not_blocked_by_its_card(self):
+        self.assertNotIn('`## Blocked by` naming', self.keep())
+        self.assertIn('`## Blocked by` is `- None.`', self.keep())
+
+    def test_super_build_says_why_it_files_with_the_card_verb(self):
+        self.assertIn('rather than through interactive `/to-tickets`', self.keep())
+        self.assertIn('unattended', self.keep())
+
+    def test_super_build_slices_on_over_target(self):
+        self.assertIn('`over_target`', self.keep())
+
+    def test_ticket_format_size_row_matches_lint_15(self):
+        row = line_with(REFS / 'ticket-format.md', '| Size |')
+        self.assertNotIn('bigger →', row)
+        for word in ('/to-tickets', LABEL, "owner's approval", 'Semantic rewrite'):
+            with self.subTest(word=word):
+                self.assertIn(word, row)
+
+    def test_run_step_4_is_lettered_without_arrows(self):
+        text = (REFS / 'run.md').read_text()
+        step = text[text.index('4. Implement smallest safe change'):text.index('5. Commit + push')]
+        letters = [line.strip()[:2] for line in step.splitlines() if re.match(r'\s+[a-e]\. ', line)]
+        self.assertEqual(letters, ['a.', 'b.', 'c.', 'd.', 'e.'])
+        self.assertNotIn('→', step)
+        flat_step = flat(step)
+        order = ['80%', 'slice and carry on', 'not sliced', 'Blocked ❓', 'only when the card carries']
+        self.assertEqual(sorted(order, key=flat_step.index), order)
+
+    def test_run_workflow_preflight_summary_mentions_the_size_note(self):
+        text = flat((REFS / 'run-workflow.md').read_text())
+        pre = text[text.index('**Builder pre-flight.**'):][:1200]
+        self.assertIn(OVER_CAP_NOTE, pre)
+        self.assertIn('never a hold', pre)
+
+    def test_price_list_counts_the_cold_cache_read_for_slice(self):
+        row = line_with(REFS / 'rate-limit-etiquette.md', '| `super-board-card.sh slice` |')
+        self.assertIn('`load_ids` on a cold cache', row)
 
 
 if __name__ == '__main__':

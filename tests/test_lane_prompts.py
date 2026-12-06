@@ -34,7 +34,7 @@ from pathlib import Path
 Path(os.environ['FAKE_CODEX_PROMPT']).write_text(sys.stdin.read())
 output = sys.argv[sys.argv.index('--output-last-message') + 1]
 Path(output).write_text(json.dumps({'status': 'failed', 'column': 'Ready', 'detail': 'stub',
-                                    'prUrl': None, 'branch': None, 'priorFindings': None}))
+                                    'prUrl': None, 'branch': None, 'priorFindings': None, 'note': None}))
 '''
 
 FAKE_ISSUE_GH = '''#!/usr/bin/env python3

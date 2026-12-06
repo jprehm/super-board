@@ -261,7 +261,13 @@ def run_card(card):
                 column=last['column'], detail=last['detail'], prUrl=last.get('prUrl'),
                 priorFindings=last.get('priorFindings'),
                 lanesRun=' → '.join(f"{item['lane']}:{item['status']}" for item in history),
-                note=None)  # the lane schema has no pre-flight note; the Builder pre-flights inline
+                note=note(card, history))
+
+def note(card, history):
+    """The Builder's inline pre-flight note (#64) for the manifest row; a Planned human merge gets none."""
+    build = next((item for item in history if item['lane'] == 'build'), {})
+    labels = [str(label).lower() for label in card.get('labels', [])]
+    return None if 'size:human-merge' in labels else build.get('note') or None
 
 try:
     with ThreadPoolExecutor(max_workers=workers) as pool:

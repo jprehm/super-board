@@ -316,19 +316,21 @@ column), never built unchecked. `qa` cards are not pre-flighted: nothing is buil
     for the installed version first (super-build → "Docs before outside-tool code").
 3c. Runs a tool over code whose rule config enables a **Semantic rewrite** rule (ticket says so
     or not)? Build it as a clean, sampled run (super-build → "Tool run (Semantic rewrite)").
-4. Implement smallest safe change covering ACs, under
-   the Size cap (`merge_policy.auto_max_lines`), aiming for at most 80% of it (Headroom; no
-   target when the cap is 0). Crossing 80% → slice and carry on (super-build → "Keep each PR small"):
-   keep the Slice built; file each moved group of criteria as one Slice with
-   `.claude/bin/super-board-card.sh --config <cfg> slice <card> "<title>" <body-file>` (body opens
-   `Split from #<card>`; sub-issue of the card's `[epic]` parent, else of the card; Backlog); comment
-   what moved; then rewrite the card's Acceptance Criteria to the kept list and carry on to QA.
-   No criterion is dropped: each is kept or in one filed Slice.
-   A card labelled `size:human-merge` (not a **Semantic rewrite**), or a change recorded as
-   unsplittable under the cap (lands between 80% and 100%), is not sliced. Unsplittable past the cap without the label → Blocked ❓.
-   Build past it only when the card carries the `size:human-merge` label (Planned human merge);
-   prose saying "a human merges" never allows it. The label counts never on a **Semantic rewrite**
-   (step 3c): slice it by rule family, then by directory.
+4. Implement smallest safe change covering ACs, under the Size cap (`merge_policy.auto_max_lines`).
+   Same rules as super-build's "Keep each PR small"; the size count (step 5) reports `target` and `over_target`.
+   a. Aim for at most 80% of the cap (Headroom). There is no target when the cap is 0.
+   b. On crossing 80% (`over_target`), slice and carry on. Keep the Slice built. File each moved
+      group of criteria as one Slice with `.claude/bin/super-board-card.sh --config <cfg> slice <card> "<title>" <body-file>`
+      (body opens `Split from #<card>`; sub-issue of the card's `[epic]` parent, else of the card; Backlog).
+      Comment what moved. Narrow the card's Acceptance Criteria to the kept list. Go to QA.
+      No criterion is dropped: each is kept or in one filed Slice.
+   c. A card is not sliced when it carries the `size:human-merge` label (never on a **Semantic
+      rewrite**, step 3c: there the label is ignored and you slice by rule family, then by directory),
+      or when the report records the change as unsplittable under the cap (it lands between 80% and 100%).
+   d. An unsplittable change that would pass the cap without the label: push what you have and move
+      the card to Blocked ❓ ("cannot split under the Size cap", block-template.md).
+   e. Build past the cap only when the card carries the `size:human-merge` label (Planned human merge).
+      Prose saying "a human merges" never allows it.
 5. Commit + push (always). After each commit run `python3 .claude/bin/super-board-merge-policy.py --config <cfg> --local`
    (the merge gate's own count; `git fetch` first) and keep its `report` for the `size:` line. Commits follow writing-standard.md § 1 (`✨ [feat] chat: stream replies` + short bullets).
 6. Open draft PR linked to the issue with the PR description template (title in commit-subject format, every block filled).
@@ -345,7 +347,7 @@ column), never built unchecked. `qa` cards are not pre-flighted: nothing is buil
 4. Address any new failure feedback from Tester's latest `❌` comment.
    (A Reviewer bounce reaches you as those same `[builder]` threads, listed in the latest `<!-- super-review:report -->` comment. A finding the Reviewer re-opened as `not fixed` was resolved without a fix last time — fix the code, not just the thread.)
 5. Commit, then run `python3 .claude/bin/super-board-merge-policy.py --config <cfg> --local` before the push, then push to same branch.
-   Over the Size cap → say so in the report and carry on to QA; the merge gate parks the PR.
+   Over the Size cap: say so in the report and carry on to QA; the merge gate parks the PR.
 6. Verify ALL `[builder]` threads are resolved. If not, return to step 3.
 7. Refresh [PR author notes](pr-author-notes.md), rewrite `status`, `solution`, `history` blocks; post `[builder] [report]` PR + issue comments. Move Building → QA. Clean up worktree.
 

@@ -30,6 +30,7 @@
 #                             parent when its title has `[epic]` (else of the card), put on
 #                             this board in Backlog — never further; a person promotes it.
 #                             Prints `sliced #<new> from #<card> under #<parent> → Backlog`.
+#                             Runs the `--check --card <card>` halt gate before its writes.
 #                             Writes are tried once: a failure after the create exits 69
 #                             naming the filed issue, so it is finished by hand, not re-filed.
 #
@@ -42,8 +43,8 @@
 # once — a stale id costs one extra point, never a wrong move.
 #
 # Exit: 0 ok · 64 usage · 66 config · 69 GitHub read/mutation failed ·
-#       79 reads halted (super-board-github-read.py) · 3 issue not on this board /
-#       Status option missing.
+#       79 reads halted (super-board-github-read.py) · 77 slice: this card's reads halted ·
+#       3 issue not on this board / Status option missing.
 set -euo pipefail
 # Fixed read commands: a malformed payload is GitHub's, so it halts (#32).
 export SB_GITHUB_READ_STRICT=1
@@ -56,7 +57,7 @@ while [ $# -gt 0 ]; do
     --owner)  OWNER="$2"; shift 2 ;;
     --number) NUMBER="$2"; shift 2 ;;
     --repo)   REPO="$2"; shift 2 ;;
-    -h|--help) sed -n '2,46p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,47p' "$0"; exit 0 ;;
     --) shift; break ;;
     -*) echo "unknown flag: $1" >&2; exit 64 ;;
     *) break ;;
@@ -84,6 +85,11 @@ gh_read() {
   else
     gh "$@"
   fi
+}
+# The worker rule before any GitHub write: a halted run (79) or halted card (77) writes nothing.
+halt_check() {  # $1 = card
+  [ -f "$HERE/super-board-github-read.py" ] || return 0
+  python3 "$HERE/super-board-github-read.py" --card "$1" --check
 }
 no_errors() { jq -e 'if type == "array" then all(.[]; (.errors // null) == null) else (.errors // null) == null end' >/dev/null; }
 
@@ -157,12 +163,17 @@ item_id() {  # $1 = issue
   [ -n "$ITEM_ID" ] || read_card "$1"
 }
 
-set_status() {  # $1 = item id, $2 = option id — one mutation
+mutate() {  # plain gh, one try per call; callers own any retry (slice never retries: it would file a second Slice)
   local out
-  out=$(gh api graphql -f query='mutation($p:ID!,$i:ID!,$f:ID!,$o:String!){
-      updateProjectV2ItemFieldValue(input:{projectId:$p,itemId:$i,fieldId:$f,value:{singleSelectOptionId:$o}}){ projectV2Item{ id } } }' \
-      -f p="$PROJECT_ID" -f i="$1" -f f="$FIELD_ID" -f o="$2" 2>&1) || { echo "$out" >&2; return 69; }
+  out=$(gh api graphql "$@" 2>&1) || { echo "$out" >&2; return 69; }
   echo "$out" | no_errors || { echo "$out" >&2; return 69; }
+  echo "$out"
+}
+
+set_status() {  # $1 = item id, $2 = option id — one mutation
+  mutate -f query='mutation($p:ID!,$i:ID!,$f:ID!,$o:String!){
+      updateProjectV2ItemFieldValue(input:{projectId:$p,itemId:$i,fieldId:$f,value:{singleSelectOptionId:$o}}){ projectV2Item{ id } } }' \
+      -f p="$PROJECT_ID" -f i="$1" -f f="$FIELD_ID" -f o="$2" >/dev/null
 }
 
 move() {  # $1 = issue, $2 = Status name
@@ -212,13 +223,6 @@ items() {  # whole board, gh item-list shape, ~1 point per 100 cards
     || { echo "board read incomplete" >&2; return 69; }
 }
 
-mutate() {  # plain gh, one try: a retried write would file a second Slice
-  local out
-  out=$(gh api graphql "$@" 2>&1) || { echo "$out" >&2; return 69; }
-  echo "$out" | no_errors || { echo "$out" >&2; return 69; }
-  echo "$out"
-}
-
 slice() {  # $1 = card, $2 = title, $3 = body file
   local card="$1" title="$2" body="$3" out card_id repo_id parent_id parent_n new new_id new_n item opt
   [ -n "$REPO" ] || { echo "repo unknown: pass --repo or a config with repo.remote" >&2; return 66; }
@@ -236,6 +240,7 @@ slice() {  # $1 = card, $2 = title, $3 = body file
   load_ids || return $?
   opt=$(echo "$OPTIONS_JSON" | jq -r '.Backlog // empty')
   [ -n "$opt" ] || { echo "Status option 'Backlog' is not on project $OWNER/$NUMBER" >&2; return 3; }
+  halt_check "$card" || return $?
 
   new=$(mutate -f query='mutation($repositoryId:ID!,$title:String!,$body:String!){
       createIssue(input:{repositoryId:$repositoryId,title:$title,body:$body}){ issue{ id number url } } }' \
