@@ -266,11 +266,13 @@ not stop, and never pad past the cap to "finish" it:
 2. Split the card's criteria into kept (this PR delivers them) and moved. No criterion is dropped:
    each is in the kept list or in exactly one filed Slice.
 3. File each moved group as one Slice, in `/to-tickets` vertical-slice shape with a ticket-format
-   body (`ticket-format.md`, `## Blocked by` naming #<card>):
+   body (`ticket-format.md`; `## Blocked by` is `- None.`, since only a person's move to Ready gates a Slice):
    `.claude/bin/super-board-card.sh --config <cfg> slice <card> "<title>" <body-file>`. It opens the
    body with `Split from #<card>`, makes it a sub-issue of the card's `[epic]` parent (else of the
    card) and puts it in Backlog, where it waits until a person moves it to Ready. Exit 69 names an
-   issue it already filed: finish that one by hand, never re-file it.
+   issue it already filed: finish that one by hand, never re-file it. The build lane runs
+   unattended, so it files with this verb in `/to-tickets`' slice shape rather than through
+   interactive `/to-tickets`, which stops for a person's answers.
 4. Comment on the card what moved: each moved criterion and the Slice (#) it went to.
 5. Rewrite the card's `## Acceptance Criteria` to the kept list (`gh issue edit <N> --body-file`;
    the edit history keeps the original). QA and Review judge the narrowed list.
@@ -301,7 +303,7 @@ Triggered when card returns to Ready/Building with `loop:rebuild-N` label.
    ```
 3. Address any new failure feedback from Tester's latest ❌ comment.
 4. Commit, run the size count (above) before the push, then push to same branch. Verify ALL `[builder]` threads are resolved before exit.
-5. Refresh [PR author notes](../super-board/references/pr-author-notes.md), rewrite your PR body blocks (`super-board-pr-body.sh`), post `[builder] [report]` PR + issue comments with the `size: N / cap` line. Over the Size cap on a rebuild → say so in the report and carry on: no stop, no Blocked; the merge gate parks the PR. Move card Ready/Building → QA.
+5. Refresh [PR author notes](../super-board/references/pr-author-notes.md), rewrite your PR body blocks (`super-board-pr-body.sh`), post `[builder] [report]` PR + issue comments with the `size: N / cap` line. Over the Size cap on a rebuild: say so in the report and carry on: no stop, no Blocked; the merge gate parks the PR. Move card Ready/Building → QA.
 
 ### Docs before outside-tool code (every ticket)
 Before writing code, decide whether the ticket touches any of:
