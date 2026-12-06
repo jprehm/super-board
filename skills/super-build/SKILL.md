@@ -256,11 +256,11 @@ Blocked 🙋 "big PR — please review".
 
 Measure with the gate's own count, never by hand: after each commit (first build) and before
 each push (rebuild), `git fetch` then run `python3 .claude/bin/super-board-merge-policy.py --config <cfg> --local`. It prints
-`size`, `cap`, `over` and `report` (`size: N / cap`); the report goes in every `[builder] [report]`
-as its `size:` line.
+`size`, `cap`, `over`, `target` (80% of the cap; null when the cap is 0), `over_target` and `report`
+(`size: N / cap`); the report goes in every `[builder] [report]` as its `size:` line.
 
 **Headroom on a first build.** A first build aims for at most 80% of the cap, leaving Headroom for
-review fixes; there is no target when the cap is 0. When a count crosses 80%, slice the card. Do
+review fixes; there is no target when the cap is 0. When the count reports `over_target`, slice the card. Do
 not stop, and never pad past the cap to "finish" it:
 1. Keep the Slice already built. It is thin end to end and meets every criterion it keeps.
 2. Split the card's criteria into kept (this PR delivers them) and moved. No criterion is dropped:

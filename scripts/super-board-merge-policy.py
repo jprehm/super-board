@@ -10,7 +10,9 @@ config, the PR metadata and the diff; no network, no side effects.
 `--local` (read-only, run in the card's worktree) prints the gate's own size
 count for <base>...HEAD (default base origin/<base_branch>; fetch first):
     { "size": 312, "cap": 400, "migration_lines": 0, "over": false,
-      "report": "size: 312 / 400" }
+      "target": 320, "over_target": false, "report": "size: 312 / 400" }
+`target` is the first-build Headroom target, 80% of the cap rounded down;
+`over_target` means slice. Cap 0: target null, over_target and over false.
 
 `--meta` is `gh pr view --json labels,files,additions,deletions,body`.
 `--diff` is `gh pr diff` (only ADDED lines are searched for keywords; lines
@@ -175,8 +177,11 @@ def local_files(base: str) -> list[dict]:
 def local_main(cfg: dict, base: str | None) -> int:
     base = base or "origin/" + (cfg.get("base_branch") or "main")
     size, mig_lines, cap = size_count(cfg, {"files": local_files(base)})
+    target = cap * 8 // 10 if cap > 0 else None  # first-build Headroom target: 80% of the cap
     print(json.dumps({"size": size, "cap": cap, "migration_lines": mig_lines,
-                      "over": cap > 0 and size > cap, "report": f"size: {size} / {cap}"}))
+                      "over": cap > 0 and size > cap, "target": target,
+                      "over_target": target is not None and size > target,
+                      "report": f"size: {size} / {cap}"}))
     return 0
 
 

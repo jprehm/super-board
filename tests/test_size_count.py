@@ -138,6 +138,21 @@ class SizeCountTest(unittest.TestCase):
         got = self.local(self.config(auto_max_lines=45))
         self.assertFalse(got['over'])
 
+    def test_reports_headroom_target(self):
+        # 80% of the cap is the first-build target (Headroom): 45 lines vs cap 50 → target 40, over it.
+        got = self.local(self.config(auto_max_lines=50))
+        self.assertEqual((got['target'], got['over_target'], got['over']), (40, True, False))
+        got = self.local(self.config(auto_max_lines=60))
+        self.assertEqual((got['target'], got['over_target']), (48, False))
+
+    def test_at_target_is_not_over_target(self):
+        got = self.local(self.config(auto_max_lines=57))   # 80% of 57 = 45.6 → 45; 45 is not over
+        self.assertEqual((got['target'], got['over_target']), (45, False))
+
+    def test_cap_zero_has_no_target(self):
+        got = self.local(self.config(auto_max_lines=0))
+        self.assertEqual((got['target'], got['over_target']), (None, False))
+
     def test_default_base_is_origin_base_branch(self):
         git(self.repo, 'update-ref', 'refs/remotes/origin/main', 'main')
         out = subprocess.run(['python3', POLICY, '--config', self.config(), '--local'],
