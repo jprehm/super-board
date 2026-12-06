@@ -68,7 +68,7 @@ LABELS = {
 # Not type labels (never route a card): onboarding creates them beside the three.
 # size:human-merge = Planned human merge; only it lets the Builder build past the Size cap.
 EXTRA_LABELS = {
-    "size:human-merge": ("fbca04", "Planned human merge: Builder may build past the Size cap (super-board)"),
+    "size:human-merge": ("fbca04", "Planned human merge: Builder may build past the Size cap, never on a Semantic rewrite (super-board)"),
 }
 BOARD_LABELS = {**LABELS, **EXTRA_LABELS}
 # Type labels from older packs and common trackers → the three v3 labels.
