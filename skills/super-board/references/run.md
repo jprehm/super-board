@@ -495,6 +495,15 @@ on the base branch**.
    `--host <name>`. The gate then also holds the GitHub lock ref `super-board-lock/<base>` through
    verify, migrations and merge, so two Hosts never merge or migrate at once. Takeover and no-host
    runs pass no `--host` and keep the local lock only.
+   Run the gate with a Bash timeout of at least `--lock-timeout` (default 3600s) plus the
+   time `verify_commands` take, or run it in the background and wait for it. A gate killed
+   mid-run can leave its lock behind (fork F18, ai-core#71). The gate releases both locks
+   first on exit and retries the GitHub release 3 times. If every try fails, its exit code
+   stands and stdout has one `lock-leak: super-board-lock/<base> <sha> host=<name>` line:
+   copy it into the PR's handoff comment and the wave report, whatever the exit. This Host's
+   next gate takes that lock over at once; other Hosts wait for stale-after. Every gate keeps
+   its stderr in `inflight/gate-<N>-<sha7>.log` (a failed verify's output beside it in
+   `gate-<N>-<sha7>-verify.log`), pruned after 14 days.
    The gate takes the merge mutex, checks the PR head is still $HEAD, merges the CURRENT
    base into a scratch worktree at $HEAD, runs `config.verify_commands`, and only then
    squash-merges with `--match-head-commit $HEAD`. After a merge it runs `cleanup-wt --post-merge`

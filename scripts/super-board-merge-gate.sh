@@ -88,8 +88,24 @@
 # holder: `super-board merge lock host=<name> at=<ISO8601> epoch=<secs>`. The
 # ref is taken after the local lock and held through verify, migrations and the
 # merge; it is deleted on every exit (only while it still points at this gate's
-# commit). A ref older than --stale-after is deleted and re-created. Waiting past
-# --lock-timeout exits 4, like the local lock. Without --host: zero refs calls.
+# commit). Waiting past --lock-timeout exits 4, like the local lock. Without
+# --host: zero refs calls.
+#
+# Fork F18 (ai-core#71, ADR-0007): the lock is never left behind on purpose.
+# - Every ref write is judged by reading the ref back, not by gh's exit code: a
+#   create whose response was lost still holds the lock.
+# - A Lock takeover is a compare-and-swap: a new lock commit whose parent is the
+#   old lock, applied with a non-forced PATCH, which GitHub accepts only while the
+#   ref still points at the old lock. A lock tagged `host=<this Host>` is taken
+#   over at once (this gate holds the Local merge lock, so its holder is gone);
+#   another Host's lock only after --stale-after, as before.
+# - The release runs first on exit, before the scratch worktree is removed, and
+#   tries 3 times (waits of 2s and 4s). If every try fails, the exit code stands
+#   and stdout has one `lock-leak: super-board-lock/<base> <sha> host=<name>` line
+#   for the Reviewer to report.
+# - Every gate tees its stderr to inflight/gate-<PR>-<sha7>.log (with or without
+#   --host), pruned after 14 days. A failed verify keeps its full output beside it
+#   as gate-<PR>-<sha7>-verify.log (fork F8).
 #
 # Exit codes, all meaningful to the caller:
 #   0  merged
@@ -253,11 +269,41 @@ fi
 python3 "$GITHUB_READ" --check
 
 LOCK_DIR="${REPO_PATH}/.claude/super-board/inflight/merge.lock"
-mkdir -p "$(dirname "$LOCK_DIR")"
-# Fork F8: prune kept verify logs (gate-<PR>-<sha>.log, below) older than 14 days.
-find "$(dirname "$LOCK_DIR")" -maxdepth 1 -type f -name 'gate-*.log' -mmin +20160 -delete 2>/dev/null || true
+INFLIGHT="$(dirname "$LOCK_DIR")"
+mkdir -p "$INFLIGHT"
+# Fork F8: prune kept gate logs (gate-<PR>-<sha7>*.log, below) older than 14 days.
+find "$INFLIGHT" -maxdepth 1 -type f -name 'gate-*.log' -mmin +20160 -delete 2>/dev/null || true
 
 say() { echo "[merge-gate #${PR}] $*" >&2; }
+
+# ---- the gate log (fork F18) -----------------------------------------------
+# keystone-api 2026-12-06: a gate merged and left its GitHub merge lock, and
+# nothing recorded why. Every gate now tees its stderr to gate-<PR>-<sha7>.log,
+# named from --expect-head, else provisionally until the head is read. A FIFO and
+# a background tee rather than `exec 2> >(tee)`: bash 3.2 (macOS) cannot wait on a
+# process substitution, so the log could be cut short when the gate returns.
+GATE_LOG=""; TEE_PID=""; TEE_DIR=""
+# Cleanup is trapped before these are made: never inherit a caller's value and delete it.
+SCRATCH=""; META=""; DIFF=""
+if [ -n "$EXPECT_HEAD" ]; then GATE_LOG="${INFLIGHT}/gate-${PR}-${EXPECT_HEAD:0:7}.log"
+else GATE_LOG="${INFLIGHT}/gate-${PR}-pending-$$.log"; fi
+if TEE_DIR=$(mktemp -d 2>/dev/null) && mkfifo "$TEE_DIR/stderr" 2>/dev/null; then
+  exec 4>&2
+  tee -a "$GATE_LOG" <"$TEE_DIR/stderr" >&4 2>/dev/null &
+  TEE_PID=$!
+  exec 2>"$TEE_DIR/stderr"
+else
+  say "WARNING: could not start the gate log; stderr is not kept"
+fi
+log_close() {  # last step of cleanup: hand stderr back and let tee drain (bounded)
+  [ -n "$TEE_PID" ] || return 0
+  exec 2>&4 4>&-
+  local i=0
+  # A verify command that left a daemon holding the FIFO would keep tee open; stop waiting after 2s.
+  while kill -0 "$TEE_PID" 2>/dev/null && [ "$i" -lt 20 ]; do sleep 0.1; i=$(( i + 1 )); done
+  kill "$TEE_PID" 2>/dev/null; wait "$TEE_PID" 2>/dev/null
+  rm -rf "$TEE_DIR"; TEE_PID=""
+}
 
 # ---- the mutex -------------------------------------------------------------
 # mkdir is atomic: it succeeds for exactly one caller and fails for the rest.
@@ -278,9 +324,11 @@ acquire() {
     [ "$waited" -ge "$LOCK_TIMEOUT" ] && return 1
     sleep 5; waited=$(( waited + 5 ))
   done
+  LOCAL_HELD=1
   date +%s > "$LOCK_DIR/at"; echo "$$" > "$LOCK_DIR/pid"; echo "$PR" > "$LOCK_DIR/pr"
   return 0
 }
+LOCAL_HELD=0
 # ---- the GitHub lock (fork F10, only with --host) -------------------------
 # Same shape as the directory lock, one level up: a ref creation succeeds for
 # exactly one caller. GH_LOCK_SHA is set only while this gate holds the ref.
@@ -295,39 +343,70 @@ gh_lock_holder() {  # prints the lock ref's commit sha; empty = no lock (404); e
   if grep -q 'HTTP 404' "$err"; then rm -f "$err"; return 0; fi
   rm -f "$err"; return 1
 }
-gh_lock_epoch() {  # $1 = lock commit sha; prints the epoch it was taken at, or nothing
-  gh api "repos/${REPO}/git/commits/$1" 2>/dev/null | jq -r '.message // empty' 2>/dev/null \
-    | sed -nE 's/.*epoch=([0-9]+).*/\1/p' || true
+gh_lock_message() {  # $1 = lock commit sha; prints its message, or nothing
+  gh api "repos/${REPO}/git/commits/$1" 2>/dev/null | jq -r '.message // empty' 2>/dev/null || true
+}
+gh_new_lock_commit() {  # $1 = tree, $2 = parent (the lock taken over) or empty; prints the new sha
+  # Stamped right before each write, so a lock's age counts from acquisition.
+  jq -n --arg m "super-board merge lock host=${HOST} at=$(date -u +%Y-%m-%dT%H:%M:%SZ) epoch=$(date +%s)" \
+        --arg t "$1" --arg p "$2" '{message:$m, tree:$t, parents:(if $p == "" then [] else [$p] end)}' \
+    | gh api -X POST "repos/${REPO}/git/commits" --input - 2>/dev/null | jq -r '.sha // empty' 2>/dev/null || true
+}
+gh_holds() {  # $1 = lock commit sha; 0 = the ref points at it now
+  local h
+  h=$(gh_lock_holder) && [ -n "$h" ] && [ "$h" = "$1" ]
 }
 # Polls with one GET per turn; the holder's commit is read once per distinct sha,
-# and a create is attempted only while no lock ref exists. The lock commit is
-# stamped right before each create, so its age counts from acquisition, not from
-# when this caller started waiting.
+# and a create is attempted only while no lock ref exists. Every write is judged
+# by reading the ref back (fork F18): gh can exit non-zero after GitHub applied it.
 gh_acquire() {
-  local waited=0 tree commit holder seen="" epoch="" failures=0
+  local waited=0 tree commit holder seen="" epoch="" lhost="" msg why failures=0
   python3 "$GITHUB_READ" --check || return $?
   tree=$(python3 "$GITHUB_READ" --kind scalar -- api "repos/${REPO}/commits/${BASE}" --jq .commit.tree.sha) || return $?
   while :; do
     if holder=$(gh_lock_holder); then
       if [ -z "$holder" ]; then
-        commit=$(jq -n --arg m "super-board merge lock host=${HOST} at=$(date -u +%Y-%m-%dT%H:%M:%SZ) epoch=$(date +%s)" \
-                   --arg t "$tree" '{message:$m, tree:$t, parents:[]}' \
-                 | gh api -X POST "repos/${REPO}/git/commits" --input - 2>/dev/null | jq -r '.sha // empty' 2>/dev/null) || commit=""
-        if [ -n "$commit" ] && gh api -X POST "repos/${REPO}/git/refs" -f "ref=refs/heads/${GH_LOCK_REF}" -f "sha=${commit}" >/dev/null 2>&1; then
-          GH_LOCK_SHA="$commit"
-          say "GitHub merge lock ${GH_LOCK_REF} taken for host ${HOST}"
-          return 0
+        commit=$(gh_new_lock_commit "$tree" "")
+        if [ -n "$commit" ]; then
+          gh api -X POST "repos/${REPO}/git/refs" -f "ref=refs/heads/${GH_LOCK_REF}" -f "sha=${commit}" >/dev/null 2>&1 || true
+          if gh_holds "$commit"; then
+            GH_LOCK_SHA="$commit"
+            say "GitHub merge lock ${GH_LOCK_REF} taken for host ${HOST}"
+            return 0
+          fi
         fi
         # No lock existed and none could be made: a lost race once, a broken token if it repeats.
         failures=$(( failures + 1 ))
       else
         failures=0
-        if [ "$holder" != "$seen" ]; then seen="$holder"; epoch=$(gh_lock_epoch "$holder"); fi
-        # Unreadable age = not stale: a lock is only ever stolen on evidence.
-        if [ -n "$epoch" ] && [ $(( $(date +%s) - epoch )) -gt "$STALE_AFTER" ]; then
-          say "taking over a GitHub merge lock abandoned $(( $(date +%s) - epoch ))s ago (stale-after ${STALE_AFTER}s)"
-          gh api -X DELETE "repos/${REPO}/git/refs/heads/${GH_LOCK_REF}" >/dev/null 2>&1 || true
-          continue
+        if [ "$holder" != "$seen" ]; then
+          seen="$holder"; msg=$(gh_lock_message "$holder")
+          epoch=$(printf '%s\n' "$msg" | sed -nE 's/.*epoch=([0-9]+).*/\1/p')
+          lhost=$(printf '%s\n' "$msg" | sed -nE 's/.*host=([^ ]+).*/\1/p')
+        fi
+        # Lock takeover (ADR-0007). Same Host: this gate holds the Local merge lock,
+        # so no other gate here is running and the holder is gone. Another Host:
+        # only once stale. Unreadable holder = not stale: never stolen without evidence.
+        why=""
+        if [ -n "$lhost" ] && [ "$lhost" = "$HOST" ]; then
+          why="left by this Host (host=${HOST}); this gate holds the Local merge lock, so its holder is gone"
+        elif [ -n "$epoch" ] && [ $(( $(date +%s) - epoch )) -gt "$STALE_AFTER" ]; then
+          why="abandoned $(( $(date +%s) - epoch ))s ago (stale-after ${STALE_AFTER}s)"
+        fi
+        if [ -n "$why" ]; then
+          say "taking over a GitHub merge lock ${why}"
+          # Compare-and-swap: the new commit's parent is the lock we looked at, and a
+          # non-forced update is a fast-forward GitHub accepts only while the ref is still there.
+          commit=$(gh_new_lock_commit "$tree" "$holder")
+          if [ -n "$commit" ]; then
+            gh api -X PATCH "repos/${REPO}/git/refs/heads/${GH_LOCK_REF}" -f "sha=${commit}" -F force=false >/dev/null 2>&1 || true
+            if gh_holds "$commit"; then
+              GH_LOCK_SHA="$commit"
+              say "GitHub merge lock ${GH_LOCK_REF} taken over for host ${HOST}"
+              return 0
+            fi
+          fi
+          say "takeover of ${GH_LOCK_REF} did not apply (the lock moved, or the write failed); waiting"
         fi
       fi
     else
@@ -340,22 +419,47 @@ gh_acquire() {
     sleep 5; waited=$(( waited + 5 ))
   done
 }
+# Tries 3 times (waits of 2s and 4s). Released = the ref no longer points at this
+# gate's commit: deleted, or taken over by another Host after presuming this one
+# stale (never delete that one). Never changes the gate's exit code.
 gh_release() {
   [ -n "$GH_LOCK_SHA" ] || return 0
-  local holder
-  # Never delete a lock that another Host took over after presuming this one stale.
-  if ! holder=$(gh_lock_holder); then
-    say "WARNING: could not read GitHub merge lock ${GH_LOCK_REF} to release it; it expires after ${STALE_AFTER}s"
-  elif [ "$holder" = "$GH_LOCK_SHA" ]; then
-    gh api -X DELETE "repos/${REPO}/git/refs/heads/${GH_LOCK_REF}" >/dev/null 2>&1 \
-      || say "WARNING: could not delete GitHub merge lock ${GH_LOCK_REF}; it expires after ${STALE_AFTER}s"
-  fi
+  local holder try=1 pause=2
+  while :; do
+    if holder=$(gh_lock_holder); then
+      if [ "$holder" = "$GH_LOCK_SHA" ]; then
+        gh api -X DELETE "repos/${REPO}/git/refs/heads/${GH_LOCK_REF}" >/dev/null 2>&1 || true
+        holder=$(gh_lock_holder) || holder="$GH_LOCK_SHA"
+      fi
+      if [ "$holder" != "$GH_LOCK_SHA" ]; then GH_LOCK_SHA=""; return 0; fi
+    fi
+    [ "$try" -ge 3 ] && break
+    say "could not release GitHub merge lock ${GH_LOCK_REF} (try ${try} of 3); retrying in ${pause}s"
+    sleep "$pause"; try=$(( try + 1 )); pause=$(( pause * 2 ))
+  done
+  echo "lock-leak: ${GH_LOCK_REF} ${GH_LOCK_SHA} host=${HOST}"
+  say "WARNING: GitHub merge lock ${GH_LOCK_REF} is left behind; it expires after ${STALE_AFTER}s, or this Host's next gate takes it over"
   GH_LOCK_SHA=""
 }
-release() { gh_release; rm -rf "$LOCK_DIR"; }
+release() {
+  gh_release
+  if [ "$LOCAL_HELD" = 1 ]; then rm -rf "$LOCK_DIR"; LOCAL_HELD=0; fi
+}
+# Locks first, then the scratch worktree (fork F18): `git worktree remove --force`
+# can be slow, and a gate killed during it used to strand both locks. Keeps the
+# gate's exit code: a release failure never turns exit 2 into 0, or 0 into 1.
+cleanup() {
+  local rc=$?
+  set +e
+  release
+  [ -z "${SCRATCH:-}" ] || git -C "$REPO_PATH" worktree remove --force "$SCRATCH" 2>/dev/null
+  rm -rf "${SCRATCH:-}" "${META:-}" "${DIFF:-}"
+  log_close
+  exit "$rc"
+}
+trap cleanup EXIT
 
 acquire || { say "could not take the merge lock within ${LOCK_TIMEOUT}s"; exit 4; }
-trap release EXIT
 if [ -n "$HOST" ]; then
   GH_RC=0; gh_acquire || GH_RC=$?
   case "$GH_RC" in
@@ -371,8 +475,6 @@ say "lock taken; verifying against ${BASE} as it is now"
 # Done in a throwaway worktree so the branch under test is never mutated: the
 # gate proves a merge, it does not perform one locally and it never pushes.
 SCRATCH=$(mktemp -d)
-cleanup() { git -C "$REPO_PATH" worktree remove --force "$SCRATCH" 2>/dev/null || true; rm -rf "$SCRATCH" "${META:-}" "${DIFF:-}"; release; }
-trap cleanup EXIT
 
 # ---- the head guard --------------------------------------------------------
 # Review evidence belongs to one commit. If the branch moved after the Reviewer
@@ -382,6 +484,12 @@ pr_head() { python3 "$GITHUB_READ" --kind head -- pr view "$PR" ${REPO:+--repo "
 HEAD=$(pr_head) || exit $?
 read -r HEAD_REF HEAD_SHA <<<"$HEAD"
 [ -n "${HEAD_SHA:-}" ] || { say "could not read the PR head from GitHub"; exit 1; }
+# Without --expect-head the gate log gets its real name now. tee keeps writing
+# through the rename (same directory, same file).
+NAMED_LOG="${INFLIGHT}/gate-${PR}-${HEAD_SHA:0:7}.log"
+if [ -n "$TEE_PID" ] && [ -z "$EXPECT_HEAD" ] && [ "$GATE_LOG" != "$NAMED_LOG" ]; then
+  mv -f "$GATE_LOG" "$NAMED_LOG" 2>/dev/null && GATE_LOG="$NAMED_LOG"
+fi
 # Fork F12 (keystone #808): a lane read that halted this card alone (exit 77) means its
 # evidence is incomplete. The gate's own reads are STRICT and never write one.
 CARD=$(sed -nE 's/^issue-([1-9][0-9]*)-.*/\1/p' <<<"$HEAD_REF")
@@ -669,7 +777,8 @@ for cmd in "${VERIFY[@]}"; do
     flaky_rerun "$cmd" && continue
     # Keep the whole log (fork F8): cleanup deletes $SCRATCH, and the next pass
     # needs it to tell a real failure from a load timeout. Pruned after 14 days.
-    KEPT_LOG="$(dirname "$LOCK_DIR")/gate-${PR}-${HEAD_SHA:0:7}.log"
+    # Beside the gate log (fork F18), not in it.
+    KEPT_LOG="${INFLIGHT}/gate-${PR}-${HEAD_SHA:0:7}-verify.log"
     cp "$SCRATCH/.verify.log" "$KEPT_LOG" 2>/dev/null && say "full verify log kept at ${KEPT_LOG}"
     say "the branch is stale against ${BASE} — send it back to Build for a rebase pass"
     exit 2
