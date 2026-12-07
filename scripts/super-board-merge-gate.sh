@@ -75,6 +75,11 @@
 # minutes or more, and on keystone-api on 2026-11-30 a 1800s wait timed out on
 # every queued gate (exit 4) in waves 1, 2 and 3. Stale-after stays 3x the wait.
 #
+# `merge_gate.flaky_rerun` (fork F17) is on by default: a failed Browser verify
+# command reruns only its failed test files, once, before exit 2. `false` turns it
+# off; an object sets `match`, `parse`, `rerun` and `max_files` ("flaky Browser
+# rerun" below, and config-schema.json).
+#
 # `--host <name>` (fork F10) is passed only in a multi-Host Board run (ADR-0004).
 # The local directory lock cannot be seen from another Host, so with it the
 # gate also holds a GitHub lock: the ref refs/heads/super-board-lock/<base>,
@@ -88,7 +93,11 @@
 #
 # Exit codes, all meaningful to the caller:
 #   0  merged
-#   2  verification failed — branch needs a rebase pass, NOT a Blocked card
+#   2  verification failed — branch needs a rebase pass, NOT a Blocked card.
+#      A failed Browser command first reruns its failed test files once (fork
+#      F17, below); exit 0 after a passing rerun prints `flaky: <test> passed on
+#      rerun (first-run log: <path>)` lines on stdout for the Reviewer to carry
+#      into the PR.
 #   3  PR is closed without a merge; no merge attempted
 #   4  could not take the lock within the timeout
 #   5  the base could not be merged in (real conflict) — needs a rebase pass
@@ -205,6 +214,22 @@ if [ -z "$STALE_AFTER" ]; then
   [ "$STALE_AFTER" -lt "$STALE_FLOOR" ] && STALE_AFTER="$STALE_FLOOR"
 fi
 printf '%s\n' "$CONFIG_JSON" | python3 "$HERE/super-board-verification-ready.py" --config -
+# Flaky Browser rerun (fork F17): on unless merge_gate.flaky_rerun is false. An
+# object overrides match / parse / rerun / max_files. `objects` keeps a boolean
+# or null from being indexed (jq would exit 5, which reads as a conflict).
+FLAKY_ON=$(echo "$CONFIG_JSON" | jq -r '[.merge_gate | objects | .flaky_rerun][0] != false')
+FLAKY_CFG=$(echo "$CONFIG_JSON" | jq -c '[.merge_gate | objects | .flaky_rerun | objects][0] // {}')
+FLAKY_MATCH=$(echo "$FLAKY_CFG" | jq -r '.match // "browser"')
+FLAKY_PARSE=$(echo "$FLAKY_CFG" | jq -r '.parse // ""')
+FLAKY_RERUN=$(echo "$FLAKY_CFG" | jq -r '.rerun // "{cmd} {files}"')
+FLAKY_MAX=$(echo "$FLAKY_CFG" | jq -r '.max_files // 2')
+if [ "$FLAKY_ON" = true ]; then
+  [[ "$FLAKY_MAX" =~ ^[1-9][0-9]*$ ]] || { echo "merge_gate.flaky_rerun.max_files must be a positive whole number, got: $FLAKY_MAX" >&2; exit 64; }
+  for re in "$FLAKY_MATCH" ${FLAKY_PARSE:+"$FLAKY_PARSE"}; do
+    jq -n --arg re "$re" '"" | test($re)' >/dev/null 2>&1 || { echo "merge_gate.flaky_rerun: not a valid regex: $re" >&2; exit 64; }
+  done
+  case "$FLAKY_RERUN" in *"{files}"*) : ;; *) echo "merge_gate.flaky_rerun.rerun must contain {files}, got: $FLAKY_RERUN" >&2; exit 64 ;; esac
+fi
 BASE=$(echo "$CONFIG_JSON" | jq -r '.base_branch // "main"')
 REPO=$(echo "$CONFIG_JSON" | jq -r '.repo.remote // ""' | sed -E 's#^https?://github\.com/##; s#\.git$##')
 REPO_PATH=$(echo "$CONFIG_JSON" | jq -r '.repo.path // "."')
@@ -547,11 +572,97 @@ if ! git -C "$SCRATCH" merge "origin/${BASE}" --no-edit --quiet 2>/dev/null; the
   exit 5
 fi
 
+# ---- flaky Browser rerun (fork F17) ---------------------------------------
+# keystone-api 2026-12-06: 4 of 9 gate failures were Browser tests outside the
+# diff that passed on the next gate unchanged, and each bounce cost a whole Build,
+# QA and Review round. So a failed Browser command (its text matches
+# merge_gate.flaky_rerun.match, default "browser", case-insensitive) reruns only
+# its failed test files, once per gate run, here inside the lock and the scratch
+# worktree. Every other command stays strict. No rerun, and exit 2 as before, when
+# the output names no test file, a named file is not tracked in the tree, more than
+# max_files (default 2) failed, or a failed file is in the PR's diff (no
+# page-to-test mapping is attempted). A pass prints one stdout line per file,
+# `flaky: <test> passed on rerun (first-run log: <path>)`, and appends one line per
+# file to flaky-tests.jsonl beside the kept logs; that file is not a gate-*.log, so
+# the 14-day prune never takes it. The gate itself makes no GitHub writes.
+#
+# Parse: unset = Pest, `FAILED  Tests\Browser\Foo\BarTest > ...` becomes
+# tests/Browser/Foo/BarTest.php. Set = a regex whose first capture group is the
+# test file path as the runner takes it; a runner whose output does not match
+# names no file, so it stays strict. Rerun: the command line, `{cmd}` = the
+# failed command, `{files}` = the failed files, space-separated.
+FLAKY_USED=0
+FLAKY_LINES=(); FLAKY_RECORDS=()
+flaky_files() {  # $1 = log; prints one parsed test file per line, deduped; 1 = unreadable
+  local strip='gsub("\u001b\\[[0-9;]*[A-Za-z]"; "")' out
+  if [ -n "$FLAKY_PARSE" ]; then
+    out=$(jq -Rr --arg re "$FLAKY_PARSE" "$strip"' | (match($re).captures[0].string // empty)' "$1" 2>/dev/null) || return 1
+  else
+    out=$(jq -Rr "$strip"' | (match("FAILED\\s+(Tests\\\\Browser\\\\[A-Za-z0-9_\\\\]+)").captures[0].string // empty)
+                     | sub("^Tests"; "tests") | gsub("\\\\"; "/") + ".php"' "$1" 2>/dev/null) || return 1
+  fi
+  printf '%s\n' "$out" | sort -u
+}
+path_in() {  # $1 = file, stdin = paths; 0 = a path equals $1 or ends in /$1
+  awk -v f="$1" 'NF && ($0 == f || substr($0, length($0) - length(f)) == "/" f) {hit=1} END {exit !hit}'
+}
+flaky_rerun() {  # $1 = failed command; 0 = every failed file passed on its rerun
+  local cmd="$1" dir f list tracked changed base n rerun first rerun_log at host
+  local files=()
+  [ "$FLAKY_ON" = true ] && [ "$FLAKY_USED" -eq 0 ] || return 1
+  jq -en --arg c "$cmd" --arg re "$FLAKY_MATCH" '$c | test($re; "i")' >/dev/null || return 1
+  FLAKY_USED=1
+  # Every guard fails closed: this function runs with set -e off (it is called in a
+  # `&&` list), so each step that can fail is checked by hand.
+  list=$(flaky_files "$SCRATCH/.verify.log") || { say "flaky rerun: the output could not be read; no rerun"; return 1; }
+  while IFS= read -r f; do [ -n "$f" ] && files+=("$f"); done <<<"$list"
+  n=${#files[@]}
+  if [ "$n" -eq 0 ]; then say "flaky rerun: no failed test file could be read from the output; no rerun"; return 1; fi
+  if [ "$n" -gt "$FLAKY_MAX" ]; then say "flaky rerun: ${n} test files failed (max_files ${FLAKY_MAX}); no rerun"; return 1; fi
+  # Files go through eval below: only plain relative paths that the tree tracks.
+  # The command may cd first, so a file matches a tracked path it equals or ends.
+  tracked=$(git -C "$SCRATCH" ls-files) \
+    && base=$(git -C "$SCRATCH" merge-base "origin/${BASE}" "$HEAD_SHA") \
+    && changed=$(git -C "$SCRATCH" diff --name-only "$base" "$HEAD_SHA") \
+    || { say "flaky rerun: could not list the tree or the PR's diff; no rerun"; return 1; }
+  for f in "${files[@]}"; do
+    if ! [[ "$f" =~ ^[A-Za-z0-9_./-]+$ ]] || [[ "$f" == /* || "$f" == *..* ]] \
+       || ! printf '%s\n' "$tracked" | path_in "$f"; then
+      say "flaky rerun: ${f} is not a test file in the tree; no rerun"; return 1
+    fi
+    if printf '%s\n' "$changed" | path_in "$f"; then
+      say "flaky rerun: ${f} is in the PR's diff; no rerun"; return 1
+    fi
+  done
+  dir="$(dirname "$LOCK_DIR")"
+  first="${dir}/gate-${PR}-${HEAD_SHA:0:7}-first.log"
+  rerun_log="${dir}/gate-${PR}-${HEAD_SHA:0:7}-rerun.log"
+  cp "$SCRATCH/.verify.log" "$first" || { say "flaky rerun: could not keep the first-run log; no rerun"; return 1; }
+  rerun=$(jq -rn --arg t "$FLAKY_RERUN" --arg c "$cmd" --arg f "${files[*]}" '$t | gsub("\\{files\\}"; $f) | gsub("\\{cmd\\}"; $c)')
+  say "flaky rerun (once): ${rerun}"
+  if ! ( cd "$SCRATCH" && eval "$rerun" ) >"$rerun_log" 2>&1; then
+    say "FAILED on rerun: ${rerun}"
+    tail -30 "$rerun_log" >&2
+    say "both verify logs kept: ${first} ${rerun_log}"
+    return 1
+  fi
+  at=$(date -u +%Y-%m-%dT%H:%M:%SZ); host="${HOST:-$(hostname -s 2>/dev/null || hostname)}"
+  for f in "${files[@]}"; do
+    FLAKY_LINES+=("flaky: ${f} passed on rerun (first-run log: ${first})")
+    FLAKY_RECORDS+=("$(jq -nc --arg at "$at" --arg pr "$PR" --arg head "$HEAD_SHA" --arg test "$f" --arg host "$host" \
+      --arg first "$first" --arg rerun "$rerun_log" \
+      '{at:$at, pr:($pr | tonumber? // $pr), head:$head, test:$test, host:$host, logs:[$first, $rerun]}')")
+  done
+  say "flaky rerun passed: ${files[*]}"
+  return 0
+}
+
 for cmd in "${VERIFY[@]}"; do
   say "verify: ${cmd}"
   if ! ( cd "$SCRATCH" && eval "$cmd" ) >"$SCRATCH/.verify.log" 2>&1; then
     say "FAILED: ${cmd}"
     tail -30 "$SCRATCH/.verify.log" >&2
+    flaky_rerun "$cmd" && continue
     # Keep the whole log (fork F8): cleanup deletes $SCRATCH, and the next pass
     # needs it to tell a real failure from a load timeout. Pruned after 14 days.
     KEPT_LOG="$(dirname "$LOCK_DIR")/gate-${PR}-${HEAD_SHA:0:7}.log"
@@ -560,6 +671,12 @@ for cmd in "${VERIFY[@]}"; do
     exit 2
   fi
 done
+# After the loop, so a gate that bounces on a later strict command records no
+# Flaky pass. A dry run prints the lines but records nothing.
+for l in ${FLAKY_LINES[@]+"${FLAKY_LINES[@]}"}; do echo "$l"; done
+if [ "$DRY" -eq 0 ]; then
+  for r in ${FLAKY_RECORDS[@]+"${FLAKY_RECORDS[@]}"}; do echo "$r" >> "$(dirname "$LOCK_DIR")/flaky-tests.jsonl"; done
+fi
 say "verified green against ${BASE} (${#VERIFY[@]} command(s))"
 
 python3 "$GITHUB_READ" --check ${CARD:+--card "$CARD"}

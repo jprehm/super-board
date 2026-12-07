@@ -697,4 +697,179 @@ RC=0; STUB_OID="$SHA" "$GATE" --config "$TMP/failing.json" --pr 1 --expect-head 
 grep -q '^pr merge' "$GH_LOG" && fail "failed check must not merge"
 teardown
 
+# ── Flaky Browser rerun (26-36, fork F17). keystone-api 2026-12-06: 4 of 9 gate
+#    failures were Browser tests outside the diff that passed on the next gate
+#    unchanged, each costing a whole Build, QA and Review round. A failed Browser
+#    command reruns only its failed test files once; everything else stays strict.
+#    The base carries three Browser test files; feat changes app.txt (and, with
+#    $1 = in-diff, AlphaTest.php too). browser.sh is a fake Pest runner:
+#    FAIL_TESTS  — classes the first (no-argument) run reports FAILED
+#    FAIL_TEXT   — printed instead of Pest output when set (an unparseable failure)
+#    RERUN_RC    — exit code of a run that is given test files
+flaky_setup() {
+  head_setup
+  git -C "$TMP" checkout -q staging
+  mkdir -p "$TMP/tests/Browser"
+  for t in AlphaTest BetaTest GammaTest; do echo "<?php // $t" > "$TMP/tests/Browser/$t.php"; done
+  git -C "$TMP" add tests; git -C "$TMP" -c user.email=t@t -c user.name=t commit -q -m tests
+  git -C "$TMP" push -q origin staging
+  git -C "$TMP" checkout -q feat
+  git -C "$TMP" -c user.email=t@t -c user.name=t merge -q --no-edit staging
+  echo change > "$TMP/app.txt"
+  [ "${1:-}" != in-diff ] || echo "<?php // changed" > "$TMP/tests/Browser/AlphaTest.php"
+  git -C "$TMP" add -A app.txt tests; git -C "$TMP" -c user.email=t@t -c user.name=t commit -q -m change
+  git -C "$TMP" push -q origin feat; git -C "$TMP" checkout -q staging
+  SHA=$(git -C "$TMP" rev-parse feat)
+  export BROWSER_LOG="$TMP/browser.log"; : > "$BROWSER_LOG"
+  cat > "$TMP/bin/browser.sh" <<'SH'
+#!/usr/bin/env bash
+echo "${*:-<all>}" >> "$BROWSER_LOG"
+if [ $# -gt 0 ]; then
+  [ "${RERUN_RC:-0}" -eq 0 ] && { echo "  Tests:    $# passed"; exit 0; }
+  for f in "$@"; do c=$(basename "$f" .php); printf '  \033[41;1m FAILED \033[0m Tests\\Browser\\%s > it still fails\n' "$c"; done
+  exit "$RERUN_RC"
+fi
+if [ -n "${FAIL_TEXT:-}" ]; then echo "$FAIL_TEXT"; exit 1; fi
+for c in $FAIL_TESTS; do
+  printf '  \033[31m⨯\033[0m it opens the menu\n'
+  printf '  \033[41;1m FAILED \033[0m Tests\\Browser\\%s > it opens the menu   TimeoutException\n' "$c"
+  printf '  at tests/Browser/%s.php:233\n' "$c"
+done
+echo "  Tests:    1 failed, 20 passed"
+exit 1
+SH
+  chmod +x "$TMP/bin/browser.sh"
+  cp "$TMP/bin/browser.sh" "$TMP/bin/unit.sh"
+  jq '.verify_commands = ["browser.sh"]' "$TMP/c.json" > "$TMP/f.json" && mv "$TMP/f.json" "$TMP/c.json"
+}
+INFLIGHT_REL=".claude/super-board/inflight"
+
+# 26 — the only Browser failure passes on rerun: merge, a `flaky:` line on stdout,
+#      one line in flaky-tests.jsonl. Only the failed file is rerun.
+flaky_setup
+RC=0; OUT=$(FAIL_TESTS=AlphaTest RERUN_RC=0 STUB_OID="$SHA" gate --expect-head "$SHA" 2>"$TMP/err") || RC=$?
+[ "$RC" -eq 0 ] || fail "a Browser failure that passes on rerun should merge, got $RC: $(cat "$TMP/err")"
+grep -q '^pr merge' "$GH_LOG" || fail "a flaky pass must merge"
+echo "$OUT" | grep -q "^flaky: tests/Browser/AlphaTest.php passed on rerun (first-run log: .*gate-1-.*\.log)$" \
+  || fail "stdout must carry the flaky: line, got: $OUT"
+[ "$(sed -n 2p "$BROWSER_LOG")" = "tests/Browser/AlphaTest.php" ] || fail "only the failed file is rerun, got: $(cat "$BROWSER_LOG")"
+[ "$(wc -l < "$BROWSER_LOG" | tr -d ' ')" -eq 2 ] || fail "one first run and one rerun, got: $(cat "$BROWSER_LOG")"
+REC="$TMP/$INFLIGHT_REL/flaky-tests.jsonl"
+[ "$(wc -l < "$REC" | tr -d ' ')" -eq 1 ] || fail "one flaky-tests.jsonl line per Flaky pass"
+jq -e --arg sha "$SHA" '.pr == 1 and .head == $sha and .test == "tests/Browser/AlphaTest.php"
+  and (.host | length > 0) and (.at | test("^[0-9]{4}-")) and (.logs | length == 2)
+  and all(.logs[]; test("gate-1-.*\\.log$"))' "$REC" >/dev/null || fail "bad flaky record: $(cat "$REC")"
+for l in $(jq -r '.logs[]' "$REC"); do [ -f "$l" ] || fail "kept log missing: $l"; done
+teardown
+
+# The gate's run count: how many times browser.sh (or unit.sh) was invoked.
+runs() { wc -l < "$BROWSER_LOG" | tr -d ' '; }
+no_merge_exit2() {  # $1 = rc, $2 = what
+  [ "$1" -eq 2 ] || fail "$2 should exit 2, got $1: $(cat "$TMP/err")"
+  grep -q '^pr merge' "$GH_LOG" && fail "$2 must not merge"
+  [ ! -f "$TMP/$INFLIGHT_REL/flaky-tests.jsonl" ] || fail "$2 must record no Flaky pass"
+}
+
+# 26b — a dry run reruns and prints the flaky: line, but records nothing.
+flaky_setup
+RC=0; OUT=$(FAIL_TESTS=AlphaTest STUB_OID="$SHA" gate --expect-head "$SHA" --dry-run 2>"$TMP/err") || RC=$?
+[ "$RC" -eq 0 ] || fail "a dry-run flaky pass should exit 0, got $RC: $(cat "$TMP/err")"
+echo "$OUT" | grep -q '^flaky: tests/Browser/AlphaTest.php' || fail "a dry run still prints the flaky: line"
+[ ! -f "$TMP/$INFLIGHT_REL/flaky-tests.jsonl" ] || fail "a dry run must not record a Flaky pass"
+teardown
+
+# 27 — the failed test fails again on rerun: exit 2, both logs kept.
+flaky_setup
+RC=0; OUT=$(FAIL_TESTS=AlphaTest RERUN_RC=1 STUB_OID="$SHA" gate --expect-head "$SHA" 2>"$TMP/err") || RC=$?
+no_merge_exit2 "$RC" "a test that fails again on rerun"
+[ "$(runs)" -eq 2 ] || fail "exactly one rerun, got: $(cat "$BROWSER_LOG")"
+ls "$TMP/$INFLIGHT_REL"/gate-1-*-first.log >/dev/null 2>&1 || fail "the first-run log must be kept"
+ls "$TMP/$INFLIGHT_REL"/gate-1-*-rerun.log >/dev/null 2>&1 || fail "the rerun log must be kept"
+echo "$OUT" | grep -q '^flaky:' && fail "no flaky: line when the rerun fails"
+teardown
+
+# 28 — more than max_files (default 2) failed files: exit 2, no rerun. A Repo
+#      may raise the cap with merge_gate.flaky_rerun.max_files.
+flaky_setup
+RC=0; FAIL_TESTS="AlphaTest BetaTest GammaTest" STUB_OID="$SHA" gate --expect-head "$SHA" >/dev/null 2>"$TMP/err" || RC=$?
+no_merge_exit2 "$RC" "three failed files"
+[ "$(runs)" -eq 1 ] || fail "three failed files must not rerun, got: $(cat "$BROWSER_LOG")"
+teardown
+flaky_setup
+jq '.merge_gate = {flaky_rerun: {max_files: 3}}' "$TMP/c.json" > "$TMP/f.json" && mv "$TMP/f.json" "$TMP/c.json"
+RC=0; FAIL_TESTS="AlphaTest BetaTest GammaTest" STUB_OID="$SHA" gate --expect-head "$SHA" >/dev/null 2>"$TMP/err" || RC=$?
+[ "$RC" -eq 0 ] || fail "max_files 3 should rerun three files, got $RC: $(cat "$TMP/err")"
+[ "$(sed -n 2p "$BROWSER_LOG")" = "tests/Browser/AlphaTest.php tests/Browser/BetaTest.php tests/Browser/GammaTest.php" ] \
+  || fail "all three files rerun in one call, got: $(cat "$BROWSER_LOG")"
+[ "$(wc -l < "$TMP/$INFLIGHT_REL/flaky-tests.jsonl" | tr -d ' ')" -eq 3 ] || fail "one record per Flaky pass"
+teardown
+
+# 29 — output that names no test file (or a file the tree does not track): exit 2, no rerun.
+for text in "PHP Fatal error: out of memory" ' FAILED  Tests\Browser\NoSuchTest > it is gone'; do
+  flaky_setup
+  RC=0; FAIL_TEXT="$text" STUB_OID="$SHA" gate --expect-head "$SHA" >/dev/null 2>"$TMP/err" || RC=$?
+  no_merge_exit2 "$RC" "unparseable output ($text)"
+  [ "$(runs)" -eq 1 ] || fail "unparseable output must not rerun ($text)"
+  teardown
+done
+
+# 30 — a failed test file that is in the PR's diff: exit 2, no rerun.
+flaky_setup in-diff
+RC=0; FAIL_TESTS=AlphaTest STUB_OID="$SHA" gate --expect-head "$SHA" >/dev/null 2>"$TMP/err" || RC=$?
+no_merge_exit2 "$RC" "a failed test in the diff"
+[ "$(runs)" -eq 1 ] || fail "a test in the diff must not rerun"
+grep -q "in the PR's diff" "$TMP/err" || fail "the reason must be logged"
+teardown
+
+# 31 — a non-Browser command is never rerun, even with Pest-shaped output.
+flaky_setup
+jq '.verify_commands = ["unit.sh"]' "$TMP/c.json" > "$TMP/f.json" && mv "$TMP/f.json" "$TMP/c.json"
+RC=0; FAIL_TESTS=AlphaTest STUB_OID="$SHA" gate --expect-head "$SHA" >/dev/null 2>"$TMP/err" || RC=$?
+no_merge_exit2 "$RC" "a non-Browser failure"
+[ "$(runs)" -eq 1 ] || fail "a non-Browser command must run once"
+teardown
+
+# 32 — merge_gate.flaky_rerun: false restores the strict gate.
+flaky_setup
+jq '.merge_gate = {flaky_rerun: false}' "$TMP/c.json" > "$TMP/f.json" && mv "$TMP/f.json" "$TMP/c.json"
+RC=0; FAIL_TESTS=AlphaTest STUB_OID="$SHA" gate --expect-head "$SHA" >/dev/null 2>"$TMP/err" || RC=$?
+no_merge_exit2 "$RC" "flaky_rerun false"
+[ "$(runs)" -eq 1 ] || fail "flaky_rerun false must not rerun"
+teardown
+
+# 33 — once per gate run: a second failing Browser command gets no rerun.
+flaky_setup
+jq '.verify_commands = ["browser.sh", "FAIL_TESTS=BetaTest browser.sh"]' "$TMP/c.json" > "$TMP/f.json" && mv "$TMP/f.json" "$TMP/c.json"
+RC=0; FAIL_TESTS=AlphaTest STUB_OID="$SHA" gate --expect-head "$SHA" >"$TMP/out" 2>"$TMP/err" || RC=$?
+no_merge_exit2 "$RC" "a second Browser failure"
+[ "$(runs)" -eq 3 ] || fail "first run, its rerun, then the second command once, got: $(cat "$BROWSER_LOG")"
+grep -q '^flaky:' "$TMP/out" && fail "a gate that bounced prints no flaky: line"
+teardown
+
+# 34 — a non-Pest runner opts in with its own parse and rerun.
+flaky_setup
+jq '.merge_gate = {flaky_rerun: {parse: "^NOTOK (\\S+)$", rerun: "{cmd} --only {files}"}}' "$TMP/c.json" > "$TMP/f.json" && mv "$TMP/f.json" "$TMP/c.json"
+RC=0; OUT=$(FAIL_TEXT="NOTOK tests/Browser/BetaTest.php" STUB_OID="$SHA" gate --expect-head "$SHA" 2>"$TMP/err") || RC=$?
+[ "$RC" -eq 0 ] || fail "a custom parse/rerun should rerun and merge, got $RC: $(cat "$TMP/err")"
+[ "$(sed -n 2p "$BROWSER_LOG")" = "--only tests/Browser/BetaTest.php" ] || fail "custom rerun line, got: $(cat "$BROWSER_LOG")"
+echo "$OUT" | grep -q '^flaky: tests/Browser/BetaTest.php passed on rerun' || fail "custom flaky line, got: $OUT"
+teardown
+
+# 35 — flaky-tests.jsonl survives the 14-day prune of gate-*.log.
+flaky_setup
+touch -t 202001010000 "$TMP/$INFLIGHT_REL/flaky-tests.jsonl" "$TMP/$INFLIGHT_REL/gate-9-abcdef0.log"
+FAIL_TESTS="" STUB_OID="$SHA" gate --expect-head "$SHA" >/dev/null 2>&1 || true
+[ -f "$TMP/$INFLIGHT_REL/flaky-tests.jsonl" ] || fail "flaky-tests.jsonl must survive the prune"
+[ ! -f "$TMP/$INFLIGHT_REL/gate-9-abcdef0.log" ] || fail "an old gate log is still pruned"
+teardown
+
+# 36 — a bad flaky_rerun config is a usage error (64), before the lock.
+for bad in '{"max_files": 0}' '{"max_files": "two"}' '{"match": "("}' '{"rerun": "{cmd}"}'; do
+  flaky_setup
+  jq --argjson v "$bad" '.merge_gate = {flaky_rerun: $v}' "$TMP/c.json" > "$TMP/f.json" && mv "$TMP/f.json" "$TMP/c.json"
+  RC=0; STUB_OID="$SHA" gate --expect-head "$SHA" >/dev/null 2>&1 || RC=$?
+  [ "$RC" -eq 64 ] || fail "flaky_rerun=$bad should exit 64, got $RC"
+  teardown
+done
+
 echo "PASS: test-merge-gate.sh (merge, policy and approval scenarios)"
