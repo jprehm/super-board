@@ -310,6 +310,14 @@
   //             wave. The launcher refuses a fallback lane without this value.
   "usage_fallback": "none",
 
+  // Optional. One shell command each lane runs from its worktree root right after it
+  // creates or checks out the worktree, and again after pulling (run.md → Worktree
+  // setup): install dependencies, build what tests need. Make it fast and safe to
+  // rerun; lanes never symlink vendor/node_modules from the main checkout instead.
+  // The merge gate does not run it: put it first in verify_commands if the gate's
+  // scratch tree needs the same setup.
+  "worktree_setup": "scripts/setup-worktree.sh",
+
   // Required for Board dispatch and Board-controlled merges: at least one non-blank
   // project-owned command. Empty/missing lists halt with verification-readiness (exit 9).
   // NUL bytes in commands are rejected because shell extraction cannot preserve them.
