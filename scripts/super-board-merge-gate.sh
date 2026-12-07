@@ -283,6 +283,8 @@ say() { echo "[merge-gate #${PR}] $*" >&2; }
 # a background tee rather than `exec 2> >(tee)`: bash 3.2 (macOS) cannot wait on a
 # process substitution, so the log could be cut short when the gate returns.
 GATE_LOG=""; TEE_PID=""; TEE_DIR=""
+# Cleanup is trapped before these are made: never inherit a caller's value and delete it.
+SCRATCH=""; META=""; DIFF=""
 if [ -n "$EXPECT_HEAD" ]; then GATE_LOG="${INFLIGHT}/gate-${PR}-${EXPECT_HEAD:0:7}.log"
 else GATE_LOG="${INFLIGHT}/gate-${PR}-pending-$$.log"; fi
 if TEE_DIR=$(mktemp -d 2>/dev/null) && mkfifo "$TEE_DIR/stderr" 2>/dev/null; then
@@ -484,8 +486,9 @@ read -r HEAD_REF HEAD_SHA <<<"$HEAD"
 [ -n "${HEAD_SHA:-}" ] || { say "could not read the PR head from GitHub"; exit 1; }
 # Without --expect-head the gate log gets its real name now. tee keeps writing
 # through the rename (same directory, same file).
-if [ -n "$TEE_PID" ] && [ "$GATE_LOG" != "${INFLIGHT}/gate-${PR}-${HEAD_SHA:0:7}.log" ] && [ -z "$EXPECT_HEAD" ]; then
-  mv -f "$GATE_LOG" "${INFLIGHT}/gate-${PR}-${HEAD_SHA:0:7}.log" 2>/dev/null && GATE_LOG="${INFLIGHT}/gate-${PR}-${HEAD_SHA:0:7}.log"
+NAMED_LOG="${INFLIGHT}/gate-${PR}-${HEAD_SHA:0:7}.log"
+if [ -n "$TEE_PID" ] && [ -z "$EXPECT_HEAD" ] && [ "$GATE_LOG" != "$NAMED_LOG" ]; then
+  mv -f "$GATE_LOG" "$NAMED_LOG" 2>/dev/null && GATE_LOG="$NAMED_LOG"
 fi
 # Fork F12 (keystone #808): a lane read that halted this card alone (exit 77) means its
 # evidence is incomplete. The gate's own reads are STRICT and never write one.

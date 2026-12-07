@@ -360,7 +360,7 @@ grep -q '^pr merge' "$GH_LOG" && fail "no merge after a lock halt"
 teardown
 
 # ── Fork F18 (ai-core#71, ADR-0007): the GitHub merge lock is never left behind.
-GATE_DIR() { echo "$TMP/.claude/super-board/inflight"; }
+gate_dir() { echo "$TMP/.claude/super-board/inflight"; }
 
 # 9l — POST git/refs creates the ref but gh exits 1: the gate reads the ref back,
 #      holds the lock, merges, and the ref is gone after it exits.
@@ -419,6 +419,22 @@ grep -q 'PATCH repos/x/y/git/refs/heads/super-board-lock/staging' "$GH_LOG" || f
 grep -q '^pr merge' "$GH_LOG" && fail "no merge after a rejected takeover"
 teardown
 
+# 9s — a holder commit that cannot be read falls back to stale-after (ADR-0007):
+#      no same-Host takeover without evidence, even for this Host's own gate.
+head_setup; echo ghost1 > "$LOCK_STATE/ref"
+RC=0; STUB_OID="$SHA" gate --expect-head "$SHA" --host ironman --stale-after 9999 >/dev/null 2>&1 || RC=$?
+[ "$RC" -eq 4 ] || fail "an unreadable holder must not be taken over, got $RC"
+[ "$(cat "$LOCK_STATE/ref")" = ghost1 ] || fail "an unreadable holder's lock must stay"
+grep -q 'PATCH' "$GH_LOG" && fail "no takeover PATCH for an unreadable holder"
+teardown
+
+# 9t — an inherited SCRATCH is never deleted by a gate that exits before making its own.
+setup; mkdir -p "$LOCK"; date +%s > "$LOCK/at"; mkdir "$TMP/keep"
+RC=0; SCRATCH="$TMP/keep" "$GATE" --config "$TMP/c.json" --pr 1 --lock-timeout 6 --stale-after 9999 >/dev/null 2>&1 || RC=$?
+[ "$RC" -eq 4 ] || fail "a contended lock should exit 4, got $RC"
+[ -d "$TMP/keep" ] || fail "cleanup must not delete the caller's \$SCRATCH"
+teardown
+
 # 9q — cleanup order: a gate that merged releases the GitHub merge lock and the
 #      Local merge lock before it removes the scratch worktree (a slow removal
 #      is where a killed gate used to strand its lock). It also keeps its log.
@@ -438,7 +454,7 @@ RC=0; STUB_OID="$SHA" gate --expect-head "$SHA" --host ironman >/dev/null 2>&1 |
 [ "$RC" -eq 0 ] || fail "the ordered gate should merge, got $RC"
 [ "$(sort -u "$GIT_ORDER_LOG" | tr '\n' ' ')" = "local=gone ref=gone " ] \
   || fail "both locks must be released before git worktree remove, got: $(cat "$GIT_ORDER_LOG" 2>/dev/null)"
-GLOG="$(GATE_DIR)/gate-1-${SHA:0:7}.log"
+GLOG="$(gate_dir)/gate-1-${SHA:0:7}.log"
 [ -f "$GLOG" ] || fail "every gate keeps inflight/gate-<pr>-<sha7>.log"
 grep -q '^\[merge-gate #1\] GitHub merge lock' "$GLOG" || fail "the gate log holds the lock lines, got: $(cat "$GLOG")"
 grep -q '^\[merge-gate #1\] merged' "$GLOG" || fail "the gate log holds the merge line, got: $(cat "$GLOG")"
@@ -449,9 +465,9 @@ teardown
 head_setup
 RC=0; STUB_OID="$SHA" gate >/dev/null 2>&1 || RC=$?
 [ "$RC" -eq 0 ] || fail "a gate without --expect-head should merge, got $RC"
-[ "$(ls "$(GATE_DIR)" | grep '^gate-' | tr '\n' ' ')" = "gate-1-${SHA:0:7}.log " ] \
-  || fail "only gate-1-<sha7>.log expected, got: $(ls "$(GATE_DIR)")"
-grep -q 'WARNING: no --expect-head' "$(GATE_DIR)/gate-1-${SHA:0:7}.log" || fail "lines from before the rename must be kept"
+[ "$(ls "$(gate_dir)" | grep '^gate-' | tr '\n' ' ')" = "gate-1-${SHA:0:7}.log " ] \
+  || fail "only gate-1-<sha7>.log expected, got: $(ls "$(gate_dir)")"
+grep -q 'WARNING: no --expect-head' "$(gate_dir)/gate-1-${SHA:0:7}.log" || fail "lines from before the rename must be kept"
 teardown
 
 # --host needs a GitHub repo to lock on.
