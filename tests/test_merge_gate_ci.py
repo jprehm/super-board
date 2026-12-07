@@ -226,7 +226,7 @@ class MergeGateCiTest(GateFixture):
     def test_a_failed_verify_keeps_the_full_log(self):
         result = self.gate([check('deploy-scripts', job=1)], dry_run=True, verify=['seq 1 50; false'])
         self.assertEqual(result.returncode, 2, result.stderr)
-        kept = os.path.join(self.repo, '.claude', 'super-board', 'inflight', f'gate-7-{self.sha[:7]}.log')
+        kept = os.path.join(self.repo, '.claude', 'super-board', 'inflight', f'gate-7-{self.sha[:7]}-verify.log')
         self.assertIn(f'full verify log kept at {kept}', result.stderr)
         with open(kept) as stream:
             self.assertEqual(stream.read().split(), [str(n) for n in range(1, 51)])

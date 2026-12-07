@@ -200,7 +200,7 @@ const REVIEW_MEMORY = [
   // Merge policy + migrations live in the gate (run.md → Merge protocol step 5).
   // Fork F10: multi-Host runs (host / hostMode from fork F9) add the GitHub merge lock.
   ...(input.hostMode === 'multi' && host
-    ? [`Multi-Host run: append --host ${host} to every super-board-merge-gate.sh call (GitHub merge lock; exit 4 = another Host is merging, leave the card in Review).`]
+    ? [`Multi-Host run: append --host ${host} to every super-board-merge-gate.sh call (GitHub merge lock; exit 4 = another Host is merging, leave the card in Review). Fork F18: run the gate with a Bash timeout of at least its lock timeout plus verify time, or in the background; copy any lock-leak: stdout line into the handoff comment and your report, whatever the exit.`]
     : []),
   `Merge only via super-board-merge-gate.sh. Exit 7 = merge_policy says a human merges (money/auth/schema/size): Blocked with the 🙋 template quoting its human-gate lines; To unblock = merge it yourself, or comment done to approve.`,
   `Exit 8 = 🙋 needs you (migration for a DB the robot may not touch, failed migrate, declared human step): Blocked with the 🙋 template, exact commands from its needs-you lines, label needs-you.`,

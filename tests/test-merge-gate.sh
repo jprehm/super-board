@@ -130,12 +130,30 @@ case "$*" in
     echo treesha; exit 0 ;;
   "api -X POST repos/x/y/git/commits --input -")
     [ "${STUB_REFS_FAIL:-0}" = 0 ] || { echo 'gh: Resource not accessible (HTTP 403)' >&2; exit 1; }
+    input=$(cat)
     n=$(ls "$LOCK_STATE" | grep -c '^commit-' || true); sha="lock$((n + 1))"
-    jq -c --arg sha "$sha" '{sha:$sha, message:.message}' > "$LOCK_STATE/commit-$sha"
+    printf '%s' "$input" | jq -c --arg sha "$sha" '{sha:$sha, message:.message, parents:(.parents // [])}' > "$LOCK_STATE/commit-$sha"
+    # Fork F18: another Host moves the ref between this gate's read and its takeover.
+    if [ "${STUB_MOVE_BEFORE_PATCH:-0}" = 1 ] && [ "$(printf '%s' "$input" | jq '.parents | length')" -gt 0 ] \
+       && [ ! -f "$LOCK_STATE/commit-moved1" ]; then
+      jq -n --arg m "super-board merge lock host=other at=x epoch=$(date +%s)" '{sha:"moved1", message:$m, parents:[]}' > "$LOCK_STATE/commit-moved1"
+      echo moved1 > "$LOCK_STATE/ref"
+    fi
     cat "$LOCK_STATE/commit-$sha"; exit 0 ;;
   "api -X POST repos/x/y/git/refs"*)
     if [ -f "$LOCK_STATE/ref" ]; then echo 'gh: Reference already exists (HTTP 422)' >&2; exit 1; fi
     sha=$(printf '%s\n' "$*" | sed -E 's/.*sha=([^ ]+).*/\1/'); echo "$sha" > "$LOCK_STATE/ref"
+    # Fork F18: the ref is created, but the response is lost.
+    [ "${STUB_REFS_POST_LIES:-0}" = 0 ] || { echo 'gh: HTTP 502: Bad Gateway' >&2; exit 1; }
+    jq -n --arg sha "$sha" '{object:{sha:$sha}}'; exit 0 ;;
+  "api -X PATCH repos/x/y/git/refs/heads/super-board-lock/staging"*)
+    # Fork F18: a non-forced update is accepted only as a fast-forward.
+    case "$*" in *"force=false"*) : ;; *) echo 'stub: PATCH must send force=false' >&2; exit 1 ;; esac
+    sha=$(printf '%s\n' "$*" | sed -E 's/.*sha=([^ ]+).*/\1/')
+    [ -f "$LOCK_STATE/ref" ] || { echo 'gh: Reference does not exist (HTTP 422)' >&2; exit 1; }
+    parent=$(jq -r '.parents[0] // empty' "$LOCK_STATE/commit-$sha" 2>/dev/null)
+    [ "$parent" = "$(cat "$LOCK_STATE/ref")" ] || { echo 'gh: Update is not a fast forward (HTTP 422)' >&2; exit 1; }
+    echo "$sha" > "$LOCK_STATE/ref"
     jq -n --arg sha "$sha" '{object:{sha:$sha}}'; exit 0 ;;
   "api $REF_PATH")
     [ -f "$LOCK_STATE/ref" ] || { echo 'gh: Not Found (HTTP 404)' >&2; exit 1; }
@@ -144,6 +162,9 @@ case "$*" in
     f="$LOCK_STATE/commit-${2##*/}"; [ -f "$f" ] || { echo 'gh: Not Found (HTTP 404)' >&2; exit 1; }
     cat "$f"; exit 0 ;;
   "api -X DELETE repos/x/y/git/refs/heads/super-board-lock/staging")
+    # Fork F18: the first STUB_DELETE_FAILS deletes fail.
+    d=$(cat "$LOCK_STATE/deletes" 2>/dev/null || echo 0); echo $(( d + 1 )) > "$LOCK_STATE/deletes"
+    [ "$d" -ge "${STUB_DELETE_FAILS:-0}" ] || { echo 'gh: HTTP 502: Bad Gateway' >&2; exit 1; }
     [ -f "$LOCK_STATE/ref" ] || { echo 'gh: Reference does not exist (HTTP 422)' >&2; exit 1; }
     rm -f "$LOCK_STATE/ref"; exit 0 ;;
 esac
@@ -215,12 +236,12 @@ teardown
 
 # ── GitHub merge lock (fork F10, 9c-9g). With --host the gate also holds
 #    refs/heads/super-board-lock/<base>, created through the refs API.
-lock_msg() {  # $1 = age in seconds
+lock_msg() {  # $1 = age in seconds, $2 = holding Host (default other)
   local e=$(( $(date +%s) - $1 ))
-  printf 'super-board merge lock host=other at=2026-01-01T00:00:00Z epoch=%s' "$e"
+  printf 'super-board merge lock host=%s at=2026-01-01T00:00:00Z epoch=%s' "${2:-other}" "$e"
 }
-hold_lock() {  # $1 = age in seconds
-  jq -n --arg m "$(lock_msg "$1")" '{sha:"held1", message:$m}' > "$LOCK_STATE/commit-held1"
+hold_lock() {  # $1 = age in seconds, $2 = holding Host (default other)
+  jq -n --arg m "$(lock_msg "$1" "${2:-}")" '{sha:"held1", message:$m, parents:[]}' > "$LOCK_STATE/commit-held1"
   echo held1 > "$LOCK_STATE/ref"
 }
 line_of() { grep -n -- "$1" "$GH_LOG" | head -1 | cut -d: -f1; }
@@ -246,6 +267,9 @@ grep -q '^pr merge' "$GH_LOG" && fail "no merge may happen while another Host ho
 grep -q 'POST repos/x/y/git/refs' "$GH_LOG" && fail "a held lock is polled with GETs, never a rejected create"
 [ "$(grep -c 'git/commits/held1' "$GH_LOG")" -eq 1 ] || fail "the holder's commit is read once per distinct sha"
 [ ! -d "$LOCK" ] || fail "the local lock must be released after a GitHub lock timeout"
+grep -q 'PATCH' "$GH_LOG" && fail "another Host's fresh lock must not be taken over before stale-after"
+grep -q 'could not take the GitHub merge lock' "$TMP/.claude/super-board/inflight/gate-1-${SHA:0:7}.log" \
+  || fail "a gate that exits 4 must still leave its gate log (fork F18)"
 teardown
 
 # 9e — a lock older than the stale limit is taken over and the merge proceeds.
@@ -253,6 +277,11 @@ head_setup; hold_lock 99999
 RC=0; OUT=$(STUB_OID="$SHA" gate --expect-head "$SHA" --host ironman --stale-after 60 2>&1) || RC=$?
 [ "$RC" -eq 0 ] || fail "a stale GitHub lock should be taken over and merged, got $RC: $OUT"
 echo "$OUT" | grep -q 'taking over' || fail "a takeover should be reported, got: $OUT"
+# Fork F18 (ADR-0007): a takeover is a compare-and-swap PATCH, never delete-then-create.
+P=$(line_of 'PATCH repos/x/y/git/refs/heads/super-board-lock/staging'); M=$(line_of '^pr merge')
+[ -n "$P" ] && [ "$P" -lt "$M" ] || fail "a stale takeover must PATCH the ref before the merge, got: $(cat "$GH_LOG")"
+D=$(line_of 'DELETE repos/x/y/git/refs'); [ "$D" -gt "$M" ] || fail "a takeover must not DELETE the old lock, got: $(cat "$GH_LOG")"
+grep -qF '"parents":["held1"]' "$LOCK_STATE"/commit-lock* || fail "the takeover commit's parent must be the old lock"
 grep -q '^pr merge' "$GH_LOG" || fail "the merge must proceed after a takeover"
 [ ! -f "$LOCK_STATE/ref" ] || fail "the taken-over lock ref must be deleted after the merge"
 teardown
@@ -328,6 +357,101 @@ RC=0; STUB_REFS_FAIL=1 STUB_OID="$SHA" gate --expect-head "$SHA" --host ironman 
 [ "$RC" -eq 79 ] || fail "repeated lock write failures should halt with 79, got $RC"
 [ -f "$TMP/halt.json" ] || fail "the halt must be recorded"
 grep -q '^pr merge' "$GH_LOG" && fail "no merge after a lock halt"
+teardown
+
+# ── Fork F18 (ai-core#71, ADR-0007): the GitHub merge lock is never left behind.
+GATE_DIR() { echo "$TMP/.claude/super-board/inflight"; }
+
+# 9l — POST git/refs creates the ref but gh exits 1: the gate reads the ref back,
+#      holds the lock, merges, and the ref is gone after it exits.
+head_setup
+RC=0; OUT=$(STUB_REFS_POST_LIES=1 STUB_OID="$SHA" gate --expect-head "$SHA" --host ironman 2>&1) || RC=$?
+[ "$RC" -eq 0 ] || fail "a created-but-failed POST should still take the lock and merge, got $RC: $OUT"
+grep -q '^pr merge' "$GH_LOG" || fail "the merge must proceed after a lost POST response"
+[ ! -f "$LOCK_STATE/ref" ] || fail "the lock ref must be gone after the gate exits, got $(cat "$LOCK_STATE/ref")"
+teardown
+
+# 9m — a leftover lock tagged with this Host is taken over at once (the gate holds
+#      the Local merge lock, so its holder is gone); host=ironman2 is another Host.
+head_setup; hold_lock 30 ironman
+RC=0; OUT=$(STUB_OID="$SHA" gate --expect-head "$SHA" --host ironman --stale-after 9999 2>&1) || RC=$?
+[ "$RC" -eq 0 ] || fail "a fresh lock of this Host should be taken over at once, got $RC: $OUT"
+grep -q 'PATCH repos/x/y/git/refs/heads/super-board-lock/staging' "$GH_LOG" || fail "a same-Host takeover must PATCH, got: $(cat "$GH_LOG")"
+[ ! -f "$LOCK_STATE/ref" ] || fail "the taken-over lock must be gone after the merge"
+teardown
+head_setup; hold_lock 30 ironman2
+RC=0; STUB_OID="$SHA" gate --expect-head "$SHA" --host ironman --stale-after 9999 >/dev/null 2>&1 || RC=$?
+[ "$RC" -eq 4 ] || fail "host=ironman2 is another Host; its fresh lock must not be taken over, got $RC"
+[ "$(cat "$LOCK_STATE/ref")" = held1 ] || fail "another Host's lock must stay"
+teardown
+
+# 9n — the first DELETE fails: the gate retries and the ref is gone, no lock-leak.
+head_setup
+RC=0; OUT=$(STUB_DELETE_FAILS=1 STUB_OID="$SHA" gate --expect-head "$SHA" --host ironman 2>/dev/null) || RC=$?
+[ "$RC" -eq 0 ] || fail "a merge with one failed DELETE should exit 0, got $RC"
+[ ! -f "$LOCK_STATE/ref" ] || fail "the release must retry a failed DELETE"
+echo "$OUT" | grep -q 'lock-leak' && fail "a retried release must not report a leak, got: $OUT"
+teardown
+
+# 9o — every DELETE fails: the gate's exit code stands (0 merged, 2 verify failed),
+#      and stdout has exactly one lock-leak line naming the ref, the sha and the Host.
+head_setup
+RC=0; OUT=$(STUB_DELETE_FAILS=99 STUB_OID="$SHA" gate --expect-head "$SHA" --host ironman 2>/dev/null) || RC=$?
+[ "$RC" -eq 0 ] || fail "a merged gate that leaks its lock still exits 0, got $RC"
+[ "$(echo "$OUT" | grep -c '^lock-leak:')" -eq 1 ] || fail "exactly one lock-leak line expected, got: $OUT"
+echo "$OUT" | grep -qx 'lock-leak: super-board-lock/staging lock1 host=ironman' || fail "lock-leak line format, got: $OUT"
+[ "$(cat "$LOCK_STATE/deletes")" -eq 3 ] || fail "the release tries the DELETE 3 times, got $(cat "$LOCK_STATE/deletes")"
+teardown
+head_setup
+jq '.verify_commands = ["git rev-parse --verify nonexistent-ref"]' "$TMP/c.json" > "$TMP/f.json" && mv "$TMP/f.json" "$TMP/c.json"
+RC=0; OUT=$(STUB_DELETE_FAILS=99 STUB_OID="$SHA" gate --expect-head "$SHA" --host ironman 2>/dev/null) || RC=$?
+[ "$RC" -eq 2 ] || fail "a leaked release must not change a verify failure's exit 2, got $RC"
+[ "$(echo "$OUT" | grep -c '^lock-leak:')" -eq 1 ] || fail "a failed gate reports its leak too, got: $OUT"
+teardown
+
+# 9p — the ref moves to another Host's lock between the gate's read and its
+#      takeover: the PATCH is rejected and the other Host's lock stays.
+head_setup; hold_lock 99999
+RC=0; STUB_MOVE_BEFORE_PATCH=1 STUB_OID="$SHA" gate --expect-head "$SHA" --host ironman --stale-after 60 >/dev/null 2>&1 || RC=$?
+grep -q 'PATCH repos/x/y/git/refs/heads/super-board-lock/staging' "$GH_LOG" || fail "the takeover must have been tried"
+[ "$(cat "$LOCK_STATE/ref" 2>/dev/null)" = moved1 ] || fail "a rejected takeover must leave the other Host's lock, got $(cat "$LOCK_STATE/ref" 2>/dev/null)"
+[ "$RC" -eq 4 ] || fail "after a rejected takeover the gate waits on the new lock and exits 4, got $RC"
+grep -q '^pr merge' "$GH_LOG" && fail "no merge after a rejected takeover"
+teardown
+
+# 9q — cleanup order: a gate that merged releases the GitHub merge lock and the
+#      Local merge lock before it removes the scratch worktree (a slow removal
+#      is where a killed gate used to strand its lock). It also keeps its log.
+REAL_GIT=$(command -v git)
+head_setup
+export REAL_GIT GIT_ORDER_LOG="$TMP/git-order.log" LOCK
+cat > "$TMP/bin/git" <<'SH'
+#!/usr/bin/env bash
+case "$*" in *"worktree remove"*)
+  { [ -f "$LOCK_STATE/ref" ] && echo ref=held || echo ref=gone
+    [ -d "$LOCK" ] && echo local=held || echo local=gone; } >> "$GIT_ORDER_LOG" ;;
+esac
+exec "$REAL_GIT" "$@"
+SH
+chmod +x "$TMP/bin/git"
+RC=0; STUB_OID="$SHA" gate --expect-head "$SHA" --host ironman >/dev/null 2>&1 || RC=$?
+[ "$RC" -eq 0 ] || fail "the ordered gate should merge, got $RC"
+[ "$(sort -u "$GIT_ORDER_LOG" | tr '\n' ' ')" = "local=gone ref=gone " ] \
+  || fail "both locks must be released before git worktree remove, got: $(cat "$GIT_ORDER_LOG" 2>/dev/null)"
+GLOG="$(GATE_DIR)/gate-1-${SHA:0:7}.log"
+[ -f "$GLOG" ] || fail "every gate keeps inflight/gate-<pr>-<sha7>.log"
+grep -q '^\[merge-gate #1\] GitHub merge lock' "$GLOG" || fail "the gate log holds the lock lines, got: $(cat "$GLOG")"
+grep -q '^\[merge-gate #1\] merged' "$GLOG" || fail "the gate log holds the merge line, got: $(cat "$GLOG")"
+unset GIT_ORDER_LOG
+teardown
+
+# 9r — without --expect-head the gate log is named from the head it reads.
+head_setup
+RC=0; STUB_OID="$SHA" gate >/dev/null 2>&1 || RC=$?
+[ "$RC" -eq 0 ] || fail "a gate without --expect-head should merge, got $RC"
+[ "$(ls "$(GATE_DIR)" | grep '^gate-' | tr '\n' ' ')" = "gate-1-${SHA:0:7}.log " ] \
+  || fail "only gate-1-<sha7>.log expected, got: $(ls "$(GATE_DIR)")"
+grep -q 'WARNING: no --expect-head' "$(GATE_DIR)/gate-1-${SHA:0:7}.log" || fail "lines from before the rename must be kept"
 teardown
 
 # --host needs a GitHub repo to lock on.
