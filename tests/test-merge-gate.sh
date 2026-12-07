@@ -855,6 +855,14 @@ RC=0; OUT=$(FAIL_TEXT="NOTOK tests/Browser/BetaTest.php" STUB_OID="$SHA" gate --
 echo "$OUT" | grep -q '^flaky: tests/Browser/BetaTest.php passed on rerun' || fail "custom flaky line, got: $OUT"
 teardown
 
+# 34b — a custom parse with no rerun stays strict (the default line suits Pest only).
+flaky_setup
+jq '.merge_gate = {flaky_rerun: {parse: "^NOTOK (\\S+)$"}}' "$TMP/c.json" > "$TMP/f.json" && mv "$TMP/f.json" "$TMP/c.json"
+RC=0; FAIL_TEXT="NOTOK tests/Browser/BetaTest.php" STUB_OID="$SHA" gate --expect-head "$SHA" >/dev/null 2>"$TMP/err" || RC=$?
+no_merge_exit2 "$RC" "a custom parse without rerun"
+[ "$(runs)" -eq 1 ] || fail "a custom parse without rerun must not rerun"
+teardown
+
 # 35 — flaky-tests.jsonl survives the 14-day prune of gate-*.log.
 flaky_setup
 touch -t 202001010000 "$TMP/$INFLIGHT_REL/flaky-tests.jsonl" "$TMP/$INFLIGHT_REL/gate-9-abcdef0.log"

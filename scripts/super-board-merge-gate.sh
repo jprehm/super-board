@@ -221,14 +221,15 @@ FLAKY_ON=$(echo "$CONFIG_JSON" | jq -r '[.merge_gate | objects | .flaky_rerun][0
 FLAKY_CFG=$(echo "$CONFIG_JSON" | jq -c '[.merge_gate | objects | .flaky_rerun | objects][0] // {}')
 FLAKY_MATCH=$(echo "$FLAKY_CFG" | jq -r '.match // "browser"')
 FLAKY_PARSE=$(echo "$FLAKY_CFG" | jq -r '.parse // ""')
-FLAKY_RERUN=$(echo "$FLAKY_CFG" | jq -r '.rerun // "{cmd} {files}"')
+# A custom parse with no rerun stays strict: the default line may suit only Pest.
+FLAKY_RERUN=$(echo "$FLAKY_CFG" | jq -r 'if (.parse // "") != "" and (.rerun // "") == "" then "" else .rerun // "{cmd} {files}" end')
 FLAKY_MAX=$(echo "$FLAKY_CFG" | jq -r '.max_files // 2')
 if [ "$FLAKY_ON" = true ]; then
   [[ "$FLAKY_MAX" =~ ^[1-9][0-9]*$ ]] || { echo "merge_gate.flaky_rerun.max_files must be a positive whole number, got: $FLAKY_MAX" >&2; exit 64; }
   for re in "$FLAKY_MATCH" ${FLAKY_PARSE:+"$FLAKY_PARSE"}; do
     jq -n --arg re "$re" '"" | test($re)' >/dev/null 2>&1 || { echo "merge_gate.flaky_rerun: not a valid regex: $re" >&2; exit 64; }
   done
-  case "$FLAKY_RERUN" in *"{files}"*) : ;; *) echo "merge_gate.flaky_rerun.rerun must contain {files}, got: $FLAKY_RERUN" >&2; exit 64 ;; esac
+  case "$FLAKY_RERUN" in ""|*"{files}"*) : ;; *) echo "merge_gate.flaky_rerun.rerun must contain {files}, got: $FLAKY_RERUN" >&2; exit 64 ;; esac
 fi
 BASE=$(echo "$CONFIG_JSON" | jq -r '.base_branch // "main"')
 REPO=$(echo "$CONFIG_JSON" | jq -r '.repo.remote // ""' | sed -E 's#^https?://github\.com/##; s#\.git$##')
@@ -590,7 +591,9 @@ fi
 # tests/Browser/Foo/BarTest.php. Set = a regex whose first capture group is the
 # test file path as the runner takes it; a runner whose output does not match
 # names no file, so it stays strict. Rerun: the command line, `{cmd}` = the
-# failed command, `{files}` = the failed files, space-separated.
+# failed command, `{files}` = the failed files, space-separated. Default
+# "{cmd} {files}" with the Pest parse only: a custom parse with no rerun stays
+# strict, so a non-Pest runner opts in by setting both.
 FLAKY_USED=0
 FLAKY_LINES=(); FLAKY_RECORDS=()
 flaky_files() {  # $1 = log; prints one parsed test file per line, deduped; 1 = unreadable
@@ -612,6 +615,7 @@ flaky_rerun() {  # $1 = failed command; 0 = every failed file passed on its reru
   [ "$FLAKY_ON" = true ] && [ "$FLAKY_USED" -eq 0 ] || return 1
   jq -en --arg c "$cmd" --arg re "$FLAKY_MATCH" '$c | test($re; "i")' >/dev/null || return 1
   FLAKY_USED=1
+  [ -n "$FLAKY_RERUN" ] || { say "flaky rerun: merge_gate.flaky_rerun sets parse but no rerun; no rerun"; return 1; }
   # Every guard fails closed: this function runs with set -e off (it is called in a
   # `&&` list), so each step that can fail is checked by hand.
   list=$(flaky_files "$SCRATCH/.verify.log") || { say "flaky rerun: the output could not be read; no rerun"; return 1; }

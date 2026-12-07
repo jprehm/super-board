@@ -198,10 +198,11 @@
   // .claude/super-board/inflight/flaky-tests.jsonl (never pruned).
   //   parse — unset: Pest (`FAILED  Tests\Browser\FooTest > ...` →
   //           tests/Browser/FooTest.php). Set: a regex whose first capture group
-  //           is the test file path as the runner takes it. A non-Pest runner
-  //           whose output names no file stays strict until this is set.
+  //           is the test file path as the runner takes it.
   //   rerun — the rerun command line; `{cmd}` = the failed command, `{files}` =
-  //           the failed files, space-separated. Default "{cmd} {files}".
+  //           the failed files, space-separated. Default "{cmd} {files}", with
+  //           the Pest parse only. A non-Pest runner stays strict until it sets
+  //           both parse and rerun.
   "merge_gate": { "lock_timeout_s": 3600,
                   "flaky_rerun": { "match": "browser", "max_files": 2 } },
 
