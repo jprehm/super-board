@@ -239,7 +239,7 @@ When invoked by super-board (env `SUPER_BOARD_RUN=1` set by the runner, or invoc
 ### Lifecycle (Builder, first pass)
 Follow spec `.claude/skills/super-board/references/run.md` → Builder (first pass). Summary:
 1. Worktree off `config.base_branch`.
-2. Branch `issue-<N>-<slug>` from `config.base_branch`.
+2. Branch `issue-<N>-<slug>` from `config.base_branch`, then run.md → Worktree setup.
 3. Docs check (section below) — if the ticket touches a third-party surface, an upgrade, or auth/billing, read the current official docs first.
 3b. Runs a tool over code whose rule config enables a **Semantic rewrite** rule? Follow "Tool run (Semantic rewrite)" below.
 4. Implement smallest safe change covering ACs — aim for 80% of the Size cap; crossing it, slice the card (section below).

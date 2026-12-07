@@ -96,6 +96,17 @@ expect allow guard-worktree-path.py "$(bash_cmd 'git worktree add .claude/worktr
 expect allow guard-worktree-path.py "$(bash_cmd "cd $REPO && git worktree add .claude/worktrees/y" "/")" "cd then allowed dir"
 expect allow guard-worktree-path.py "$(bash_cmd 'git worktree list' "$REPO")"                          "list is not add"
 expect allow guard-worktree-path.py "$(bash_cmd 'echo "git worktree add ../x"' "$REPO")"               "quoted text is not a command"
+# A symlinked vendor/node_modules in a board worktree makes PHP load the main checkout's code.
+WT="$REPO/.claude/worktrees/issue-1-build"
+expect deny  guard-worktree-path.py "$(bash_cmd "ln -s $REPO/vendor vendor" "$WT")"                     "vendor linked into a worktree"
+expect deny  guard-worktree-path.py "$(bash_cmd 'ln -sfn ../../../node_modules node_modules' "$WT")"    "relative node_modules, combined flags"
+expect deny  guard-worktree-path.py "$(bash_cmd 'ln -s $M/vendor vendor' "$WT")"                        "unknown variable in the source"
+expect deny  guard-worktree-path.py "$(bash_cmd 'cd .claude/worktrees/x && ln -s ../../../vendor' "$REPO")" "cd into a worktree, one operand"
+expect deny  guard-worktree-path.py "$(bash_cmd "ln --symbolic -t .claude/worktrees/x $REPO/vendor" "$REPO")" "--symbolic with -t"
+expect allow guard-worktree-path.py "$(bash_cmd 'ln -s ../shared/vendor vendor' "$REPO")"               "main checkout is not a board worktree"
+expect allow guard-worktree-path.py "$(bash_cmd "ln $REPO/vendor/a b" "$WT")"                           "hard link is not a symlink"
+expect allow guard-worktree-path.py "$(bash_cmd 'ln -s ../README.md doc' "$WT")"                        "other symlinks allowed"
+expect allow guard-worktree-path.py "$(bash_cmd 'echo "ln -s x/vendor vendor"' "$WT")"                  "quoted ln is not a command"
 rm -rf "$REPO"
 
 # ---- guard-protected-push (opt-in) -------------------------------------------

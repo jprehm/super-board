@@ -141,6 +141,19 @@ There is **exactly one branch per issue** and **exactly one PR per issue**. All 
 - Reviewer is the **only lane that merges**. On approval: squash-merges PR into `base_branch`, deletes the branch.
 - If `config.merge_policy` says a human merges (`default: "human"`, or a money / auth / schema / size hit), the merge gate exits 7 and the Reviewer parks the card in Blocked for a human click instead.
 
+## Worktree setup
+
+Every lane step that creates or checks out a worktree ends with this. When `config.worktree_setup`
+is set, run it from the worktree root, in the foreground, before any test, build or screenshot.
+Run it again after pulling new commits into the worktree. A non-zero exit is a lane failure:
+report it, don't work around it.
+
+- NEVER symlink a dependency folder (`vendor`, `node_modules`) from the main checkout into a
+  worktree to skip an install. PHP resolves the link, so Composer's autoloader loads app code from
+  the main checkout and the worktree's tests run the base branch, not the card. `guard-worktree-path`
+  denies it.
+- With no `worktree_setup`, install the project's dependencies in the worktree as its docs say.
+
 ## PR description template
 
 Format: `writing-standard.md` § 2. Title = the commit subject format
@@ -307,7 +320,7 @@ column), never built unchecked. `qa` cards are not pre-flighted: nothing is buil
 
 0. Legacy backend only: run the Builder pre-flight above in a sub-agent. Anything but `proceed`
    (or a conflict-note `sequence`) → do what its row says, release the claim, exit.
-1. Create worktree `.claude/worktrees/issue-<N>-build/` off `config.base_branch`.
+1. Create worktree `.claude/worktrees/issue-<N>-build/` off `config.base_branch`. Run [Worktree setup](#worktree-setup) after step 2.
 2. Create branch `issue-<N>-<slug>` from `config.base_branch` — unless one already exists
    (the card came back from Building after a stopped run): then check it out, keep its
    commits and open PR, and continue from where it stopped.
@@ -353,7 +366,8 @@ column), never built unchecked. `qa` cards are not pre-flighted: nothing is buil
 
 ### Tester (first pass — repo-backed)
 
-1. Pull latest of base; checkout `issue-<N>-<slug>` into worktree `.claude/worktrees/issue-<N>-qa/`.
+1. Pull latest of base; checkout `issue-<N>-<slug>` into worktree `.claude/worktrees/issue-<N>-qa/`,
+   then run [Worktree setup](#worktree-setup).
    A `qa` card has no branch yet: move it Ready → QA, then create the branch from the base.
 2. `target.url` set → health-check it first. Unhealthy → Block.
 3. Read issue + PR + Builder's handoff comment.
@@ -401,7 +415,7 @@ If a screenshot file is >5MB, downscale to ≤1920px wide before committing; Git
 
 ### Reviewer
 
-1. Worktree `.claude/worktrees/issue-<N>-review/` from current state of `issue-<N>-<slug>`.
+1. Worktree `.claude/worktrees/issue-<N>-review/` from current state of `issue-<N>-<slug>`, then run [Worktree setup](#worktree-setup).
 2. **Gate 1** — scan PR threads and their replies. [PR author notes](pr-author-notes.md)
    alone are explanations, not findings. Human questions or change requests in those
    threads still follow the normal review/blocking flow; the marker exempts no replies.
