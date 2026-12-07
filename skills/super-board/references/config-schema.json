@@ -187,7 +187,24 @@
   // gate run: the holder runs every verify_commands entry inside the lock, and a
   // Browser suite alone can take 30 minutes. A lock is presumed abandoned at 3x
   // this value, never before 3600s. `--lock-timeout` on the gate overrides it.
-  "merge_gate": { "lock_timeout_s": 3600 },
+  //
+  // Flaky Browser rerun (fork F17). On by default; `"flaky_rerun": false` turns
+  // it off. When a verify command whose text matches `match` (regex,
+  // case-insensitive, default "browser") fails, the gate reruns only its failed
+  // test files once, inside the lock, before exit 2. No rerun when more than
+  // `max_files` (default 2) failed, a failed file is in the PR's diff, or no
+  // tracked test file can be read from the output. A pass merges, prints
+  // `flaky: <test> passed on rerun (first-run log: <path>)` and appends a line to
+  // .claude/super-board/inflight/flaky-tests.jsonl (never pruned).
+  //   parse — unset: Pest (`FAILED  Tests\Browser\FooTest > ...` →
+  //           tests/Browser/FooTest.php). Set: a regex whose first capture group
+  //           is the test file path as the runner takes it.
+  //   rerun — the rerun command line; `{cmd}` = the failed command, `{files}` =
+  //           the failed files, space-separated. Default "{cmd} {files}", with
+  //           the Pest parse only. A non-Pest runner stays strict until it sets
+  //           both parse and rerun.
+  "merge_gate": { "lock_timeout_s": 3600,
+                  "flaky_rerun": { "match": "browser", "max_files": 2 } },
 
   // Database migrations at merge time (v2.6.0). A PR touching `globs` is a
   // migration PR. Inside the merge lock, after verify_commands pass, the gate

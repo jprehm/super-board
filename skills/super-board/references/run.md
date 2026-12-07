@@ -503,7 +503,9 @@ on the base branch**.
     77 → card-halt (fork F12): a lane read for this card failed, nothing merged. Leave the card
           in its column, make no more GitHub calls for it, report `failed` with detail
           `card-halt: …`; it waits for `super-board-github-read.py --resume --card <N>`
-     0 → merged; continue to step 4
+     0 → merged; continue to step 4. Copy every `flaky: <test> passed on rerun (first-run
+          log: <path>)` stdout line (fork F17: a failed Browser test passed its one rerun)
+          into the PR's handoff comment
      2 → the branch no longer builds against the base → **rebase pass** (see below)
      3 → GitHub refused after a green verify (branch protection, required check)
           → Blocked with the §4 template; this one really is a human's

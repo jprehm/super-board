@@ -371,6 +371,9 @@ two complete builds. In order, no shortcuts:
    append `--host <name>` to the gate (fork F10: GitHub merge lock across Hosts). Exit 6 = the head moved after review → your evidence is void;
    leave the card in **Review** with a `[reviewer]` comment naming both shas.
    The gate owns the merge decision (config `merge_policy`, `migrations`):
+   - **Exit 0 — merged.** Copy each `flaky: <test> passed on rerun (first-run log: <path>)`
+     stdout line into the PR's handoff comment (fork F17: a failed Browser test passed its one
+     rerun; the gate writes no GitHub comment itself). A rerun that failed is still exit 2.
    - **Exit 9 — verification-readiness.** Halt the run; preserve card, approval, claims, and worktree. Configure `verify_commands` with the owning project's real checks and restart explicitly. No bounce to Build, rebase retry, approval request, or bare merge.
    - **Exit 77 — card-halt** (fork F12). A lane read for this card failed, so its evidence is
      incomplete; nothing merged. Leave the card in its column, make no more GitHub calls for it,
