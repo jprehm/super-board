@@ -199,8 +199,10 @@
   //   parse — unset: Pest (`FAILED  Tests\Browser\FooTest > ...` →
   //           tests/Browser/FooTest.php). Set: a regex whose first capture group
   //           is the test file path as the runner takes it.
-  //   rerun — the rerun command line; `{cmd}` = the failed command, `{files}` =
-  //           the failed files, space-separated. Default "{cmd} {files}", with
+  //   rerun — the rerun command line; `{cmd}` = the failed command. `{file}` =
+  //           one failed file, run once per file, every run must pass. `{files}`
+  //           = all failed files, space-separated, in one run. Default
+  //           "{cmd} {file}" (Pest's --parallel runner takes one path), with
   //           the Pest parse only. A non-Pest runner stays strict until it sets
   //           both parse and rerun.
   "merge_gate": { "lock_timeout_s": 3600,

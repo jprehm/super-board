@@ -706,6 +706,8 @@ teardown
 #    FAIL_TESTS  — classes the first (no-argument) run reports FAILED
 #    FAIL_TEXT   — printed instead of Pest output when set (an unparseable failure)
 #    RERUN_RC    — exit code of a run that is given test files
+#    MAX_PATHS   — when set, more test paths than this exit 1 "Too many
+#                  arguments" before running, as paratest (`--parallel`) does
 flaky_setup() {
   head_setup
   git -C "$TMP" checkout -q staging
@@ -724,6 +726,7 @@ flaky_setup() {
   cat > "$TMP/bin/browser.sh" <<'SH'
 #!/usr/bin/env bash
 echo "${*:-<all>}" >> "$BROWSER_LOG"
+if [ -n "${MAX_PATHS:-}" ] && [ $# -gt "$MAX_PATHS" ]; then echo "Too many arguments, expected arguments \"command\" \"path\"."; exit 1; fi
 if [ $# -gt 0 ]; then
   [ "${RERUN_RC:-0}" -eq 0 ] && { echo "  Tests:    $# passed"; exit 0; }
   for f in "$@"; do c=$(basename "$f" .php); printf '  \033[41;1m FAILED \033[0m Tests\\Browser\\%s > it still fails\n' "$c"; done
@@ -799,9 +802,33 @@ flaky_setup
 jq '.merge_gate = {flaky_rerun: {max_files: 3}}' "$TMP/c.json" > "$TMP/f.json" && mv "$TMP/f.json" "$TMP/c.json"
 RC=0; FAIL_TESTS="AlphaTest BetaTest GammaTest" STUB_OID="$SHA" gate --expect-head "$SHA" >/dev/null 2>"$TMP/err" || RC=$?
 [ "$RC" -eq 0 ] || fail "max_files 3 should rerun three files, got $RC: $(cat "$TMP/err")"
-[ "$(sed -n 2p "$BROWSER_LOG")" = "tests/Browser/AlphaTest.php tests/Browser/BetaTest.php tests/Browser/GammaTest.php" ] \
-  || fail "all three files rerun in one call, got: $(cat "$BROWSER_LOG")"
+[ "$(sed -n '2,$p' "$BROWSER_LOG" | tr '\n' ' ')" = "tests/Browser/AlphaTest.php tests/Browser/BetaTest.php tests/Browser/GammaTest.php " ] \
+  || fail "each of the three files reruns in its own call, got: $(cat "$BROWSER_LOG")"
+[ "$(runs)" -eq 4 ] || fail "one first run and three single-file reruns, got: $(cat "$BROWSER_LOG")"
 [ "$(wc -l < "$TMP/$INFLIGHT_REL/flaky-tests.jsonl" | tr -d ' ')" -eq 3 ] || fail "one record per Flaky pass"
+teardown
+
+# 28b — two failed files under a runner that takes one path (paratest behind
+#       `--parallel`, keystone-api 2026-12-07: "Too many arguments" before any
+#       test ran): the default reruns each file in its own call, and merges.
+flaky_setup
+RC=0; OUT=$(MAX_PATHS=1 FAIL_TESTS="AlphaTest BetaTest" STUB_OID="$SHA" gate --expect-head "$SHA" 2>"$TMP/err") || RC=$?
+[ "$RC" -eq 0 ] || fail "two flaky files under a one-path runner should merge, got $RC: $(cat "$TMP/err")"
+[ "$(runs)" -eq 3 ] || fail "one first run and one rerun per file, got: $(cat "$BROWSER_LOG")"
+[ "$(echo "$OUT" | grep -c '^flaky: ')" -eq 2 ] || fail "one flaky: line per file, got: $OUT"
+teardown
+
+# 28c — per-file reruns: one file that fails again fails the gate.
+flaky_setup
+cat > "$TMP/bin/browser.sh.wrap" <<'SH'
+#!/usr/bin/env bash
+case "$*" in *BetaTest*) export RERUN_RC=1 ;; esac
+exec "$(dirname "$0")/browser.sh.real" "$@"
+SH
+mv "$TMP/bin/browser.sh" "$TMP/bin/browser.sh.real"; mv "$TMP/bin/browser.sh.wrap" "$TMP/bin/browser.sh"; chmod +x "$TMP/bin/browser.sh"
+RC=0; OUT=$(FAIL_TESTS="AlphaTest BetaTest" STUB_OID="$SHA" gate --expect-head "$SHA" 2>"$TMP/err") || RC=$?
+no_merge_exit2 "$RC" "one of two files failing again"
+echo "$OUT" | grep -q '^flaky:' && fail "no flaky: line when any rerun fails"
 teardown
 
 # 29 — output that names no test file (or a file the tree does not track): exit 2, no rerun.
