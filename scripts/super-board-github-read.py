@@ -15,7 +15,9 @@ unresolvable PR/issue number, gh's refusal to print escape codes, `--slurp` with
 `--jq`, and literal {owner}/{repo} inside a GraphQL query string. Auth,
 permission, rate-limit and timeout failures still halt; STRICT halts on all of
 them. A `pr diff` read allows escape sequences, and a metadata read pages a file
-list over 100 from REST.
+list over 100 from REST. A `pr diff` GitHub refuses as too big (HTTP 406) is built from
+local git instead (the PR head against its merge base with the base branch) and validated
+the same way; any other diff failure behaves as before (keystone #1524).
 
 Fork F12 (keystone #808): a lane passes `--card <N>` on its reads and checks. A read that
 fails for a lane-only cause (timeouts, server errors, a bad query, incomplete
@@ -40,6 +42,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import subprocess
 import sys
 import time
@@ -478,6 +481,58 @@ def validate(text, kind, meta=None):
     return value
 
 
+TOO_BIG = re.compile(r'HTTP 406')
+
+
+def git(*args):
+    """stdout of a git command run in the checkout; ValueError carries git's own complaint."""
+    try:
+        result = subprocess.run(['git', *args], capture_output=True, stdin=subprocess.DEVNULL, timeout=300, cwd=repo_path(),
+                                env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'})
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError(f'git {args[0]} could not run: {error}')
+    if result.returncode:
+        raise ValueError(f'git {args[0]} failed: {result.stderr.decode("utf-8", "replace").strip()[:300]}')
+    return result.stdout.decode('utf-8', 'replace')
+
+
+def remote_for(repo):
+    """The local remote that fetches owner/name, else its GitHub URL; origin when no --repo."""
+    if repo == '{owner}/{repo}':
+        return 'origin'
+    for line in git('remote', '-v').splitlines():
+        name, url, use = (line.split() + ['', '', ''])[:3]
+        if use == '(fetch)' and re.search(r'[/:]' + re.escape(repo) + r'(?:\.git)?/?$', url, re.I):
+            return name
+    return f'https://github.com/{repo}.git'
+
+
+def local_pr_diff(args, recovering=False, card=None):
+    """The diff `gh pr diff` would print, built from local git: GitHub refuses (HTTP 406) a diff
+    too big for its endpoint. Same as GitHub's: the PR head against its merge base with the base
+    branch. A head that moved since GitHub named it fails, never a diff of another head."""
+    target = re.fullmatch(r'#?([1-9][0-9]*)|https://[^/]+/([^/]+/[^/]+)/pull/([1-9][0-9]*)/?', args[2] if len(args) > 2 else '')
+    require(target is not None, 'pr diff needs a PR number for the local fallback')
+    number = target[1] or target[3]
+    repo = repo_flag(args)
+    if repo == '{owner}/{repo}' and target[2]:
+        repo = target[2]
+    view = ['pr', 'view', number, '--json', 'baseRefName,headRefOid'] + (['--repo', repo] if repo != '{owner}/{repo}' else [])
+    _, pr = read(view, 'object', recovering=recovering, card=card)
+    base, head = pr['baseRefName'], pr['headRefOid']
+    require(isinstance(base, str) and re.fullmatch(r'[0-9a-f]{40}', str(head)) is not None, 'PR base or head missing')
+    refs = f'refs/super-board/diff/{number}/{os.getpid()}-{secrets.token_hex(4)}'
+    try:
+        git('fetch', '--no-tags', '--quiet', remote_for(repo),
+            f'+refs/heads/{base}:{refs}/base', f'+refs/pull/{number}/head:{refs}/head')
+        require(git('rev-parse', f'{refs}/head').strip() == head, 'PR head moved while building the local diff')
+        return git('-c', 'core.quotePath=false', 'diff', '--no-color', '--no-ext-diff', '--no-textconv',
+                   '--find-renames', '--src-prefix=a/', '--dst-prefix=b/', f'{refs}/base...{head}')
+    finally:
+        for side in ('base', 'head'):
+            subprocess.run(['git', 'update-ref', '-d', f'{refs}/{side}'], capture_output=True, cwd=repo_path())
+
+
 def read(args, kind='json', meta=None, recovering=False, card=None):
     if not read_only(args):
         raise ValueError('retry helper accepts read-only GitHub commands only')
@@ -520,6 +575,16 @@ def read(args, kind='json', meta=None, recovering=False, card=None):
                     diagnostic += json.dumps([p.get('errors', []) for p in (payload if isinstance(payload, list) else [payload]) if isinstance(p, dict)])
                 except ValueError:
                     pass
+            if result.returncode and kind == 'diff' and command[:2] == ['pr', 'diff'] and TOO_BIG.search(result.stderr):
+                try:
+                    text = local_pr_diff(command, recovering, card)
+                    validate(text, kind, meta)
+                except (ValueError, KeyError, TypeError) as error:
+                    halt(f'GitHub refused the diff as too big (HTTP 406) and the local git diff failed: {error}',
+                         attempt, operation, card, board)
+                print('[github-read] GitHub refused the diff as too big (HTTP 406); built it from local git',
+                      file=sys.stderr)
+                return text, text
             soft = soft_failure(result.stderr, diagnostic, kind) if result.returncode else None
             if soft and lenient():
                 raise ValueError(soft)
