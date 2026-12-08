@@ -197,7 +197,8 @@
   // `flaky: <test> passed on rerun (first-run log: <path>)` and appends a line to
   // .claude/super-board/inflight/flaky-tests.jsonl (never pruned).
   //   parse — unset: Pest (`FAILED  Tests\Browser\FooTest > ...` →
-  //           tests/Browser/FooTest.php). Set: a regex whose first capture group
+  //           tests/Browser/FooTest.php), plus laravel/pao's JSON line, from
+  //           `failures[].file` and `error_details[].file` (fork F20). Set: a regex whose first capture group
   //           is the test file path as the runner takes it.
   //   rerun — the rerun command line; `{cmd}` = the failed command. `{file}` =
   //           one failed file, run once per file, every run must pass. `{files}`
