@@ -222,14 +222,14 @@ FLAKY_CFG=$(echo "$CONFIG_JSON" | jq -c '[.merge_gate | objects | .flaky_rerun |
 FLAKY_MATCH=$(echo "$FLAKY_CFG" | jq -r '.match // "browser"')
 FLAKY_PARSE=$(echo "$FLAKY_CFG" | jq -r '.parse // ""')
 # A custom parse with no rerun stays strict: the default line may suit only Pest.
-FLAKY_RERUN=$(echo "$FLAKY_CFG" | jq -r 'if (.parse // "") != "" and (.rerun // "") == "" then "" else .rerun // "{cmd} {files}" end')
+FLAKY_RERUN=$(echo "$FLAKY_CFG" | jq -r 'if (.parse // "") != "" and (.rerun // "") == "" then "" else .rerun // "{cmd} {file}" end')
 FLAKY_MAX=$(echo "$FLAKY_CFG" | jq -r '.max_files // 2')
 if [ "$FLAKY_ON" = true ]; then
   [[ "$FLAKY_MAX" =~ ^[1-9][0-9]*$ ]] || { echo "merge_gate.flaky_rerun.max_files must be a positive whole number, got: $FLAKY_MAX" >&2; exit 64; }
   for re in "$FLAKY_MATCH" ${FLAKY_PARSE:+"$FLAKY_PARSE"}; do
     jq -n --arg re "$re" '"" | test($re)' >/dev/null 2>&1 || { echo "merge_gate.flaky_rerun: not a valid regex: $re" >&2; exit 64; }
   done
-  case "$FLAKY_RERUN" in ""|*"{files}"*) : ;; *) echo "merge_gate.flaky_rerun.rerun must contain {files}, got: $FLAKY_RERUN" >&2; exit 64 ;; esac
+  case "$FLAKY_RERUN" in ""|*"{files}"*|*"{file}"*) : ;; *) echo "merge_gate.flaky_rerun.rerun must contain {file} or {files}, got: $FLAKY_RERUN" >&2; exit 64 ;; esac
 fi
 BASE=$(echo "$CONFIG_JSON" | jq -r '.base_branch // "main"')
 REPO=$(echo "$CONFIG_JSON" | jq -r '.repo.remote // ""' | sed -E 's#^https?://github\.com/##; s#\.git$##')
@@ -591,9 +591,13 @@ fi
 # tests/Browser/Foo/BarTest.php. Set = a regex whose first capture group is the
 # test file path as the runner takes it; a runner whose output does not match
 # names no file, so it stays strict. Rerun: the command line, `{cmd}` = the
-# failed command, `{files}` = the failed files, space-separated. Default
-# "{cmd} {files}" with the Pest parse only: a custom parse with no rerun stays
-# strict, so a non-Pest runner opts in by setting both.
+# failed command. `{file}` = one failed file: the line runs once per file, and
+# every run must pass. `{files}` = all the failed files, space-separated, in one
+# run. Default "{cmd} {file}" with the Pest parse only: a custom parse with no
+# rerun stays strict, so a non-Pest runner opts in by setting both. One file per
+# run because Pest's --parallel runner (paratest) takes a single path: keystone-api
+# 2026-12-07, "{cmd} {files}" with two failed files died "Too many arguments"
+# before any test ran, and the Flaky pass never came.
 FLAKY_USED=0
 FLAKY_LINES=(); FLAKY_RECORDS=()
 flaky_files() {  # $1 = log; prints one parsed test file per line, deduped; 1 = unreadable
@@ -610,7 +614,7 @@ path_in() {  # $1 = file, stdin = paths; 0 = a path equals $1 or ends in /$1
   awk -v f="$1" 'NF && ($0 == f || substr($0, length($0) - length(f)) == "/" f) {hit=1} END {exit !hit}'
 }
 flaky_rerun() {  # $1 = failed command; 0 = every failed file passed on its rerun
-  local cmd="$1" dir f list tracked changed base n rerun first rerun_log at host
+  local cmd="$1" dir f list tracked changed base n first rerun_log at host
   local files=()
   [ "$FLAKY_ON" = true ] && [ "$FLAKY_USED" -eq 0 ] || return 1
   jq -en --arg c "$cmd" --arg re "$FLAKY_MATCH" '$c | test($re; "i")' >/dev/null || return 1
@@ -642,14 +646,25 @@ flaky_rerun() {  # $1 = failed command; 0 = every failed file passed on its reru
   first="${dir}/gate-${PR}-${HEAD_SHA:0:7}-first.log"
   rerun_log="${dir}/gate-${PR}-${HEAD_SHA:0:7}-rerun.log"
   cp "$SCRATCH/.verify.log" "$first" || { say "flaky rerun: could not keep the first-run log; no rerun"; return 1; }
-  rerun=$(jq -rn --arg t "$FLAKY_RERUN" --arg c "$cmd" --arg f "${files[*]}" '$t | gsub("\\{files\\}"; $f) | gsub("\\{cmd\\}"; $c)')
-  say "flaky rerun (once): ${rerun}"
-  if ! ( cd "$SCRATCH" && eval "$rerun" ) >"$rerun_log" 2>&1; then
-    say "FAILED on rerun: ${rerun}"
-    tail -30 "$rerun_log" >&2
-    say "both verify logs kept: ${first} ${rerun_log}"
-    return 1
-  fi
+  # {files}: one run with every file. Else {file}: one run per file. A "{file}"
+  # gsub never touches "{files}", so the order only matters for templates with both.
+  local runs=() line
+  case "$FLAKY_RERUN" in
+    *"{files}"*) runs=("$(jq -rn --arg t "$FLAKY_RERUN" --arg c "$cmd" --arg f "${files[*]}" '$t | gsub("\\{files\\}"; $f) | gsub("\\{cmd\\}"; $c)')") ;;
+    *) for f in "${files[@]}"; do
+         runs+=("$(jq -rn --arg t "$FLAKY_RERUN" --arg c "$cmd" --arg f "$f" '$t | gsub("\\{file\\}"; $f) | gsub("\\{cmd\\}"; $c)')")
+       done ;;
+  esac
+  : > "$rerun_log"
+  for line in "${runs[@]}"; do
+    say "flaky rerun (once): ${line}"
+    if ! ( cd "$SCRATCH" && eval "$line" ) >>"$rerun_log" 2>&1; then
+      say "FAILED on rerun: ${line}"
+      tail -30 "$rerun_log" >&2
+      say "both verify logs kept: ${first} ${rerun_log}"
+      return 1
+    fi
+  done
   at=$(date -u +%Y-%m-%dT%H:%M:%SZ); host="${HOST:-$(hostname -s 2>/dev/null || hostname)}"
   for f in "${files[@]}"; do
     FLAKY_LINES+=("flaky: ${f} passed on rerun (first-run log: ${first})")
