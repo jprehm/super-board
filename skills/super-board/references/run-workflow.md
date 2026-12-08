@@ -63,6 +63,32 @@ instantaneous process-wide kill. Preserve worktrees, claims, card statuses, and
 approval evidence. Do not move cards to Done/Blocked or release claims using an
 unavailable GitHub API. Report the local saved reason and what remains in flight.
 
+**Card halts (fork F12, keystone #808).** Lanes pass `--card <N>` on their reads and
+checks, on every backend:
+
+| Backend | Where the lane gets the rule |
+|---|---|
+| workflow (default) | `CARD_READS` in `super-board-wave.js`, in every lane and Classify prompt |
+| legacy `claude-p` | `lane_prompt` in `super-board-run.sh`; its card picker and run-start stranded sweep both skip a card-halted card |
+| Codex (`--codex`, usage fallback) | `super-board-lane.sh` (`super-board-codex-lane.sh` is its shim) |
+| standalone `/super-review` | merge-gate exit 77 (super-review → Merge protocol) |
+
+One copy of the rule: `super-board-github-read.py --card <N> --prompt` prints it and the
+two shell backends render that. The Workflow runtime cannot run a script, so the wave
+repeats the text; `tests/test_lane_prompts.py` fails if they drift. Pre-flight batches
+and the Codex grade router read without `--card`, so their failures stay board-wide.
+A lane read that fails for that card only (timeout, server error, bad
+query, incomplete evidence) writes `github-halt-card-<N>.json` beside the shared
+marker and exits **77**: that lane stops with no more GitHub calls for the card
+and reports `failed` with detail `card-halt: …`, and every other lane runs on.
+The merge gate exits 77 too for a PR whose `issue-<N>-` card has a marker, so
+incomplete lane evidence never merges. Auth, permission and rate-limit failures,
+`--halt`, and every `SB_GITHUB_READ_STRICT=1` script still halt the board (79).
+The planner leaves a card-halted card out of every list but `flag`
+(`cardHalt: true`, the saved reason). Comment there as a 🙋 block (leave the card
+in its column), fix the read, then `--resume --card <N>`: it rechecks that read
+and archives only that card's marker. Plain `--resume` never touches card markers.
+
 After fixing access or the invalid query, explicitly resume with the helper's
 `--resume`. It rechecks the failed read before clearing the marker and archives
 the original reason. Failed recovery leaves the pause intact. When the caller's
@@ -125,11 +151,38 @@ Run the same preconditions as `run.md` §Preconditions, minus PID checks:
    (`gh issue edit <n> --remove-assignee <bot_identity>`). A crashed
    orchestrator releases nothing — leaked assignees make the planner skip
    those cards forever and the board silently stops draining.
+   With `--host` (fork F9; "Hosts" below), run the planner once with the run's Host flags and
+   strip `bot_identity` only from its `releaseClaims` cards. Every Host claims with the
+   same login, so a full sweep would release another Host's live claims.
 7. Database reach: for every env in `migrations.allowed_envs` with a command, run its read-only
    `migrations.checks[env]` (e.g. `supabase migration list --db-url …`). A failure halts the run
    with the check's error — a broken URL caught here costs nothing; caught at merge time it
    strands a wave of reviewed PRs. An env with a command and no check: say so once, then go on.
    The URL resolves from the project's `.env`, never the session (config-schema → `migrations`).
+
+## Hosts (fork F9)
+
+A Host is a machine running Board runs (ADR-0004). `/super-board run <slug> --host <name>` splits a
+board between Hosts by the label `host:<name>`. Each mode changes only what the planner selects:
+
+| Run | Plans, resumes, strands, sweeps | Crash sweep releases |
+|---|---|---|
+| no `--host` | every card, as before | every card |
+| `--host a` (multi-Host) | only cards labelled `host:a` | only `host:a` cards |
+| `--host a --takeover` (single-Host) | unlabelled + `host:a` cards, plus Ready cards labelled for another Host | unlabelled + `host:a` cards |
+
+With `--host`, the planner adds four lists (wave-plan.sh header). Act on them with the wave-start sweep:
+- **`releaseClaims`**: the crash sweep's only targets (Preconditions step 6).
+- **`relabel`** (takeover): before Claim, for each card remove every label in `from` and add `to`
+  (`gh issue edit <n> --remove-label <from> --add-label <to>`; create the label first if missing).
+- **`otherHost`** (takeover): another Host's Building/QA/Review cards. Never claim, move or release
+  them; the wave report adds one line, `🖥 <n> cards in flight on other Hosts: #5 host:b Review, …`.
+- **`doneHostLabels`**: Done cards still labelled `host:*`. Remove each label in `labels`. No comment.
+
+In multi-Host mode a card labelled for two Hosts is not planned by either: it arrives in `flag`,
+so comment asking for one `host:*` label. The open-PR cap, `prQueue` and `staleNeedsYou` stay
+board-wide. `bot_identity` is shared by every Host, so the label is the only thing that tells two
+runs' claims apart.
 
 ## The wave loop
 
@@ -178,7 +231,8 @@ Repeat until a done condition or halt gate fires:
    backstop — the guard exists so a wave does not start that the limit would
    cut off mid-lane. The legacy `claude-p` dispatcher does not run this guard.
 2. **Plan the wave** —
-   `bash .claude/bin/super-board-wave-plan.sh --config <config-path>` →
+   `bash .claude/bin/super-board-wave-plan.sh --config <config-path> [--host <name> [--takeover]]` →
+   (pass the run's Host flags every time, "Hosts" below)
    Exit 9 is a verification-readiness halt: preserve work and claims, repair the
    owning project's `verify_commands`, then restart explicitly. No GitHub recovery probe,
    rebase, Build bounce, or automatic retry.
@@ -207,9 +261,21 @@ Repeat until a done condition or halt gate fires:
    cards to `Review` solely to review the changed head and post a fresh human request;
    clear their stale `needs-you:done` display labels. They have no approval to merge.
    Comment on flagged cards asking for their
-   `## Blocked by` line to be fixed, and return every stranded Building card to
+   `## Blocked by` line to be fixed (a `cardHalt` flag instead gets the 🙋 card-halt
+   comment from "Card halts" above, and stays in its column), and return every stranded Building card to
    `Ready` (below). Swept, resumed, approval-refresh and stranded cards are NOT in this pass's
    `cards`; they join the next wave.
+
+   **Open-PR cap and human merges (fork F6, config `max_open_prs`).** The planner also returns
+   `openPrs`, `capped`, `prQueue`, `humanMerged` and `staleNeedsYou` (run.md → "The wave-start
+   sweep"). Finish every `humanMerged` card the way merge step 4 does (close, Done, status,
+   `✅ merged` report, unlabel) after checking the issue was not reopened since the merge, and
+   strip `needs-you` from every `staleNeedsYou` issue and its `prs`. With a cap, the order is
+   Review → QA → Ready cards that already have a PR → fresh Ready cards, and fresh cards take only
+   `openPrs.room` slots. If `cards` is empty and `capped` > 0 → stop with the PR-cap report, not
+   "drained": the board has work, and it waits on the human's queue. The report adds
+   `🚦 PR cap <count>/<cap> — <capped> Ready cards held until open PRs come down`, then one line
+   per `prQueue` card (`#303 PR #798 · <reason from its latest Block comment>`).
 
    **Stranded Building cards.** A card in Building with no assignee between
    waves has no live worker — a stopped or crashed wave left it mid-build. For
@@ -230,12 +296,15 @@ Repeat until a done condition or halt gate fires:
    and moves held/sequenced cards to Blocked itself (run.md → "Builder pre-flight"). The summary
    reports those as `preflight:blocked`; `preflight:failed` means pre-flight was blind and the card
    stays in Ready for the next wave. Sequenced cards carry a `blocked-by:` line, so this same sweep
-   frees them when the overlapping PR's issue closes.
+   frees them when the overlapping PR's issue closes. Too big is never a hold: the card proceeds
+   with the size note "expected over the cap, so the Builder will slice" on its manifest row
+   (none on a `size:human-merge` card).
    Wave width is every card the dependency graph says is free, in flight
    first (Review → QA → Ready), cut to `max_workers` when it is set (0 or
    absent = no cap). `max_workers` is the GitHub-limit valve: step 5 lowers it
    after a wave that hit the hourly limit. If `cards` is empty and
-   Building/QA/Review counts are 0 → done. If empty but cards sit in Blocked
+   Building/QA/Review counts are 0 → done (with `--host`: count only cards in this run's scope,
+   never `otherHost` cards). If empty but cards sit in Blocked
    only → report and stop. This is unfinished work, not a completed-run calibration trigger.
 3. **Claim** — for each card, `gh issue edit <n> --add-assignee <bot_identity>`,
    then VERIFY: re-read assignees (`gh issue view <n> --json assignees`) and
@@ -250,9 +319,26 @@ Repeat until a done condition or halt gate fires:
    "Codex runs" above. The host check printing `claude` uses the Workflow tool; exit 65 or
    `opencode` never reaches Launch (see "Unknown host halts"). Workflow tool with
    `scriptPath: .claude/workflows/super-board-wave.js` and
-   `args: { configPath, cards, humanApprovesMerge, tier }` (`cards` hydrated after the planner: each
-   carries `lane` and `labels`, and a `qa` card skips the Builder). Runs in the background; the
+   `args: { configPath, cards, cardsFile, humanApprovesMerge, tier }` (`cards` hydrated after the planner: each
+   carries `lane` and `labels`, and a `qa` card skips the Builder). `cardsFile` is the same array
+   written to `<repo>/.claude/super-board/inflight/wave-cards-<UTC yyyymmddThhmmss>.json`, given as an
+   absolute path: every lane pipes it into its skills check with one fixed command, so no worker
+   retypes card JSON (a retyped card once halted a wave on exit 64). Delete it at reconcile. Runs in the background; the
    orchestrator stays responsive. `humanApprovesMerge` comes from the config; when false the workflow serializes Review-lane agents (merge-race guard, execution side).
+   Fork F7: `args` also takes `operator`, the claim login (the person who claimed this run).
+   Fork F9: with `--host <name>`, `args` also takes `host: "<name>"` and `hostMode`: `"multi"`, or
+   `"takeover"` with `--takeover`. Without `--host` leave both out.
+   Fork F16: `args` also takes `adversarialReviewer`, the config's `adversarial_reviewer.enabled`
+   as a JSON boolean (`jq '.adversarial_reviewer.enabled == true' <config>`). The workflow cannot
+   read the config, so this is how the Review lane prompt gets the Adversarial step; `true` adds
+   it, absent or `false` leaves it out, anything else is refused. With it, pass
+   `adversarialBackend`, the config's `adversarial_reviewer.backend` (`jq -r '.adversarial_reviewer.backend // "agy-cli"' <config>`):
+   `"t3"` adds the T3 child-task step (the Reviewer runs Gemini as a T3 `delegate_task` child and
+   hands its answer to the runner's `--from-result`, falling back to agy-cli without T3 tools);
+   absent or `"agy-cli"` leaves it out; anything else is refused. The `claude-p` and Codex lanes
+   read the config themselves.
+   Resolve it once at run start with `gh api user --jq .login`; lanes @-mention it where
+   templates say `@<operator>`.
    `tier` is the run's model ladder: `'low'` when the user invoked
    `super-board run --low` (haiku/sonnet/opus by card complexity), `'high'`
    for `run --high` (opus for every card), omitted/`'medium'`
@@ -267,7 +353,8 @@ Repeat until a done condition or halt gate fires:
    (`gh issue edit <n> --remove-assignee <bot_identity>`, idempotent).
    Append one line per card to the run manifest
    `docs/super-board/runs/<date>-<slug>.md`:
-   `| #N | <lanesRun> | <finalStatus> | <column> | <detail> |`.
+   `| #N | <lanesRun> | <finalStatus> | <column> | <detail> | <note> |` (`note` is pre-flight's
+   over-cap note, blank when null).
    Then the GitHub-limit step-down: save the returned `cards` to a temp file and run
    `bash .claude/bin/super-board-throttle.sh --config <config-path> --results <file>`.
    `hit: true` (GraphQL at 0, or a lane failed on the limit) has already written
@@ -278,7 +365,7 @@ Repeat until a done condition or halt gate fires:
 
    ```
    Wave 3 · 5 cards → 2 merged · 1 bounced · 1 blocked · 1 failed · usage 5h 62%
-     🛡 #15 Blocked 🔐 missing STRIPE_TEST_KEY — owner: Eric
+     🛡 #15 Blocked 🔐 missing STRIPE_TEST_KEY — owner: @octocat
      ❌ #18 failed: build lane returned no result — retried next wave
    Next: wave 4 (3 cards)   |   ⏸ paused until 14:05   |   ✅ board drained
    ```
@@ -291,7 +378,7 @@ Repeat until a done condition or halt gate fires:
    `block_rate_alert_pct` of initial Ready; or the user says stop. The halt
    note is four lines: `🛑 halted — <gate>` · the evidence (counts, the cards
    that kept bouncing) · what is left in flight or claimed · `Resume:
-   /super-board run <slug> [--codex[=<model>]] [--low|--high]` (retain the run's choice) and who must act first.
+   /super-board run <slug> [--host <name> [--takeover]] [--codex[=<model>]] [--low|--high]` (retain the run's choice) and who must act first.
 8. Loop to 1. For unattended cadence, the user may wrap this loop in /loop;
    the orchestrator must still stop at halt gates.
 
@@ -341,6 +428,8 @@ don't stall on prompts:
     "Bash(.claude/bin/super-board-github-read.py:*)",
     "Bash(python3 .claude/bin/super-board-verification-ready.py:*)",
     "Bash(python3 .claude/bin/super-board-skills-ready.py:*)",
+    "Bash(python3 .claude/bin/super-board-adversarial-review.py:*)",
+    "Bash(python3 .claude/bin/super-board-merge-policy.py:*)",
     "Bash(bash .claude/bin/super-board-usage.sh:*)",
     "Bash(bash .claude/bin/super-board-throttle.sh:*)",
     "Bash(bash .claude/bin/super-board-codex-lane.sh:*)",

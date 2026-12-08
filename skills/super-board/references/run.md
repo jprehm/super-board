@@ -141,6 +141,19 @@ There is **exactly one branch per issue** and **exactly one PR per issue**. All 
 - Reviewer is the **only lane that merges**. On approval: squash-merges PR into `base_branch`, deletes the branch.
 - If `config.merge_policy` says a human merges (`default: "human"`, or a money / auth / schema / size hit), the merge gate exits 7 and the Reviewer parks the card in Blocked for a human click instead.
 
+## Worktree setup
+
+Every lane step that creates or checks out a worktree ends with this. When `config.worktree_setup`
+is set, run it from the worktree root, in the foreground, before any test, build or screenshot.
+Run it again after pulling new commits into the worktree. A non-zero exit is a lane failure:
+report it, don't work around it.
+
+- NEVER symlink a dependency folder (`vendor`, `node_modules`) from the main checkout into a
+  worktree to skip an install. PHP resolves the link, so Composer's autoloader loads app code from
+  the main checkout and the worktree's tests run the base branch, not the card. `guard-worktree-path`
+  denies it.
+- With no `worktree_setup`, install the project's dependencies in the worktree as its docs say.
+
 ## PR description template
 
 Format: `writing-standard.md` § 2. Title = the commit subject format
@@ -223,10 +236,12 @@ not proven. Merged with a failing check (the 💳 CI-budget bypass) → the Revi
 `redcheck` block first:
 `> [!WARNING]` / `> 🔴 Merged with a failing check: <check> · <why it was safe>`, and names the
 check in `risk` too.
+Fork F1: with `ci_required_checks` in the config the 💳 bypass never runs (merge gate exit 22),
+so a merge never needs `redcheck`.
 
 ## PR review-comment threads — prefix + resolution protocol
 
-Reviewer findings use **line-level review comments** (resolvable threads). Each finding MUST start with the lane that owns the fix — `[builder]`, `[qa]` or `[reviewer]` — then a label (`[blocker]`, `[issue]`, `[suggestion]`, `[nit]`, `[question]`, `[praise]`; writing-standard.md § 4). Read `[QA]` and `[review]` on older PRs as `[qa]` and `[reviewer]`. [PR author notes](pr-author-notes.md) have their own format; read all replies before treating a thread as explanation only.
+Reviewer findings use **line-level review comments** (resolvable threads). Each finding MUST start with the lane that owns the fix — `[builder]`, `[qa]` or `[reviewer]` — then a label (`[blocker]`, `[issue]`, `[suggestion]`, `[nit]`, `[question]`, `[praise]`; writing-standard.md § 4). Read `[QA]` and `[review]` on older PRs as `[qa]` and `[reviewer]`. A Gemini finding (Adversarial reviewer, fork F16) puts the source label `[reviewer:gemini]` between owner and label (`[builder] [reviewer:gemini] [blocker] …`); the owner prefix still routes it, and a disputed one is owned by `[reviewer]` (super-review → "Adversarial reviewer (Gemini)"). [PR author notes](pr-author-notes.md) have their own format; read all replies before treating a thread as explanation only.
 
 Examples:
 
@@ -259,7 +274,7 @@ in a sub-agent, before touching a worktree.
 [ ] source .claude/bin/super-board-gh-guard.sh; sb_gh_guard_check 200
 [ ] build the in-flight list: .claude/bin/super-board-card.sh --config <cfg> items (one call) → [{number,title,status}] for
     Building / QA / Review / Ready cards; save it to a temp file
-[ ] bash .claude/bin/super-board-preflight.sh --repo <owner/name> --issues <N[,M…]> \
+[ ] bash .claude/bin/super-board-preflight.sh --config <cfg> --issues <N[,M…]> \
          --inflight <file> [--files <paths you expect to touch>]
 [ ] judge each card: the script's verdict, then its `candidates` (near-misses) semantically
 [ ] act on the outcome below, then return one verdict per card
@@ -273,14 +288,15 @@ The script asks four questions and the agent adds a fifth; the agent owns the ju
 | 2 | Already in progress? | open PR on another branch closes `#N` or has the same title; a card in Building/QA/Review (or a lower-numbered Ready peer) with the same title | same feature, different words — not merely the same files |
 | 3 | File overlap? | open PR touches files the card names; a lower-numbered card in the same `--issues` batch names the same files | expected files from reading the issue (`--files`); the same overlap with a Ready peer in another batch |
 | 4 | Unclear? | no `## Acceptance Criteria` bullets | AC that contradicts the current code (cite `file:line`) |
-| 5 | Too big? | — | likely over ~400 changed lines (`merge_policy.auto_max_lines`; lockfiles, generated, snapshots, migration SQL excluded) or spans many areas (UI + API + DB + jobs …) — lint.md criterion 15 |
+| 5 | Too big? | — | likely over the Size cap (`merge_policy.auto_max_lines`) (lockfiles, generated, snapshots, migration SQL excluded) or spans many areas (UI + API + DB + jobs …) — never a hold: the card proceeds with the note "expected over the cap, so the Builder will slice" |
 
 **Two Ready cards that overlap each other, neither with an open PR, go one at a time.** The
 lower-numbered card proceeds; only the other is sequenced, with `blocked-by: #<lower>`, and the
 wave-start sweep frees it once the lower one closes. Sequencing each against the other leaves
 both with nothing to wait on and neither built — the same deadlock comes back every wave.
 
-The agent may turn a `proceed` into a `hold` on evidence. It may turn a mechanical `hold` into
+The agent may turn a `proceed` into a `hold` on evidence, but never into a `hold` for size: the
+Builder slices an over-cap card (Builder step 4), and lint criterion 15 splits it with the owner. It may turn a mechanical `hold` into
 `proceed` only by naming why the match is a different feature. Its own branch's PR
 (`issue-<N>-*`) is the card coming back, never its own duplicate.
 
@@ -289,10 +305,10 @@ The agent may turn a `proceed` into a `hold` on evidence. It may turn a mechanic
 | Verdict | Action | Block template (`block-template.md`) |
 |---|---|---|
 | `proceed` | nothing; the Builder starts | — |
-| `hold` — done | move card to Blocked | `👯` · names the merged PR / closed issue · Owner: Eric (close as duplicate) · `blocked-by: -` |
+| `proceed` — over the cap | the Builder starts; return `note` "expected over the cap, so the Builder will slice" for the card's manifest row. A card labelled `size:human-merge` gets no note | — |
+| `hold` — done | move card to Blocked | `👯` · names the merged PR / closed issue · Owner: @<operator> (close as duplicate) · `blocked-by: -` |
 | `hold` — in progress | move card to Blocked | `👯` · names the open PR / card · `blocked-by: <the issue that PR or card closes>` — the sweep returns it when that closes, and pre-flight then finds it done |
 | `hold` — unclear | move card to Blocked | `❓` · the missing AC or the contradiction with `file:line` · `blocked-by: -` |
-| `hold` — too big | move card to Blocked | `❓` · "too big — likely over <cap> changed lines / spans <areas>" · suggests splitting with `/to-tickets` into vertical slices, each under the cap · `blocked-by: -` |
 | `sequence` — `blockedBy` non-empty | move card to Blocked | `⏳` · the overlapping PR and files · `blocked-by: <blockedBy>` — the wave-start sweep frees it |
 | `sequence` — `blockedBy` empty | proceed (card stays Ready, return column `Ready`), comment `⚠️ expected conflict with PR #<P> on <files> — the merge gate will rebase` | — |
 | `halted` | script exit 79: required evidence unavailable; leave the card untouched, stop this run, resume explicitly after recovery | — |
@@ -304,18 +320,32 @@ column), never built unchecked. `qa` cards are not pre-flighted: nothing is buil
 
 0. Legacy backend only: run the Builder pre-flight above in a sub-agent. Anything but `proceed`
    (or a conflict-note `sequence`) → do what its row says, release the claim, exit.
-1. Create worktree `.claude/worktrees/issue-<N>-build/` off `config.base_branch`.
+1. Create worktree `.claude/worktrees/issue-<N>-build/` off `config.base_branch`. Run [Worktree setup](#worktree-setup) after step 2.
 2. Create branch `issue-<N>-<slug>` from `config.base_branch` — unless one already exists
    (the card came back from Building after a stopped run): then check it out, keep its
    commits and open PR, and continue from where it stopped.
 3. Read issue body + ALL comments + PROJECT.md.
 3b. Touches a third-party API/SDK, an upgrade, or auth/billing? Read the current official docs
     for the installed version first (super-build → "Docs before outside-tool code").
-4. Implement smallest safe change covering ACs, under the PR size cap
-   (`merge_policy.auto_max_lines`, default 400 changed lines). Growing past it mid-build → stop,
-   push what you have, propose the split (vertical slices via `/to-tickets`) in a PR comment and
-   move the card to Blocked `❓` — never push on past the cap (super-build → "Keep each PR small").
-5. Commit + push (always). Commits follow writing-standard.md § 1 (`✨ [feat] chat: stream replies` + short bullets).
+3c. Runs a tool over code whose rule config enables a **Semantic rewrite** rule (ticket says so
+    or not)? Build it as a clean, sampled run (super-build → "Tool run (Semantic rewrite)").
+4. Implement smallest safe change covering ACs, under the Size cap (`merge_policy.auto_max_lines`).
+   Same rules as super-build's "Keep each PR small"; the size count (step 5) reports `target` and `over_target`.
+   a. Aim for at most 80% of the cap (Headroom). There is no target when the cap is 0.
+   b. On crossing 80% (`over_target`), slice and carry on. Keep the Slice built. File each moved
+      group of criteria as one Slice with `.claude/bin/super-board-card.sh --config <cfg> slice <card> "<title>" <body-file>`
+      (body opens `Split from #<card>`; sub-issue of the card's `[epic]` parent, else of the card; Backlog).
+      Comment what moved. Narrow the card's Acceptance Criteria to the kept list. Go to QA.
+      No criterion is dropped: each is kept or in one filed Slice.
+   c. A card is not sliced when it carries the `size:human-merge` label (never on a **Semantic
+      rewrite**, step 3c: there the label is ignored and you slice by rule family, then by directory),
+      or when the report records the change as unsplittable under the cap (it lands between 80% and 100%).
+   d. An unsplittable change that would pass the cap without the label: push what you have and move
+      the card to Blocked ❓ ("cannot split under the Size cap", block-template.md).
+   e. Build past the cap only when the card carries the `size:human-merge` label (Planned human merge).
+      Prose saying "a human merges" never allows it.
+5. Commit + push (always). After each commit run `python3 .claude/bin/super-board-merge-policy.py --config <cfg> --local`
+   (the merge gate's own count; `git fetch` first) and keep its `report` for the `size:` line. Commits follow writing-standard.md § 1 (`✨ [feat] chat: stream replies` + short bullets).
 6. Open draft PR linked to the issue with the PR description template (title in commit-subject format, every block filled).
 7. Follow [PR author notes](pr-author-notes.md), then post the `[builder] [report]` PR comment (see "Commenting cadence").
 8. Post a short status comment on the issue with the PR URL.
@@ -329,13 +359,15 @@ column), never built unchecked. `qa` cards are not pre-flighted: nothing is buil
 3. For each unresolved `[builder]` thread: read file:line + suggested fix, apply, resolve thread via graphql mutation.
 4. Address any new failure feedback from Tester's latest `❌` comment.
    (A Reviewer bounce reaches you as those same `[builder]` threads, listed in the latest `<!-- super-review:report -->` comment. A finding the Reviewer re-opened as `not fixed` was resolved without a fix last time — fix the code, not just the thread.)
-5. Commit + push to same branch.
+5. Commit, then run `python3 .claude/bin/super-board-merge-policy.py --config <cfg> --local` before the push, then push to same branch.
+   Over the Size cap: say so in the report and carry on to QA; the merge gate parks the PR.
 6. Verify ALL `[builder]` threads are resolved. If not, return to step 3.
 7. Refresh [PR author notes](pr-author-notes.md), rewrite `status`, `solution`, `history` blocks; post `[builder] [report]` PR + issue comments. Move Building → QA. Clean up worktree.
 
 ### Tester (first pass — repo-backed)
 
-1. Pull latest of base; checkout `issue-<N>-<slug>` into worktree `.claude/worktrees/issue-<N>-qa/`.
+1. Pull latest of base; checkout `issue-<N>-<slug>` into worktree `.claude/worktrees/issue-<N>-qa/`,
+   then run [Worktree setup](#worktree-setup).
    A `qa` card has no branch yet: move it Ready → QA, then create the branch from the base.
 2. `target.url` set → health-check it first. Unhealthy → Block.
 3. Read issue + PR + Builder's handoff comment.
@@ -383,7 +415,7 @@ If a screenshot file is >5MB, downscale to ≤1920px wide before committing; Git
 
 ### Reviewer
 
-1. Worktree `.claude/worktrees/issue-<N>-review/` from current state of `issue-<N>-<slug>`.
+1. Worktree `.claude/worktrees/issue-<N>-review/` from current state of `issue-<N>-<slug>`, then run [Worktree setup](#worktree-setup).
 2. **Gate 1** — scan PR threads and their replies. [PR author notes](pr-author-notes.md)
    alone are explanations, not findings. Human questions or change requests in those
    threads still follow the normal review/blocking flow; the marker exempts no replies.
@@ -393,6 +425,7 @@ If a screenshot file is >5MB, downscale to ≤1920px wide before committing; Git
    - `[qa]` open → comment, move card Review → QA.
    - Both open → bounce to whichever is older; the other gets picked up later.
    - Clean up worktree, exit.
+2b. **Adversarial reviewer (Gemini, fork F16)** — only when `adversarial_reviewer.enabled`: start `.claude/bin/super-board-adversarial-review.py` in the background now (its `--prior` is `prior_report`'s body, never your current findings) and wait for it before any route, report or exit below. Post its findings as `[reviewer:gemini]` threads, add them to the report with Source `gemini G<n>`, route undisputed blocking ones like your own in step 7, dispute the rest with file:line proof through the runner's `--dispute` (success "Claude dispute", the proof recorded in the report; the card goes on to the merge protocol, no 🙋), treat exit 14 (a skipped round with an earlier Gemini blocker still open; status stays failure) as super-review says, and never set the `super-review/adversarial` status yourself except with `--dispute`. Full step: super-review → "Adversarial reviewer (Gemini)".
 3. Read the issue ACs and the raw diff (code + test files) FIRST and write 2–4 hypotheses of your own — what must hold, where it would break. Only then read the PR description, the `[builder] [report]` comment and Tester's handoff, and check each claim like a hypothesis. Spot-check Tester's evidence (one screenshot at least), read CLAUDE.md / AGENTS.md.
 3b. **Prior-report check (review remembers — added 2.5.0).** Load the last Reviewer report on this PR as `prior_report`. One call:
    ```
@@ -410,11 +443,11 @@ If a screenshot file is >5MB, downscale to ≤1920px wide before committing; Git
    - Re-run the test command Tester used (recorded in Tester's PR handoff comment as `Local tests:` line).
    - Tests green → continue to step 6.
    - Tests red → open new `[qa]`-prefixed PR thread quoting the failure output, move card Review → QA with `loop:rebuild-N`, exit. Tester wrote a broken suite; QA owns the fix.
-6. **Adversarial mode** (per `truth_gate`): when triggered, spawn 2 sub-agents in parallel:
+6. **Truth-check** (adversarial mode, per `truth_gate`): when triggered, spawn 2 sub-agents in parallel:
    - **Code-grounder** — verify cited file:line still exists and matches claims.
    - **Historian** — `git blame` the changed lines, check for ADRs / prior incidents.
    - **Budget cap (added 2026-05-22): each sub-agent ≤50 gh calls.** Prefer local `git blame` / `git log` over `gh api graphql`. If a sub-agent needs >50 calls to reach confidence, it returns `confidence: "insufficient_data"` and the Reviewer flags the card as 🛡 truth-check inconclusive instead of burning the shared quota. See `rate-limit-etiquette.md`.
-   - **Brief:** use the fixed sub-agent brief in super-review → "Adversarial mode" verbatim. Never write your own. It states that Over-engineering is Should fix, never Blocker on its own, and never lowers confidence.
+   - **Brief:** use the fixed sub-agent brief in super-review → "Truth-check" verbatim. Never write your own. It states that Over-engineering is Should fix, never Blocker on its own, and never lowers confidence.
    - Aggregate into a confidence score (0-100). Compare against `config.truth_threshold` (default 70).
    - **Below threshold** — Reviewer MUST NOT approve. Open a `[reviewer]`-prefixed PR thread quoting the lowest-confidence sub-agent finding, write the full Block template comment (see §4 Block/Skip), move card Review → Blocked with reason tag 🛡 truth-check failed (confidence X/100). The card stays Blocked until human review; the bot's "Why I cannot decide" line names the specific sub-agent finding it could not confirm.
    - **Above threshold** — continue to step 7.
@@ -425,6 +458,7 @@ If a screenshot file is >5MB, downscale to ≤1920px wide before committing; Git
    - **Code-side new finding** → open new `[builder]`-prefixed PR thread, comment, move card Review → Ready (label `loop:rebuild-N`).
    - **Test-side new finding** → open new `[qa]`-prefixed PR thread, comment, move card Review → QA (label `loop:rebuild-N`).
    - **CI-budget block (💳, added 2026-05-22)** — if remote CI jobs `failed_to_start` due to `Actions budget` AND `config.auto_merge_on_ci_budget_block` is true AND local-evidence is strong (truth ≥ threshold, Tester suite green on rerun in step 5, all `[builder]`/`[qa]` threads clean) → **squash-merge anyway** on local evidence; do NOT move to Blocked. Write the PR's `redcheck` block (`> [!WARNING]` · `🔴 Merged with a failing check: <check> · CI budget block`) and a `[reviewer] [report] ✅ merged · CI-budget bypass` comment on the PR and the issue citing: (a) the failed CI run ID, (b) the Tester pass-count, (c) the truth-gate score. Reason: CI failure-to-start ≠ test failure; with strong local evidence, parking the card wastes pipeline time. This bypass is ONLY for `💳` — never for `🛡` truth-fail, `🔐` missing creds, or `🧑` human-only decisions.
+     **Fork F1:** when the config has `ci_required_checks`, the CI-green gate supersedes this bypass: never merge on local evidence. A CI that cannot start is gate exit 22 → Blocked 🙋.
    - **Human-gate / Blocker finding (destructive schema, API contract, money, auth, live-DB migration) / rebuild cap hit (config.rebuild_cap)** → write the full Block template (see §4), move card Review → Blocked. A clean PR that only *touches* money, auth or schema is not a blocker — run the merge protocol; the gate's `merge_policy` routes it to a human (exit 7 → 🙋 Blocked).
 8. Write the **Reviewer report** on every exit from step 3b on — bounce, block, human gate, merge (a Gate 1 thread bounce reviews nothing and writes none). It is ONE comment per PR, **edited in place** each round: find it by the marker (step 3b's lookup, plus `.url` — the number after `#issuecomment-` is its id) and `gh api -X PATCH repos/<owner>/<repo>/issues/comments/<id> -F body=@<file>`; post a new comment only when none exists. It is what step 3b reads next time, so the first line is the stable marker and every finding keeps its id (writing-standard.md § 4):
 
@@ -471,12 +505,21 @@ on the base branch**.
      bash .claude/bin/super-board-merge-gate.sh --config <config> --pr <N> --expect-head "$HEAD" \
        --subject "<PR title>" --body-file <msg.md>
    <msg.md> = the PR's commit bullets, deduplicated, plus `Closes #<issue>` (writing-standard.md § 1).
+   Multi-Host mode only (`run <slug> --host <name>` without `--takeover`; fork F10): append
+   `--host <name>`. The gate then also holds the GitHub lock ref `super-board-lock/<base>` through
+   verify, migrations and merge, so two Hosts never merge or migrate at once. Takeover and no-host
+   runs pass no `--host` and keep the local lock only.
    The gate takes the merge mutex, checks the PR head is still $HEAD, merges the CURRENT
    base into a scratch worktree at $HEAD, runs `config.verify_commands`, and only then
    squash-merges with `--match-head-commit $HEAD`. After a merge it runs `cleanup-wt --post-merge`
    when the `.claude/hooks/cleanup-wt.py` hook is installed (local only; a cleanup failure never changes the exit). Route by exit code:
      9 → verification-readiness: halt the run and preserve card, approval, claims, and worktree. Repair `config.verify_commands` with the project's real checks, then restart explicitly. Never bounce to Build, retry a rebase, or bypass the gate.
-     0 → merged; continue to step 4
+    77 → card-halt (fork F12): a lane read for this card failed, nothing merged. Leave the card
+          in its column, make no more GitHub calls for it, report `failed` with detail
+          `card-halt: …`; it waits for `super-board-github-read.py --resume --card <N>`
+     0 → merged; continue to step 4. Copy every `flaky: <test> passed on rerun (first-run
+          log: <path>)` stdout line (fork F17: a failed Browser test passed its one rerun)
+          into the PR's handoff comment
      2 → the branch no longer builds against the base → **rebase pass** (see below)
      3 → GitHub refused after a green verify (branch protection, required check)
           → Blocked with the §4 template; this one really is a human's
@@ -503,11 +546,46 @@ on the base branch**.
           verifies their permission and the head before resuming Review. For exits
           7 and 8, copy the gate's `approval-request:` line into the canonical issue
           block; link it from the PR without duplicating the request.
+     Exits 20–22 come only when the config has `ci_required_checks` (fork F1, "CI-green gate" below):
+     20 → CI failed on $HEAD. Stdout has `ci-failed: <check> (<conclusion>)` lines. **Build
+          pass**, not Blocked: `gh pr ready --undo <PR>`, label the issue `loop:ci-fix-N`,
+          move the card Review → Ready, comment on the PR with the failing check names and
+          run links. A rebase pass (exit 2/5) does not count toward N. At
+          `config.ci_fix_cap` (default 3) → Blocked with the 🙋 template.
+     21 → CI pending, including a required check that has not reported (missing or SKIPPED).
+          Stdout has `ci-pending:` lines. Leave the card in **Review** and the PR as it is. End the
+          Reviewer report with `pinned head: <sha>` and `ci-pending since <time>` (first
+          seen for that head). Past `config.ci_pending_timeout_min` (default 45) → Blocked
+          🙋, reason "CI never finished".
+     22 → CI cannot start (`ci-cannot-start:` — STARTUP_FAILURE, e.g. exhausted Actions
+          budget). Card → **Blocked** with the 🙋 template; `To unblock` = fix the runner or
+          budget, then comment `done`. Never merge on local evidence.
+     Exit 23 comes only when the config has `adversarial_reviewer.enabled` (fork F16):
+     23 → no passing Adversarial review on this head: run the Adversarial step. Stdout has
+          one `adversarial-missing:` / `adversarial-pending:` / `adversarial-failed:` line.
+          Leave the card in **Review**, run the Adversarial step on $HEAD (it sets the
+          `super-review/adversarial` status), route its findings (step 2b), re-run the gate once this round. Never set
+          the status yourself, except with the runner's `--dispute <proof file>` (success "Claude dispute") when you
+          dispute every blocking Gemini finding on this head with file:line proof.
    → do NOT leave a card in Review on exit 2, 3, 5, 7 or 8. A card left in Review is
      re-picked next tick and re-reviewed forever, which is the re-dispatch waste
      tracked in issue #10. Exits 4 and 6 are the exceptions: 4 simply queued, and
-     6 needs a fresh review of a commit nobody has reviewed yet.
+     6 needs a fresh review of a commit nobody has reviewed yet. Exit 77 is not a
+     re-pick risk: every backend skips a card-halted card until its marker is cleared.
+   → fork F1: the same holds for exits 20 and 22. Exit 21 is a third exception: it
+     waits on CI in Review. Exit 23 (fork F16) is a fourth: the Adversarial step runs in Review.
 ```
+
+**CI-green gate (fork F1).** On only when the config has `ci_required_checks`. Then:
+
+- **Gate-only re-ask.** The last Reviewer report on the PR (step 3b's lookup) ends with
+  `pinned head: <sha>` and `ci-pending since <time>`, and the PR head is still that sha → this
+  pass only re-runs the gate with `--expect-head <pinned head>` and routes its exit. No new
+  review, no evidence push, no worktree.
+- **Draft on the way back.** A Reviewer bounce to Ready or QA, a rebase pass (exit 2 or 5)
+  and a CI fix (exit 20) run `gh pr ready --undo <PR>` first, so a project whose CI skips
+  drafts starts no CI run for the pass that follows. Exits 6, 7, 21, 22 and 23 leave the PR's
+  state as it is.
 
 **Ordering invariant.** `Done` means "merged" — or closed as not planned on purpose, with a 🤷
 comment (there is no Skipped column). If step 3 cannot be satisfied, the card goes to Blocked,
@@ -523,7 +601,7 @@ Every lane writes BOTH on every exit, in the comment format of writing-standard.
 Did: <one line>
 ✅ Done: <what passed or landed, with sha / file:line / command>
 ❌ Not done: <what failed or was skipped, and why>   (omit when nothing)
-Next: <builder | qa | reviewer | Eric | none>
+Next: <builder | qa | reviewer | @<operator> | none>
 ```
 
 - Role = who writes it: `builder` · `qa` · `reviewer` · `collect` · `orchestrator`. Label for a
@@ -531,7 +609,9 @@ Next: <builder | qa | reviewer | Eric | none>
 - ≤ 8 lines. Evidence before prose. An unchecked thing is never implied to pass.
 - NEVER list changed files — the PR shows them. No restating the issue, no adjectives.
 - Machine lines go last and do not count: `Local tests:` (Tester and Builder, the exact command
-  the Reviewer reruns), `gh-quota-on-exit:`, `blocked-by:`.
+  the Reviewer reruns), `size: N / cap` (Builder, first build and rebuild: the `report` of the
+  local size count), `gh-quota-on-exit:`, `blocked-by:`, and on a tool-run build
+  `Rules kept:` / `Rules dropped:` (each rule, and why it was dropped).
 - Run the prose through `humanizer` when installed (else the plain-words rules in
   writing-standard.md).
 - The **issue comment** is the same header plus the PR link; the PR comment carries the detail.
@@ -545,7 +625,21 @@ Did: added /api/stream and the client SSE consumer; no schema change, no new dep
 ❌ Not done: AC2 TTFB under load — no load harness here
 Next: qa
 Local tests: npm test --run streaming
+size: 312 / 350
 gh-quota-on-exit: graphql=4120/5000 rest=4870/5000
+```
+
+Builder exit (PR), tool run (super-build → "Tool run (Semantic rewrite)"):
+
+```
+[builder] [report] ✅ built · round 1
+Did: ran rector over app/ in its own commit `def5678`; one hand fix-up `0a1b2c3`
+✅ Done: AC1 strict comparisons applied · full suite green before and after
+Next: qa
+Local tests: vendor/bin/phpunit
+size: 188 / 350
+Rules kept: StrictComparisonRector
+Rules dropped: ThrowWithPreviousExceptionRector — swaps a rethrow's message and code on an untested path; no AC asks for it
 ```
 
 Builder exit (issue):
@@ -681,7 +775,7 @@ function. Three cards lost a wave to a mechanical edit.
 [ ] comment on the PR: which files conflicted, or which verify command failed, and its output
 ```
 
-The Builder picks it up as an ordinary pass, routes `mattpocock-skills:resolving-merge-conflicts`,
+The Builder picks it up as an ordinary pass, resolves any conflict itself (no dedicated skill),
 and pushes. Its finish line is a **green verification**, not an empty `git diff --diff-filter=U`:
 when a shared interface grows on both sides, the files git merged cleanly are where most of the
 work is. In the run above, thirteen conflict hunks were followed by ten further files that merged
@@ -716,6 +810,28 @@ Before planning any wave, `super-board-wave-plan.sh` reports five lists the orch
 - **`flag`** — cards whose `## Blocked by` section could not be parsed. Leave them where they are
   and comment asking for the line to be fixed, quoting the `why`. Never guess: a card treated as
   free on an unreadable line gets built against a base that does not have what it needs.
+
+With `max_open_prs` in the config (fork F6), three more lists, plus `openPrs` `{cap, count, room}`
+and `capped` (fresh Ready cards the cap held back):
+
+- **`prQueue`** — `Blocked` cards that hold an open PR. Nothing to move: it is the human's queue,
+  and each one cleared frees a slot under the cap.
+- **`humanMerged`** — `Blocked`, `Review` or `QA` cards whose closing PR (branch `issue-<N>-`,
+  body closes `#N`) has merged and that have no open PR left: a human merged it by hand, and
+  `Closes #N` does nothing for a PR into a non-default branch. First read the issue timeline
+  (`gh api repos/<repo>/issues/<N>/timeline`); a `reopened` event after `mergedAt` means the
+  card has new work, so leave it and comment. Otherwise do what merge step 4 does after a robot
+  merge: close the issue if open, move the card to **Done**, rewrite `status`, append the
+  `history` row, post `[reviewer] [report] ✅ merged` naming the PR and sha, and remove
+  `needs-you` from the issue and the PR. A PR that only says `Refs #N` never lands here.
+- **`staleNeedsYou`** — `Done` cards still labelled `needs-you`. Remove the label from the issue
+  and from every PR in `prs`. No comment.
+
+With `--host <name>` (fork F9; run-workflow.md → "Hosts"), every list above covers only this
+run's cards, and four more arrive: `releaseClaims` (the crash sweep's only targets), `relabel`
+(takeover: remove `from`, add `to` before Claim), `otherHost` (takeover: another Host's in-flight
+cards, report only, reason `other-host`) and `doneHostLabels` (remove the `host:*` labels from
+Done cards, no comment).
 
 **Why the sweep exists.** `Blocked` used to be terminal. A card parked naming the issue it waited
 for, that issue later merged, and nothing ever read the note back — the run's own done-condition

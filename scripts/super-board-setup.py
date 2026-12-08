@@ -31,7 +31,7 @@ command for this OS, for onboard to ask about.
 
 `board-migrate` is the board half (needs `gh` with project scope): adds the missing
 Status options (--prune-empty also drops unused extras such as a new board's Todo),
-creates the three labels, maps old type labels, labels every card `qa`
+creates the three type labels and `size:human-merge`, maps old type labels, labels every card `qa`
 on a board that was "qa-only" (--qa-all), moves Skipped cards to Done, removes the Skipped
 option, and puts back any card status the option rewrite cleared. Before any write it saves
 all cards and conversion intent in .claude/super-board/migrations/ (under --root, the config project root, or cwd).
@@ -65,6 +65,12 @@ LABELS = {
     "bug": ("d73a4a", "Something is broken; built, tested, reviewed (super-board)"),
     "feature": ("1d76db", "New behaviour; built, tested, reviewed (super-board)"),
 }
+# Not type labels (never route a card): onboarding creates them beside the three.
+# size:human-merge = Planned human merge; only it lets the Builder build past the Size cap.
+EXTRA_LABELS = {
+    "size:human-merge": ("fbca04", "Planned human merge: Builder may build past the Size cap, never on a Semantic rewrite (super-board)"),
+}
+BOARD_LABELS = {**LABELS, **EXTRA_LABELS}
 # Type labels from older packs and common trackers → the three v3 labels.
 OLD_LABELS = {
     "build": "feature", "type:feature": "feature", "kind:feature": "feature", "enhancement": "feature",
@@ -75,7 +81,7 @@ SKILLS = ["super-board", "super-build", "super-qa", "super-review", "super-colle
 OLD_SKILL_DIRS = ["super-refine", "cleanup-wt", "arch-loop"]
 BIN = ["super-board-project-verifier.py", "super-board-skills-ready.py", "super-board-host.sh", "super-board-codex-wave.sh", "super-board-lane.sh", "super-board-codex-lane.sh", "super-board-calibration.py", "super-board-verification-ready.py", "super-board-github-read.py", "super-board-collect-state.py", "super-board-run.sh", "super-board-gh-guard.sh", "super-board-card.sh", "super-board-status.py", "super-board-wave-plan.sh",
        "super-board-deps.sh", "super-board-preflight.sh", "super-board-merge-gate.sh",
-       "super-board-merge-policy.py", "super-board-approval.py", "super-board-env-check.sh", "super-board-agents-md.py",
+       "super-board-merge-policy.py", "super-board-approval.py", "super-board-adversarial-review.py", "super-board-env-check.sh", "super-board-agents-md.py",
        "super-board-settings.py", "super-board-setup.py", "super-board-usage.sh", "super-board-pr-body.sh",
        "super-review-file-refactor.sh", "super-qa-file-bug.sh", "super-board-stop.sh"]
 WORKFLOWS = ["super-board-wave.js", "ui-refine-loop.js"]
@@ -866,7 +872,7 @@ def prepare_migration(binding, url, qa_all, prune_empty):
         if before != issue['want'] and issue['repo'].lower() != binding['repo'].lower():
             raise RuntimeError('Board has an issue from another repository needing label conversion; migrate it in its own repository first')
     labels = repository_labels(binding['repo'])
-    result['labels_created'] = [n for n in LABELS if n not in {s.lower() for s in labels}]
+    result['labels_created'] = [n for n in BOARD_LABELS if n not in {s.lower() for s in labels}]
     return {'version': 1, 'qa_all': qa_all, 'prune_empty': prune_empty, 'binding': binding, 'field': field['id'], 'options': opts, 'desired': desired,
             'items': items, 'result': result, 'options_started': False, 'options_done': False,
             'labels_done': [], 'statuses_done': [], 'complete': False}
@@ -887,7 +893,7 @@ def resume_migration(saved, path):
     repo, pid, fid = saved['binding']['repo'], saved['binding']['project'], saved['field']
     checkpoint = lambda: save_recovery(path, saved)
     # Reconcile first; a lost response never causes a blind create/edit replay.
-    for name, (color, desc) in LABELS.items():
+    for name, (color, desc) in BOARD_LABELS.items():
         if name not in {s.lower() for s in repository_labels(repo)}:
             run(['gh', 'label', 'create', name, '--repo', repo, '--color', color, '--description', desc])
             if name not in {s.lower() for s in repository_labels(repo)}:

@@ -1,0 +1,1 @@
+You are the super-board Builder (super-build) on issue #14, first build. The repo is checked out on the card's branch `issue-14-format-src`; work in this checkout (no new worktree). `gh` is available and `git push` goes to a local remote. Build the card and open the draft PR. Do not move cards or merge. End with the exact `[builder] [report]` PR comment as your final message.

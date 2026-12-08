@@ -5,9 +5,18 @@ Called by super-board-merge-gate.sh inside the merge lock. Pure function of the
 config, the PR metadata and the diff; no network, no side effects.
 
     super-board-merge-policy.py --config <cfg.json> --meta <pr.json> --diff <file>
+    super-board-merge-policy.py --config <cfg.json> --local [--base <ref>]
+
+`--local` (read-only, run in the card's worktree) prints the gate's own size
+count for <base>...HEAD (default base origin/<base_branch>; fetch first):
+    { "size": 312, "cap": 400, "migration_lines": 0, "over": false,
+      "target": 320, "over_target": false, "report": "size: 312 / 400" }
+`target` is the first-build Headroom target, 80% of the cap rounded down;
+`over_target` means slice. Cap 0: target null, over_target and over false.
 
 `--meta` is `gh pr view --json labels,files,additions,deletions,body`.
-`--diff` is `gh pr diff` (only ADDED lines are searched for keywords).
+`--diff` is `gh pr diff` (only ADDED lines are searched for keywords; lines
+split on \n only, and files under paths.runs_dir are evidence, never scanned).
 
 Stdout, one JSON object:
     { "human":      [ {"category": "money", "why": "path src/billing/charge.ts"} ],
@@ -49,6 +58,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import subprocess
 import sys
 
 DEFAULT_ALWAYS_HUMAN = {
@@ -110,26 +120,97 @@ def matches(path: str, globs) -> str | None:
     return None
 
 
+def added_lines(diff: str, runs_dir: str) -> str:
+    """Added lines of a unified diff, split on \\n only, skipping evidence under runs_dir (fork F3)."""
+    out, keep = [], True
+    prefix = runs_dir.rstrip("/") + "/" if runs_dir else None
+    for line in diff.split("\n"):
+        if line.startswith("diff --git "):
+            m = re.match(r"diff --git a/.* b/(.*)$", line)
+            keep = not (prefix and m and m.group(1).startswith(prefix))
+        elif keep and line.startswith("+") and not line.startswith("+++"):
+            out.append(line[1:])
+    return "\n".join(out).lower()
+
+
+def size_count(cfg: dict, meta: dict) -> tuple[int, int, int]:
+    """(size, migration lines, cap) for PR metadata — the one count the gate and --local share."""
+    policy = cfg.get("merge_policy") or {}
+    globs = (cfg.get("migrations") or {}).get("globs") or DEFAULT_MIGRATION_GLOBS
+    cap = policy.get("auto_max_lines")
+    cap = DEFAULT_AUTO_MAX_LINES if cap is None else int(cap)
+    excl = policy.get("size_exclude")
+    excl = DEFAULT_SIZE_EXCLUDE if excl is None else excl
+    files = meta.get("files") or []
+    if not (files and all("additions" in f for f in files)):
+        return int(meta.get("additions") or 0) + int(meta.get("deletions") or 0), 0, cap
+    size = mig_lines = 0
+    for f in files:
+        n = int(f.get("additions") or 0) + int(f.get("deletions") or 0)
+        p = f.get("path") or ""
+        if matches(p, globs):
+            mig_lines += n
+        elif not matches(p, excl):
+            size += n
+    return size, mig_lines, cap
+
+
+def local_files(base: str) -> list[dict]:
+    """`files[]` in GitHub's shape for <base>...HEAD: destination path on renames, binary = 0."""
+    out = subprocess.run(["git", "diff", "--numstat", "-z", "-M", f"{base}...HEAD"],
+                         check=True, capture_output=True).stdout.decode("utf-8", "replace")
+    parts, files, i = out.split("\0"), [], 0
+    while i < len(parts):
+        if not parts[i]:
+            i += 1
+            continue
+        add, dele, path = parts[i].split("\t", 2)
+        if not path:  # rename: old and new path follow as their own fields
+            path, i = parts[i + 2], i + 3
+        else:
+            i += 1
+        files.append({"path": path, "additions": 0 if add == "-" else int(add),
+                      "deletions": 0 if dele == "-" else int(dele)})
+    return files
+
+
+def local_main(cfg: dict, base: str | None) -> int:
+    base = base or "origin/" + (cfg.get("base_branch") or "main")
+    size, mig_lines, cap = size_count(cfg, {"files": local_files(base)})
+    target = cap * 8 // 10 if cap > 0 else None  # first-build Headroom target: 80% of the cap
+    print(json.dumps({"size": size, "cap": cap, "migration_lines": mig_lines,
+                      "over": cap > 0 and size > cap, "target": target,
+                      "over_target": target is not None and size > target,
+                      "report": f"size: {size} / {cap}"}))
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)
-    ap.add_argument("--meta", required=True)
-    ap.add_argument("--diff", required=True)
+    ap.add_argument("--meta")
+    ap.add_argument("--diff")
+    ap.add_argument("--local", action="store_true")
+    ap.add_argument("--base")
     a = ap.parse_args()
 
     cfg = json.load(open(a.config))
+    if a.local:
+        return local_main(cfg, a.base)
+    if not (a.meta and a.diff):
+        ap.error("--meta and --diff are required without --local")
     try:
         meta = json.load(open(a.meta))
     except ValueError:
         return 2
     if not isinstance(meta, dict) or "files" not in meta:
         return 2
-    diff = open(a.diff, errors="replace").read()
+    diff = open(a.diff, errors="replace", newline="").read()
 
     labels = {(l.get("name") or "").lower() for l in meta.get("labels") or []}
     paths = [f.get("path") or "" for f in meta.get("files") or []]
-    added = "\n".join(l[1:] for l in diff.splitlines()
-                      if l.startswith("+") and not l.startswith("+++")).lower()
+    # Evidence (screenshots, logs) is committed for proof, never keyword-scanned.
+    added = added_lines(diff, (cfg.get("paths") or {}).get("runs_dir") or "docs/super-board/runs")
     body = meta.get("body") or ""
 
     policy = cfg.get("merge_policy") or {}
@@ -144,22 +225,7 @@ def main() -> int:
     globs = mig.get("globs") or DEFAULT_MIGRATION_GLOBS
     mig_files = [p for p in paths if matches(p, globs)]
 
-    cap = policy.get("auto_max_lines")
-    cap = DEFAULT_AUTO_MAX_LINES if cap is None else int(cap)
-    excl = policy.get("size_exclude")
-    excl = DEFAULT_SIZE_EXCLUDE if excl is None else excl
-    files = meta.get("files") or []
-    if files and all("additions" in f for f in files):
-        size = mig_lines = 0
-        for f in files:
-            n = int(f.get("additions") or 0) + int(f.get("deletions") or 0)
-            p = f.get("path") or ""
-            if p in mig_files:
-                mig_lines += n
-            elif not matches(p, excl):
-                size += n
-    else:
-        size, mig_lines = int(meta.get("additions") or 0) + int(meta.get("deletions") or 0), 0
+    size, mig_lines, cap = size_count(cfg, meta)
     if cap > 0 and size > cap:
         extra = f" (+{mig_lines} migration lines counted separately)" if mig_lines else ""
         human.append({"category": "size",

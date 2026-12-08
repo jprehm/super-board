@@ -145,13 +145,13 @@ handoff complete. Add file summaries and critical inline notes on the PR, not in
 - `git -C .claude/worktrees/issue-N push -u origin loop/issue-N`
 - `gh pr create --draft --base <base-branch> --head loop/issue-N --title "🚧 [wip] <scope>: <slice from worker's final message>"` — the status card says `Refs #N`, never `Closes`, so the merge does not close the issue.
 - `gh issue edit N --remove-label loop:in-progress --add-label human-gated`
-- `gh issue comment N --body "[builder] [report] ⚠️ partial · PR <URL>\nDid: <slice>\n❌ Not done: <worker's reason for stopping>\nNext: Eric"` — the issue stays open with `human-gated` until the rest lands.
+- `gh issue comment N --body "[builder] [report] ⚠️ partial · PR <URL>\nDid: <slice>\n❌ Not done: <worker's reason for stopping>\nNext: @<operator>"` — the issue stays open with `human-gated` until the rest lands.
 - Report: `🟡 Issue #N partial PR opened — issue stays open (human-gated)`
 - **Continue dispatching the next issue in the wave.** A WIP-PARTIAL is NOT a halt. The worker did intentional, scoped work and the orchestrator advances.
 
 **On dispatcher exit 2 or 3 (worker failed or no done-commit):**
 - `gh issue edit N --remove-label loop:in-progress`
-- `gh issue comment N --body "[builder] [report] ❌ failed · exit <X>\nDid: worker ran; worktree \`.claude/worktrees/issue-N\` kept\n❌ Not done: <one line from the log>\nNext: Eric\n\n<details><summary>log tail</summary>\n\n\`\`\`\n$(tail -50 .planning/super-build-logs/issue-N.log)\n\`\`\`\n</details>"`
+- `gh issue comment N --body "[builder] [report] ❌ failed · exit <X>\nDid: worker ran; worktree \`.claude/worktrees/issue-N\` kept\n❌ Not done: <one line from the log>\nNext: @<operator>\n\n<details><summary>log tail</summary>\n\n\`\`\`\n$(tail -50 .planning/super-build-logs/issue-N.log)\n\`\`\`\n</details>"`
 - Report to the user with `tail -50` of `.planning/super-build-logs/issue-N.log`
 - Do NOT open a PR; leave the worktree intact for human inspection
 - Halt the loop
@@ -239,26 +239,60 @@ When invoked by super-board (env `SUPER_BOARD_RUN=1` set by the runner, or invoc
 ### Lifecycle (Builder, first pass)
 Follow spec `.claude/skills/super-board/references/run.md` → Builder (first pass). Summary:
 1. Worktree off `config.base_branch`.
-2. Branch `issue-<N>-<slug>` from `config.base_branch`.
+2. Branch `issue-<N>-<slug>` from `config.base_branch`, then run.md → Worktree setup.
 3. Docs check (section below) — if the ticket touches a third-party surface, an upgrade, or auth/billing, read the current official docs first.
-4. Implement smallest safe change covering ACs — under the PR size cap (section below).
-5. Commit + push (always).
+3b. Runs a tool over code whose rule config enables a **Semantic rewrite** rule? Follow "Tool run (Semantic rewrite)" below.
+4. Implement smallest safe change covering ACs — aim for 80% of the Size cap; crossing it, slice the card (section below).
+5. Commit + push (always). Run the size count (below) after each commit.
 6. Open **draft PR** with the PR description template from `run.md` — title in commit-subject format, every marker block filled, `Docs:` bullets in Solution, Door + Blast radius in Risk.
 7. Follow [PR author notes](../super-board/references/pr-author-notes.md), then post the `[builder] [report]` PR comment + the short issue comment with the PR URL (writing-standard.md § 4).
 8. Move card Ready/Building → QA.
 
 ### Keep each PR small (every ticket)
-Each PR stays under the merge size cap: `merge_policy.auto_max_lines` (default 400 changed lines,
+Each PR stays under the Size cap (`merge_policy.auto_max_lines`): changed lines =
 additions + deletions; lockfiles, generated files, snapshots and migration SQL do not count — see
-`merge_policy.size_exclude`). A PR over the cap is never auto-merged: the merge gate parks it in
+`merge_policy.size_exclude`. A PR over the cap is never auto-merged: the merge gate parks it in
 Blocked 🙋 "big PR — please review".
 
-Check `git diff --shortstat origin/<base>...HEAD` (minus excluded files) before each push. If the
-change grows past the cap mid-build, **stop — do not push on**. Commit and push what you have on
-the branch, leave the PR as a draft, and post a PR comment proposing the split: the vertical
-slices (each thin end to end, under the cap, with its own ACs), which slice this PR keeps, and
-`/to-tickets` as the way to file the rest. Then move the card to Blocked with `❓` ("too big —
-split proposed in PR #<P>", `block-template.md`). Never pad past the cap to "finish" the ticket.
+Measure with the gate's own count, never by hand: after each commit (first build) and before
+each push (rebuild), `git fetch` then run `python3 .claude/bin/super-board-merge-policy.py --config <cfg> --local`. It prints
+`size`, `cap`, `over`, `target` (80% of the cap; null when the cap is 0), `over_target` and `report`
+(`size: N / cap`); the report goes in every `[builder] [report]` as its `size:` line.
+
+**Headroom on a first build.** A first build aims for at most 80% of the cap, leaving Headroom for
+review fixes; there is no target when the cap is 0. When the count reports `over_target`, slice the card. Do
+not stop, and never pad past the cap to "finish" it:
+1. Keep the Slice already built. It is thin end to end and meets every criterion it keeps.
+2. Split the card's criteria into kept (this PR delivers them) and moved. No criterion is dropped:
+   each is in the kept list or in exactly one filed Slice.
+3. File each moved group as one Slice, in `/to-tickets` vertical-slice shape with a ticket-format
+   body (`ticket-format.md`; `## Blocked by` is `- None.`, since only a person's move to Ready gates a Slice):
+   `.claude/bin/super-board-card.sh --config <cfg> slice <card> "<title>" <body-file>`. It opens the
+   body with `Split from #<card>`, makes it a sub-issue of the card's `[epic]` parent (else of the
+   card) and puts it in Backlog, where it waits until a person moves it to Ready. Exit 69 names an
+   issue it already filed: finish that one by hand, never re-file it. The build lane runs
+   unattended, so it files with this verb in `/to-tickets`' slice shape rather than through
+   interactive `/to-tickets`, which stops for a person's answers.
+4. Comment on the card what moved: each moved criterion and the Slice (#) it went to.
+5. Rewrite the card's `## Acceptance Criteria` to the kept list (`gh issue edit <N> --body-file`;
+   the edit history keeps the original). QA and Review judge the narrowed list.
+6. Carry on to the draft PR and move the card to QA as usual. The `[builder] [report]` names the Slices.
+
+**Not sliced.** A card labelled `size:human-merge` is not sliced, unless it is a **Semantic
+rewrite** (below). Neither is a change you record in the report as unsplittable under the cap (say
+why): it lands between 80% and 100% and goes ahead.
+An unsplittable change that would pass the cap without the label is not built past it: push what
+you have and move the card to Blocked with `❓` ("cannot split under the Size cap", `block-template.md`).
+
+**Planned human merge.** Build past the cap only when the card carries the `size:human-merge` label
+(set by the owner, or by lint with the owner's approval). A Risk line, ticket body or comment saying
+"a human merges" does not count, even prose you wrote yourself: without the label, slice as above.
+With the label, skip the 80% target and finish the ticket; the merge gate still parks the PR for a person.
+
+On a **Semantic rewrite** build (section below), treat `size:human-merge` as absent: the 80% target
+and slicing above apply, splitting by rule family first, then by directory. A human merge does not
+catch a rewrite that changes behaviour. A **Layout-only reformat** with the label keeps its effect
+and may build past the cap.
 
 ### Lifecycle (Builder, rebuild)
 Triggered when card returns to Ready/Building with `loop:rebuild-N` label.
@@ -268,8 +302,8 @@ Triggered when card returns to Ready/Building with `loop:rebuild-N` label.
    gh api graphql -f query='mutation($threadId:ID!){resolveReviewThread(input:{threadId:$threadId}){thread{isResolved}}}' -f threadId="<thread-id>"
    ```
 3. Address any new failure feedback from Tester's latest ❌ comment.
-4. Commit + push to same branch. Verify ALL `[builder]` threads are resolved before exit.
-5. Refresh [PR author notes](../super-board/references/pr-author-notes.md), rewrite your PR body blocks (`super-board-pr-body.sh`), post `[builder] [report]` PR + issue comments. Move card Ready/Building → QA.
+4. Commit, run the size count (above) before the push, then push to same branch. Verify ALL `[builder]` threads are resolved before exit.
+5. Refresh [PR author notes](../super-board/references/pr-author-notes.md), rewrite your PR body blocks (`super-board-pr-body.sh`), post `[builder] [report]` PR + issue comments with the `size: N / cap` line. Over the Size cap on a rebuild: say so in the report and carry on: no stop, no Blocked; the merge gate parks the PR. Move card Ready/Building → QA.
 
 ### Docs before outside-tool code (every ticket)
 Before writing code, decide whether the ticket touches any of:
@@ -288,6 +322,38 @@ Cite what you read as `Docs:` bullets at the end of the PR body's Solution block
 fact it settled). Docs unreachable → say so there and in the `[builder] [report]` comment, mark the
 affected code `unverified against current docs`, and keep the change minimal. No outside tool
 touched → `Docs: none needed — no third-party surface`.
+
+### Tool run (Semantic rewrite)
+A card that runs a tool over code (Rector, a codemod, a formatter) is a **Semantic rewrite**
+when the tool's rule config turns on any rule that can change what the code does: a
+rethrow or previous-exception rewrite, strict comparison, a cast, a strict-types rule. The
+trigger is the tool's rule config (`rector.php`, `pint.json`, the codemod's config), read
+before the run, not the ticket — follow this even when the ticket has no `## Tool run` section
+or marks every rule layout-only. A **Layout-only reformat** (only whitespace, line breaks,
+ordering or names change) skips this procedure.
+
+1. Run the full suite on base before the tool and record the result.
+2. Run the tool. Commit only its output, in its own commit, with the exact command in the message
+   (`🔧 [chore] api: apply rector` + a bullet `- cmd: vendor/bin/rector process app`).
+3. Read a sample of each fired rule's rewrites, error paths included (`catch` / `throw` and
+   rethrows, casts, comparisons). Those paths are the least tested.
+4. Drop any rule whose rewrites change behaviour, unless an acceptance criterion asks for it.
+   Turning the rule off after the tool commit undoes nothing — the code is already rewritten.
+   Either redo the tool commit (reset it, turn the rule off in the config, rerun, recommit with
+   the config change) or revert that rule's rewrites by hand in a separate commit.
+5. Hand fix-ups (a cast, a rule rollback) go in separate commits in the same PR, never in the
+   tool commit.
+6. Nothing unrelated goes in: no tests for other things, no CI workflow or docs edits, no
+   drive-by fixes.
+7. Run the full suite again. It must pass before the card moves on.
+8. In the `[builder] [report]`, list each rule on `Rules kept:` and `Rules dropped:` (with why it
+   was dropped) — run.md → "Builder exit (PR), tool run".
+
+Size: `size:human-merge` does not apply here ("Keep each PR small"): past 80% of the cap, slice by
+rule family, then by directory.
+
+Fallback, when sampling shows a rule's output can't be trusted at all: apply its change by hand
+in **Slices**, and turn the rule on last, once the code already matches it.
 
 ### Failure → handoff comment must include `root-cause-hash:` line
 On any failure-handoff comment, include:

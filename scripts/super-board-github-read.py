@@ -9,6 +9,29 @@ Mutations never enter this retry helper. For the agent-facing kinds in FORMS, a
 payload that fails its shape on every attempt is the caller's malformed read, not
 an outage: that call exits 64 with the valid form and the run keeps going. Scripts
 whose commands are fixed set SB_GITHUB_READ_STRICT=1 to keep halting on it.
+
+Fork F3: the same holds, for any kind, for an unknown JSON field, a 404 or an
+unresolvable PR/issue number, gh's refusal to print escape codes, `--slurp` with
+`--jq`, and literal {owner}/{repo} inside a GraphQL query string. Auth,
+permission, rate-limit and timeout failures still halt; STRICT halts on all of
+them. A `pr diff` read allows escape sequences, and a metadata read pages a file
+list over 100 from REST.
+
+Fork F12 (keystone #808): a lane passes `--card <N>` on its reads and checks. A read that
+fails for a lane-only cause (timeouts, server errors, a bad query, incomplete
+evidence) writes `github-halt-card-<N>.json` beside the shared marker and exits 77:
+that card stops, `--check --card <M>` for any other card still exits 0, and the
+planner flags the card. Auth, permission and rate-limit failures, `--halt`, and any
+SB_GITHUB_READ_STRICT=1 caller still write the board-wide marker and exit 79.
+`--resume --card <N>` rechecks that card's failed read and archives only its marker;
+`--card-halts` prints the live card markers as {"<N>": record}.
+`--card <N> --prompt` prints the card-scope rule every lane prompt carries (fork F13, keystone #1003).
+
+Fork F17 (keystone #1245): run from a folder that is not a git checkout (a lane's
+temp folder), the helper falls back to the checkout it lives in, the real path behind
+`.claude/bin/`. gh runs there and the halt markers land there, so the planner and
+every other lane see them. gh refusing for lack of a repository fails that one call
+(exit 64): retrying cannot fix where the helper was run from.
 """
 from __future__ import annotations
 
@@ -22,10 +45,22 @@ import sys
 import time
 
 HALTED = 79
+CARD_HALTED = 77
+# The one card-scope rule for lane prompts (fork F13, keystone #1003). The legacy claude-p runner and
+# the Codex lane print it with --prompt. The Workflow runtime cannot run a script,
+# so super-board-wave.js CARD_READS repeats it; tests/test_lane_prompts.py keeps them equal.
+CARD_SCOPE = ('Card scope: add --card {card} (before --kind) to every super-board-github-read.py read and --check '
+              'for this card. Exit {card_halted} (from the helper or the merge gate) means only card #{card} halted: '
+              'make no more GitHub calls for it, preserve worktree/card/approval/claims, and report status=failed '
+              'with detail beginning "card-halt:" (never halted); the run continues. Exit {halted} still halts the run.')
 
 
 class ReadHalted(Exception):
     pass
+
+
+class CardHalted(ReadHalted):
+    """One card's reads stopped; the board keeps running."""
 
 
 class GitHubErrors(ValueError):
@@ -46,6 +81,7 @@ FORMS = {
              'if you pushed in between, re-take the metadata'),
     'state': 'issue view <N> --json state --jq .state',
     'merge-state': 'pr view <N> --json state,headRefOid,mergeCommit',
+    'checks': 'pr view <N> --json headRefOid,statusCheckRollup',
     'prs-open': 'pr list --state open --json number,title,body,url,headRefName,files',
     'prs-merged': 'pr list --state merged --json number,title,body,url',
     'issues-closed': 'issue list --state closed --json number,title,body,stateReason',
@@ -57,11 +93,29 @@ FORMS = {
 }
 
 
+def checkout_root(path):
+    """The top of the git checkout holding path, or None."""
+    try:
+        result = subprocess.run(['git', 'rev-parse', '--show-toplevel'], capture_output=True,
+                                text=True, timeout=5, cwd=path)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return Path(result.stdout.strip()) if result.returncode == 0 and result.stdout.strip() else None
+
+
+def repo_path():
+    """SB_REPO_PATH or the working folder; outside a checkout, the checkout this script lives in."""
+    start = Path(os.environ.get('SB_REPO_PATH') or Path.cwd())
+    if checkout_root(start):
+        return start
+    return checkout_root(Path(__file__).resolve().parent) or start
+
+
 def halt_path():
     override = os.environ.get('SB_GITHUB_HALT_FILE')
     if override:
         return Path(override)
-    cwd = Path(os.environ.get('SB_REPO_PATH') or Path.cwd())
+    cwd = repo_path()
     result = subprocess.run(['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'],
                             capture_output=True, text=True, timeout=5, cwd=cwd)
     if result.returncode != 0:
@@ -73,21 +127,43 @@ def halt_path():
     return state / 'github-halt.json'
 
 
-def check_halt():
+def card_halt_path(card):
+    return halt_path().parent / f'github-halt-card-{card}.json'
+
+
+CARD_MARKER = re.compile(r'github-halt-card-([1-9][0-9]*)\.json')
+
+
+def card_halts():
+    """Live card markers only; archived ones carry a timestamp suffix and never match."""
+    folder = halt_path().parent
+    if not folder.is_dir():
+        return {}
+    return {match[1]: json.loads(entry.read_text()) for entry in sorted(folder.iterdir())
+            if (match := CARD_MARKER.fullmatch(entry.name))}
+
+
+def check_halt(card=None):
     if halt_path().exists():
         raise ReadHalted('GitHub reads are halted; inspect the saved reason and explicitly restart the run')
+    if card is not None and card_halt_path(card).exists():
+        raise CardHalted(f'GitHub reads for card #{card} are halted; this card stops, the run continues. '
+                         f'Fix the read, then --resume --card {card}')
 
 
-def halt(reason, attempts, operation=None):
-    path = halt_path()
+def halt(reason, attempts, operation=None, card=None, board=True):
+    """Board-wide unless a lenient lane read for one card failed for a lane-only cause."""
+    scoped = card is not None and not board and lenient()
+    path = card_halt_path(card) if scoped else halt_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     # Exclusive creation keeps the first failure's evidence when workers trip together.
     try:
         with path.open('x') as stream:
-            json.dump({'reason': reason, 'attempts': attempts, 'at': int(time.time()), 'operation': operation}, stream)
+            json.dump({'reason': reason, 'attempts': attempts, 'at': int(time.time()), 'operation': operation,
+                       **({'card': card} if scoped else {})}, stream)
     except FileExistsError:
         pass
-    raise ReadHalted(reason)
+    raise (CardHalted if scoped else ReadHalted)(reason)
 
 
 def read_only(args):
@@ -119,13 +195,104 @@ def read_only(args):
     return True
 
 
+def rate_limited(text):
+    return re.search(r'rate limit|secondary rate|HTTP 429', text, re.I) is not None
+
+
+def access_error(text):
+    """Every lane fails the same way on these, so they always halt the board."""
+    return re.search(r'HTTP 40[13]|Bad credentials|requires authentication|Resource not accessible|'
+                     r'missing required scopes', text, re.I) is not None
+
+
 def permanent_error(text):
-    if re.search(r'rate limit|secondary rate', text, re.I):
+    if rate_limited(text):
         return False
     return re.search(r'Cannot query field|Unknown (?:argument|type)|Syntax Error|Parse error on|'
                      r'GRAPHQL_VALIDATION_FAILED|undefinedField|variableRequiresValidType|'
                      r'HTTP 40[134]|Bad credentials|requires authentication|Resource not accessible|'
                      r'Could not resolve to (?:a|an) |missing required scopes', text, re.I) is not None
+
+
+def lenient():
+    """Agent reads fail per call; scripts with fixed commands set SB_GITHUB_READ_STRICT=1 to halt."""
+    return not os.environ.get('SB_GITHUB_READ_STRICT')
+
+
+def valid_form(kind):
+    return FORMS.get(kind, '<gh args> whose output matches this --kind')
+
+
+GRAPHQL_FORM = ("api graphql -F owner='{owner}' -F name='{repo}' -f query='query($owner:String!,$name:String!)"
+                "{repository(owner:$owner,name:$name){...}}' (gh fills {owner}/{repo} in -F values, never inside the query text)")
+
+
+def slurp_with_formatter(args):
+    """gh rejects `--slurp` with `--jq`/`--template` before any request: a caller bug, never an outage."""
+    if '--slurp' not in args:
+        return False
+    return any(a in ('--jq', '-q', '--template', '-t') or a.startswith(('--jq=', '--template='))
+               for a in args)
+
+
+def literal_placeholders(args):
+    queries = [arg[6:] for arg in args if arg.startswith('query=')] if 'graphql' in args else []
+    return any(re.search(r'\{(?:owner|repo|branch)\}', q) for q in queries)
+
+
+UNKNOWN_FIELD = 'Unknown JSON field'
+
+
+NO_REPO = re.compile(r'not a git repository|no git remotes found|none of the git remotes configured')
+
+
+def soft_failure(stderr, diagnostic, kind):
+    """The message for a failed read that is the caller's answer, not an outage; None otherwise."""
+    if UNKNOWN_FIELD in stderr:
+        return f'{stderr.strip()[:1500]}\nThis call failed, the run continues. Valid form: --kind {kind} -- {valid_form(kind)}'
+    if re.search(r'HTTP 404|Could not resolve to (?:a|an) \w+ with the number of', diagnostic):
+        return (f'{diagnostic.strip()[:1500]}\nNot found: this call failed, the run continues. '
+                'Check the number is a PR (pr view) or an issue (issue view).')
+    if 'terminal escape sequences' in stderr:
+        return (f'{stderr.strip()[:500]}\nThis call failed, the run continues. Plain-text output (job logs) '
+                'is not JSON evidence: read it with plain gh outside this helper.')
+    if NO_REPO.search(stderr):
+        return (f'{stderr.strip()[:500]}\nThis call failed, the run continues. gh could not tell which '
+                'repository to read: run the helper from a checkout, or pass --repo <owner/repo>.')
+    return None
+
+
+def repo_flag(args):
+    for i, arg in enumerate(args):
+        if arg in ('--repo', '-R') and i + 1 < len(args):
+            return args[i + 1]
+        if arg.startswith('--repo='):
+            return arg[len('--repo='):]
+    return '{owner}/{repo}'
+
+
+def complete_pr_files(args, text, recovering=False, card=None):
+    """`gh pr view --json files` stops at 100 files; page the rest from REST (pulls/<N>/files).
+
+    The paging call is a read like any other: same halt check, retries and halt.
+    """
+    if args[:2] != ['pr', 'view'] or len(args) < 3:
+        return text
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return text
+    if (not isinstance(value, dict) or not isinstance(value.get('files'), list)
+            or type(value.get('changedFiles')) is not int or value['changedFiles'] <= len(value['files'])):
+        return text
+    match = re.fullmatch(r'#?([1-9][0-9]*)|https://[^/]+/[^/]+/[^/]+/pull/([1-9][0-9]*)/?', args[2])
+    if match is None:
+        return text
+    _, pages = read(['api', f'repos/{repo_flag(args)}/pulls/{match[1] or match[2]}/files?per_page=100',
+                     '--paginate', '--slurp'], kind='array', recovering=recovering, card=card)
+    value['files'] = [{'path': f['filename'], 'additions': f['additions'], 'deletions': f['deletions']}
+                      for page in pages for f in page]
+    return json.dumps(value)
 
 
 def require(condition, why):
@@ -284,6 +451,8 @@ def validate(text, kind, meta=None):
         require(value.get('state') in ('OPEN', 'CLOSED', 'MERGED') and re.fullmatch(r'[0-9a-f]{40}', value.get('headRefOid', '')), 'merge outcome unreadable')
         if value['state'] == 'MERGED':
             require(re.fullmatch(r'[0-9a-f]{40}', (value.get('mergeCommit') or {}).get('oid', '')), 'merged commit missing')
+    elif kind == 'checks':
+        require(re.fullmatch(r'[0-9a-f]{40}', value.get('headRefOid', '')) and isinstance(value.get('statusCheckRollup'), list), 'check rollup/head unreadable')
     elif kind == 'body':
         require(isinstance(value.get('body'), str) and re.fullmatch(r'[0-9a-f]{40}', value.get('headRefOid', '')), 'PR body/head missing')
     elif kind == 'dedupe':
@@ -309,7 +478,7 @@ def validate(text, kind, meta=None):
     return value
 
 
-def read(args, kind='json', meta=None, recovering=False):
+def read(args, kind='json', meta=None, recovering=False, card=None):
     if not read_only(args):
         raise ValueError('retry helper accepts read-only GitHub commands only')
     # A diff read with no meta is the caller's malformed read, not missing evidence:
@@ -317,17 +486,28 @@ def read(args, kind='json', meta=None, recovering=False):
     if kind == 'diff' and not isinstance(meta, dict):
         raise ValueError(f'--kind diff needs --meta; this call failed, the run continues. Valid form: first '
                          f'--kind metadata -- {FORMS["metadata"]} > <file>, then --kind diff --meta <file> -- pr diff <N>')
+    if slurp_with_formatter(args):
+        raise ValueError('gh does not support --slurp with --jq or --template; this call failed, the run continues. '
+                         'Drop --jq and filter the slurped JSON afterwards')
+    if lenient() and literal_placeholders(args):
+        raise ValueError('{owner}/{repo} inside a GraphQL query string is sent literally; this call failed, '
+                         f'the run continues. Valid form: {GRAPHQL_FORM}')
     if not recovering:
-        check_halt()
+        check_halt(card)
     operation = {'args': args, 'kind': kind, 'meta': meta}
+    board = False  # some attempt failed for a cause every lane shares
     last = 'GitHub read failed'
     shape_only = True  # every attempt reached GitHub and got a payload of the wrong shape
     delay = float(os.environ.get('SB_GITHUB_RETRY_DELAY', '1'))
     for attempt in range(1, 4):
         if not recovering:
-            check_halt()
+            check_halt(card)
         try:
-            result = subprocess.run(['gh', *args], capture_output=True, timeout=30)
+            command = list(args)
+            # gh refuses to pipe a diff whose committed logs hold terminal escape codes.
+            if command[:2] == ['pr', 'diff'] and '--allow-escape-sequences' not in command:
+                command.append('--allow-escape-sequences')
+            result = subprocess.run(['gh', *command], capture_output=True, timeout=30, cwd=repo_path())
             # Decode by hand: text=True turns a lone \r inside a diff line into \n.
             result.stdout = result.stdout.decode('utf-8', 'replace')
             result.stderr = result.stderr.decode('utf-8', 'replace')
@@ -340,17 +520,26 @@ def read(args, kind='json', meta=None, recovering=False):
                     diagnostic += json.dumps([p.get('errors', []) for p in (payload if isinstance(payload, list) else [payload]) if isinstance(p, dict)])
                 except ValueError:
                     pass
+            soft = soft_failure(result.stderr, diagnostic, kind) if result.returncode else None
+            if soft and lenient():
+                raise ValueError(soft)
+            if soft and UNKNOWN_FIELD in result.stderr:
+                halt('GitHub rejected a required read (unknown JSON field); fix it before restarting', attempt, operation)
             if permanent_error(diagnostic):
-                halt('GitHub rejected a required read (query, authentication, or permission error); fix it before restarting', attempt, operation)
+                halt('GitHub rejected a required read (query, authentication, or permission error); fix it before restarting',
+                     attempt, operation, card, board=access_error(diagnostic))
+            board = board or rate_limited(diagnostic) or access_error(diagnostic)
             if result.returncode:
                 shape_only = False
                 status = re.search(r'HTTP [0-9]{3}', result.stderr)
                 last = 'GitHub required read failed' + (f' ({status[0]})' if status else '')
             else:
                 try:
+                    if kind == 'metadata':
+                        result.stdout = complete_pr_files(command, result.stdout, recovering, card)
                     value = validate(result.stdout, kind, meta)
                     if not recovering:
-                        check_halt()
+                        check_halt(card)
                     return result.stdout, value
                 except (ValueError, KeyError, TypeError, AttributeError, IndexError) as error:
                     last = f'GitHub required read returned incomplete evidence: {error}'
@@ -363,44 +552,66 @@ def read(args, kind='json', meta=None, recovering=False):
             time.sleep(max(0, delay) * attempt)
     if shape_only and kind in FORMS and not os.environ.get('SB_GITHUB_READ_STRICT'):
         raise ValueError(f'{last}; this call failed, the run continues. Valid form: --kind {kind} -- {FORMS[kind]}')
-    halt(f'{last}; stopped after 3 failed attempts', 3, operation)
+    halt(f'{last}; stopped after 3 failed attempts', 3, operation, card, board)
+
+
+def resume(path, command, kind, meta_file, card=None):
+    """Recheck the saved failed read (or its correction), then archive the marker.
+
+    A card's failed recheck keeps only that card's marker; it never halts the board.
+    """
+    if not path.exists():
+        return
+    record = json.loads(path.read_text())
+    operation = record.get('operation')
+    if not isinstance(operation, dict):
+        raise ReadHalted('saved failure needs manual outcome reconciliation before restart')
+    if command:
+        if kind != operation['kind']:
+            raise ValueError('replacement recovery read must validate the same evidence kind')
+        meta = json.loads(Path(meta_file).read_text()) if meta_file else operation.get('meta')
+        if kind == 'diff':
+            validate(json.dumps(meta), 'metadata')
+        read(command, kind, meta, recovering=True, card=card)
+    else:
+        read(operation['args'], operation['kind'], operation.get('meta'), recovering=True, card=card)
+    read(['api', 'rate_limit'], 'quota', recovering=True, card=card)
+    path.replace(path.with_name(f'{path.stem}-{time.time_ns()}.json'))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--kind', choices=('json','scalar','issue-number','head','state','diff','metadata','items','issues','issue-history','quota','projects','project','fields','status-field','permission','comments','approval','merge-state','body','dedupe','prs-open','prs-merged','issues-closed','issue','object','array'))
+    parser.add_argument('--kind', choices=('json','scalar','issue-number','head','state','diff','metadata','items','issues','issue-history','quota','projects','project','fields','status-field','permission','comments','approval','merge-state','body','dedupe','prs-open','prs-merged','issues-closed','issue','object','array','checks'))
     parser.add_argument('--issue-history', help='complete paginated all-state issue history for owner/name')
     parser.add_argument('--meta')
     parser.add_argument('--check', action='store_true')
     parser.add_argument('--halt', help='record an unresolved mutation outcome and stop; never retry it')
     parser.add_argument('--resume', action='store_true')
+    parser.add_argument('--card', type=int, help='issue this lane works; a lane-only read failure halts just this card')
+    parser.add_argument('--card-halts', action='store_true', help='print live card markers as JSON')
+    parser.add_argument('--prompt', action='store_true', help='print the card-scope rule lane prompts carry for --card <N>')
     parser.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ['--'] else args.command
+    if args.card is not None and args.card < 1:
+        parser.error('--card needs a positive issue number')
+    if args.prompt:
+        if args.card is None:
+            parser.error('--prompt needs --card <N>')
+        print(CARD_SCOPE.format(card=args.card, card_halted=CARD_HALTED, halted=HALTED))
+        return 0
     try:
         if args.halt:
             halt(args.halt, 1)
+        if args.card_halts:
+            print(json.dumps(card_halts()))
+            return 0
         if args.resume:
-            path = halt_path()
-            if path.exists():
-                record = json.loads(path.read_text())
-                operation = record.get('operation')
-                if not isinstance(operation, dict):
-                    raise ReadHalted('saved failure needs manual outcome reconciliation before restart')
-                if command:
-                    if args.kind != operation['kind']:
-                        raise ValueError('replacement recovery read must validate the same evidence kind')
-                    meta = json.loads(Path(args.meta).read_text()) if args.meta else operation.get('meta')
-                    if args.kind == 'diff':
-                        validate(json.dumps(meta), 'metadata')
-                    read(command, args.kind, meta, recovering=True)
-                else:
-                    read(operation['args'], operation['kind'], operation.get('meta'), recovering=True)
-                read(['api', 'rate_limit'], 'quota', recovering=True)
-                path.replace(path.with_name(f'github-halt-{time.time_ns()}.json'))
+            # --card clears only that card's marker; without it, only the board's.
+            resume(card_halt_path(args.card) if args.card else halt_path(), command, args.kind, args.meta, args.card)
             return 0
         if args.check:
-            check_halt()
+            check_halt(args.card)
             return 0
         if args.issue_history:
             require(re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', args.issue_history) is not None, 'issue history requires owner/name')
@@ -410,9 +621,12 @@ def main():
             print(json.dumps([n for page in pages for n in page['data']['repository']['issues']['nodes']]))
             return 0
         meta = json.loads(Path(args.meta).read_text()) if args.meta else None
-        output, _ = read(command, args.kind or 'json', meta)
+        output, _ = read(command, args.kind or 'json', meta, card=args.card)
         sys.stdout.write(output)
         return 0
+    except CardHalted as error:
+        print(f'[github-read] CARD HALT: {error}. Saved at {card_halt_path(args.card)}', file=sys.stderr)
+        return CARD_HALTED
     except ReadHalted as error:
         print(f'[github-read] HALT: {error}. Saved at {halt_path()}', file=sys.stderr)
         return HALTED

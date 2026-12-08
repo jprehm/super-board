@@ -39,7 +39,7 @@ Why I (bot) cannot decide:
 To unblock:  <concrete action the human can take, in their own checklist form>
              [ ] <step 1>
              [ ] <step 2>
-Owner:       <who acts next — "Eric", "repo admin", "design" — never "someone">
+Owner:       <who acts next — "@<operator>", "repo admin", "design" — never "someone">
 Move back:   drag this card to Ready after the steps above are done
 blocked-by:  <comma-separated issue numbers, or "-" if nothing on this board clears it>
 ```
@@ -59,7 +59,10 @@ same rule: **prose above for the human, one parseable line below for the loop.**
 
 - `blocked-by: 32, 91` — this card returns to `Ready` the moment both close. The sweep does it.
 - `blocked-by: -` — nothing on this board clears it. It waits for a person, and the sweep leaves it
-  alone. Use this for every `🔐`, `💳`, `🔑`, `🧑`, `🎨` and `🙋` block.
+  alone. Use this for every `🔐`, `💳`, `🔑`, `🧑`, `🎨` and `🙋` block. The line gates the card only
+  while it sits in `Blocked`: once a person drags it back to `Ready`, the planner reads the issue
+  body's `## Blocked by` section again. A `🙋` card stays held until its gate is answered (a
+  trusted `done`, or a newer non-🙋 Block comment); that frees the build, never the merge.
 
 Write the numbers alone. **Never `blocked-by: none — but #26 must merge first`**: a line that says
 none and then names an issue is read as *no blocker* by the sweep and as *one blocker* by a human,
@@ -116,7 +119,7 @@ After a trusted human confirms this version, the next wave returns it to Review 
 PR #<P> <one line — e.g. "adds prisma/migrations/0042_add_plan">. <env> isn't in the databases the robot may migrate.
 Tests green on <base>@<sha>; migrated <test, staging>.
 Evidence: <the gate's `needs-you:` lines, verbatim>
-Reason tag: 🙋 needs you · Owner: <Eric | repo admin>
+Reason tag: 🙋 needs you · Owner: <@<operator> | repo admin>
 approval-request: <copy the gate's exact JSON here>
 blocked-by: -
 </details>

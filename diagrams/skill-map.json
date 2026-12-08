@@ -828,8 +828,8 @@
       "label": "resolving-merge-conflicts",
       "kind": "external",
       "what": "Resolves an in-progress merge or rebase conflict by reading each side's intent, then runs the project's checks.",
-      "when": "Reached by super-build on a live conflict, e.g. when the merge gate exits 2 or 5 and the card returns to the Builder, and by /git-sync when its pull conflicts.",
-      "how": "Finds primary sources per hunk, preserves both intents where possible, never aborts; the Builder's finish line is green verification, not an empty conflict list.",
+      "when": "Reached by /git-sync when its pull conflicts and the skill is installed.",
+      "how": "Finds primary sources per hunk, preserves both intents where possible, never aborts.",
       "source": [
         ".agents/skills/resolving-merge-conflicts/SKILL.md"
       ],
@@ -1942,13 +1942,6 @@
       "to": "code-review",
       "label": "reviews own diff",
       "when": "once, against the merge-base, before the final commit"
-    },
-    {
-      "id": "b-conflict",
-      "from": "super-build",
-      "to": "resolving-merge-conflicts",
-      "label": "resolves conflict",
-      "when": "a live conflict, e.g. after merge-gate exit 2 or 5"
     },
     {
       "id": "b-askmatt",
@@ -3633,7 +3626,6 @@
         "context7",
         "verification",
         "code-review",
-        "resolving-merge-conflicts",
         "ask-matt",
         "gh-board",
         "pr-body",
@@ -3648,7 +3640,6 @@
         "b-docs",
         "b-verify",
         "b-review",
-        "b-conflict",
         "b-askmatt",
         "b-gh",
         "super-build-prbody",
@@ -3657,9 +3648,6 @@
       "nodeOverrides": {
         "verification": {
           "label": "verification"
-        },
-        "resolving-merge-conflicts": {
-          "label": "resolve conflicts"
         }
       }
     },

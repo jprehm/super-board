@@ -10,6 +10,12 @@ resolves its target (honouring `cd X &&` and `git -C X`) and denies the call whe
 target is outside `.claude/worktrees/` of the repo git will run in. Its own errors
 never block a tool call: anything unexpected exits 0 with no output.
 
+It also denies `ln -s` of a dependency folder (vendor, node_modules) into a board
+worktree. Lanes did this to skip an install, and it is wrong, not just untidy: PHP
+resolves the link, so Composer's autoloader loads app code from the main checkout
+and the worktree's tests run the base branch, not the card (keystone 2026-12-07).
+The project's `worktree_setup` command is the fast, correct way (run.md -> Worktree setup).
+
 Adapted from BookKeepingApp's .claude/hooks/guard-worktree-path.js (Eric Tech).
 """
 import json
@@ -19,6 +25,7 @@ import subprocess
 import sys
 
 ALLOWED_DIR = os.path.join(".claude", "worktrees")
+DEP_DIRS = {"vendor", "node_modules"}
 ADD_VALUE_OPTS = {"-b", "-B", "--reason"}
 GIT_VALUE_OPTS = {"-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"}
 
@@ -136,6 +143,55 @@ def worktree_targets(command, cwd, env):
     return found
 
 
+def dep_symlink(command, cwd, env):
+    """The raw operand of the first `ln -s` that links vendor/node_modules into a board worktree, else None."""
+    marker = os.sep + ALLOWED_DIR + os.sep
+    d = cwd
+    for tokens in segments(command):
+        while tokens and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[0]):
+            tokens = tokens[1:]
+        if not tokens:
+            continue
+        cmd, args = tokens[0], tokens[1:]
+        if cmd == "cd":
+            target = expand(args[0], env) if args else env.get("HOME")
+            if target:
+                d = os.path.normpath(os.path.join(d, target))
+            continue
+        if os.path.basename(cmd) != "ln":
+            continue
+        symbolic, target_dir, operands, i = False, None, [], 0
+        while i < len(args):
+            a = args[i]
+            if a == "--":
+                operands += args[i + 1:]
+                break
+            if a in ("-t", "--target-directory"):
+                target_dir = args[i + 1] if i + 1 < len(args) else None
+                i += 1
+            elif a.startswith("--target-directory="):
+                target_dir = a.split("=", 1)[1]
+            elif a == "--symbolic" or (a.startswith("-") and not a.startswith("--") and "s" in a):
+                symbolic = True
+            elif not a.startswith("-") and not re.match(r"^\d*[<>]", a):
+                operands.append(a)
+            i += 1
+        names = {os.path.basename(o.rstrip("/")) for o in operands}
+        if not symbolic or not operands or not names & DEP_DIRS:
+            continue
+        if target_dir is not None:
+            dest = target_dir
+        elif len(operands) == 1:
+            dest = "."
+        else:
+            dest = operands[-1]
+        ex = expand(dest, env)
+        where = os.path.normpath(os.path.join(d, ex)) if ex is not None else os.path.join(d, dest)
+        if marker in where + os.sep:
+            return next(o for o in operands if os.path.basename(o.rstrip("/")) in DEP_DIRS)
+    return None
+
+
 def repo_root(toplevel):
     """The main checkout's root, from it or any worktree under .claude/worktrees/."""
     marker = os.sep + ALLOWED_DIR + os.sep
@@ -145,6 +201,14 @@ def repo_root(toplevel):
 
 def check(command, cwd, root_of, env):
     """None when allowed, else the deny reason. root_of(dir) -> repo root or None."""
+    linked = dep_symlink(command, cwd, env) if re.search(r"\bln\b", command) else None
+    if linked:
+        return (
+            'Blocked: symlinking "%s" into a board worktree.\n'
+            "PHP resolves the link, so the autoloader loads the main checkout's code and tests run the\n"
+            "base branch, not this worktree. Run the project's worktree_setup command instead\n"
+            "(run.md -> Worktree setup); with none, install in the worktree." % linked
+        )
     if not re.search(r"\bworktree\b", command):
         return None
     for raw, git_dir, resolved in worktree_targets(command, cwd, env):

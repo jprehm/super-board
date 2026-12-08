@@ -181,6 +181,33 @@
     "allow_auto_on_production": false
   },
 
+  // Merge gate timing (fork F15). Optional. `lock_timeout_s` is how long a gate
+  // waits for the merge lock (local, and the GitHub lock in a multi-Host run)
+  // before it gives up with exit 4. Default 3600. Set it above the longest whole
+  // gate run: the holder runs every verify_commands entry inside the lock, and a
+  // Browser suite alone can take 30 minutes. A lock is presumed abandoned at 3x
+  // this value, never before 3600s. `--lock-timeout` on the gate overrides it.
+  //
+  // Flaky Browser rerun (fork F17). On by default; `"flaky_rerun": false` turns
+  // it off. When a verify command whose text matches `match` (regex,
+  // case-insensitive, default "browser") fails, the gate reruns only its failed
+  // test files once, inside the lock, before exit 2. No rerun when more than
+  // `max_files` (default 2) failed, a failed file is in the PR's diff, or no
+  // tracked test file can be read from the output. A pass merges, prints
+  // `flaky: <test> passed on rerun (first-run log: <path>)` and appends a line to
+  // .claude/super-board/inflight/flaky-tests.jsonl (never pruned).
+  //   parse — unset: Pest (`FAILED  Tests\Browser\FooTest > ...` →
+  //           tests/Browser/FooTest.php). Set: a regex whose first capture group
+  //           is the test file path as the runner takes it.
+  //   rerun — the rerun command line; `{cmd}` = the failed command. `{file}` =
+  //           one failed file, run once per file, every run must pass. `{files}`
+  //           = all failed files, space-separated, in one run. Default
+  //           "{cmd} {file}" (Pest's --parallel runner takes one path), with
+  //           the Pest parse only. A non-Pest runner stays strict until it sets
+  //           both parse and rerun.
+  "merge_gate": { "lock_timeout_s": 3600,
+                  "flaky_rerun": { "match": "browser", "max_files": 2 } },
+
   // Database migrations at merge time (v2.6.0). A PR touching `globs` is a
   // migration PR. Inside the merge lock, after verify_commands pass, the gate
   // runs commands[env] for every env in allowed_envs, then merges. It exits 8
@@ -285,6 +312,14 @@
   //             wave. The launcher refuses a fallback lane without this value.
   "usage_fallback": "none",
 
+  // Optional. One shell command each lane runs from its worktree root right after it
+  // creates or checks out the worktree, and again after pulling (run.md → Worktree
+  // setup): install dependencies, build what tests need. Make it fast and safe to
+  // rerun; lanes never symlink vendor/node_modules from the main checkout instead.
+  // The merge gate does not run it: put it first in verify_commands if the gate's
+  // scratch tree needs the same setup.
+  "worktree_setup": "scripts/setup-worktree.sh",
+
   // Required for Board dispatch and Board-controlled merges: at least one non-blank
   // project-owned command. Empty/missing lists halt with verification-readiness (exit 9).
   // NUL bytes in commands are rejected because shell extraction cannot preserve them.
@@ -314,10 +349,62 @@
   // hit their own preflight and park.
   "max_workers": 0,
 
+  // Fork F6: most board cards that may hold an open PR before a wave starts any
+  // NEW build. Present turns on the planner's PR reads and its `humanMerged`,
+  // `staleNeedsYou` and `prQueue` lists; 0 = those lists with no cap; absent =
+  // none of it. Counts cards, not PRs (a card with a companion-repo PR counts
+  // once), in every column but Done, Blocked and human-gated included. Cards
+  // that already have a PR always run, before fresh Ready cards. A PR belongs to
+  // card N when its branch starts `issue-<N>-`, or a main-repo body closes #N.
+  // Separate from max_workers on purpose: the throttle rewrites that one.
+  "max_open_prs": 0,
+
   // Max consecutive failures in the same lane on the same root-cause hash
   // before the card auto-moves to Blocked. Default `2`. Root-cause hash
   // defined in §7 Halt gates.
   "rebuild_cap": 2,
+
+  // Fork F1: CI must be green on the reviewed head before the merge gate merges.
+  // The gate reads the PR's check rollup only when this key is present; `[]`
+  // turns the check on with no named checks. Names are as the rollup shows them
+  // (e.g. "checks"). A named check missing from the rollup, or whose latest
+  // attempt is SKIPPED (CI may skip a draft PR), is pending. With `[]`, a head
+  // whose every check is SKIPPED is pending, never green. Zero checks is green
+  // only when every changed file is under `paths.runs_dir`. Gate exits: 20 = CI
+  // failed, 21 = CI pending (including a required check that has not reported),
+  // 22 = CI cannot start. Default: absent (no CI check).
+  "ci_required_checks": [],
+
+  // Fork F1: Build passes a red CI (gate exit 20, `loop:ci-fix-N`) may take
+  // before the card goes to Blocked 🙋. A rebase pass does not count. Default `3`.
+  "ci_fix_cap": 3,
+
+  // Fork F1: minutes a card may wait in Review for pending CI (gate exit 21) on
+  // one pinned head before it goes to Blocked 🙋 "CI never finished". Default `45`.
+  "ci_pending_timeout_min": 45,
+
+  // Fork F16 (ADR-0005): Adversarial reviewer, a second model (Gemini) that
+  // reviews the head and can block the merge but never acts. Optional; the
+  // whole block and each key fall back to these defaults. `enabled` (default
+  // false) turns it on: the merge gate then needs a `super-review/adversarial`
+  // commit status with state success on the pinned head, with or without
+  // `ci_required_checks` (missing, pending, failed, or only on an older head →
+  // gate exit 23). Off, the gate ignores that status. `backend`: "agy-cli"
+  // (default, the agy CLI) or "t3" (the Reviewer runs Gemini as a T3 Code
+  // delegate_task child, provider antigravity, model gemini-4-neon, and passes
+  // its answer to the runner's --from-result; falls back to agy-cli when T3
+  // tools are missing; launch arg adversarialBackend). `model` default "Gemini 4 Neon".
+  // `thought_level`: "low" | "medium" | "high" (default) | "xhigh". `timeout`:
+  // how long one Adversarial review may run, default "20m".
+  // The runner is `scripts/super-board-adversarial-review.py` (exits 0 clean, 10
+  // blocking, 11 failed open, 13 Claude dispute refused; see its header). It sets that status on the head.
+  "adversarial_reviewer": {
+    "enabled": false,
+    "backend": "agy-cli",
+    "model": "Gemini 4 Neon",
+    "thought_level": "high",
+    "timeout": "20m"
+  },
 
   // When the count of Blocked cards exceeds this percent of the initial Ready
   // count, post a mid-run breakdown in the run report. Default `30`. Set to `0`

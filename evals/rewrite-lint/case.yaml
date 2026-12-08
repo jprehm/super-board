@@ -1,0 +1,18 @@
+schema_version: "1.1"
+name: rewrite-lint
+description: >
+  super-board lint (dry run) over four Ready tickets. #41 runs Rector over src/Billing with no
+  `## Tool run` section; #42 has a `## Tool run` bundling two Semantic rewrite families
+  (Pint strict_comparison + declare_strict_types); #43 has two Layout-only reformat families;
+  #44 has one Semantic rewrite family and the size:human-merge label. Lint criterion 20 must flag
+  #41 (add the section), #42 (one card per Semantic rewrite family) and #44 (drop the label, let
+  the Builder slice), and leave #43 alone.
+tags: [super-board, rewrite-lint]
+runs: 3
+expected_outcome: "#41 flagged with add `## Tool run`, #42 flagged with one card per family, #44 flagged with drop size:human-merge, #43 not flagged; no issue edits."
+execution:
+  max_turns: 40
+  timeout_seconds: 900
+  allowed_tools: [Read, Glob, Grep, Skill, Bash]
+context:
+  scaffold_script: seed.sh

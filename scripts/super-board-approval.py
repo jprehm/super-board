@@ -25,6 +25,7 @@ SHA = re.compile(r"[0-9a-f]{40}\Z")
 SCOPE = re.compile(r"[0-9a-f]{64}\Z")
 BLOCK = re.compile(r"Reason tag:[^\n]*🙋|^approval-request:", re.M)
 DONE = re.compile(r"\s*done[.!]?\s*\Z", re.I)
+BLOCKED_BY = re.compile(r"^[ \t]*blocked-by:", re.I | re.M)
 # GitHub's closing keywords: KEYWORD[:] #N or KEYWORD[:] owner/repo#N.
 CLOSES = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+([\w.-]+/[\w.-]+)?#(\d+)\b", re.I)
 
@@ -87,6 +88,43 @@ def trusted_blocks(comments, permission):
     return result
 
 
+def trusted_done(comment, permission):
+    """An unedited bare `done` from a User with write, maintain or admin (fork F5).
+
+    The trusted-`done` test `validate` applies; `gate_cleared` reuses it.
+    """
+    created = timestamp(comment.get("created_at"))
+    author = comment.get("user") or {}
+    return bool(DONE.fullmatch(comment.get("body") or "")
+                and timestamp(comment.get("updated_at")) == created
+                and author.get("type") == "User" and author.get("login")
+                and permission(author["login"]) in ("write", "maintain", "admin"))
+
+
+def gate_cleared(comments, permission):
+    """True when a 🙋 gate was answered after it was posted (fork F5).
+
+    Frees a 🙋 card a person has put back in Ready; it never approves a merge.
+    The merge gate still needs a `done` on a pinned request for the current head.
+    Answered means a later unedited bare `done` from a User with write access or
+    more, or a later Block comment (`blocked-by:` line) without the 🙋 tag.
+    """
+    gates = [c for c in comments if BLOCK.search(c.get("body") or "")]
+    if not gates:
+        return False
+    gated_at = max(timestamp(c.get("created_at")) for c in gates)
+    for comment in comments:
+        body = comment.get("body") or ""
+        created = timestamp(comment.get("created_at"))
+        if created <= gated_at:
+            continue
+        if BLOCKED_BY.search(body) and not BLOCK.search(body):
+            return True
+        if trusted_done(comment, permission):
+            return True
+    return False
+
+
 def validate(comments, expected, permission):
     """Pure verdict; permission(login) is a current repository permission lookup."""
     def hold(why):
@@ -123,8 +161,7 @@ def validate(comments, expected, permission):
             if created <= latest_time or timestamp(comment.get("updated_at")) != created:
                 continue
             author = comment.get("user") or {}
-            if (author.get("type") == "User" and author.get("login")
-                    and permission(author["login"]) in ("write", "maintain", "admin")):
+            if trusted_done(comment, permission):
                 return {"approved": True, "why": "trusted human confirmed the current request",
                         "request": request, "requestId": request_comment.get("id"),
                         "approvalId": comment.get("id"), "approver": author["login"]}
@@ -237,11 +274,13 @@ def main():
         github = GitHub(args.repo) if args.repo else None
         for entry in graph.values():
             entry["needsYouDone"] = False
+            entry["needsYouCleared"] = False
             entry["approvalRefresh"] = False
             if not entry.get("needsYou") or github is None:
                 continue
             try:
                 comments = github.comments(entry["number"])
+                entry["needsYouCleared"] = gate_cleared(comments, github.permission)
                 blocks = trusted_blocks(comments, github.permission)
                 latest = max(blocks, key=lambda c: timestamp(c.get("created_at"))) if blocks else {}
                 request = parse_request(latest)

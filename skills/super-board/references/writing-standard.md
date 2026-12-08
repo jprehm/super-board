@@ -113,7 +113,7 @@ Each block closes with `<!-- /sb:<name> -->`.
 |---|---|---|
 | building, in QA, in review | `> [!NOTE]` | `⏳ In review · round 1 · ✅ 2/3 AC · Closes #790 · head \`3f9c2a1\`` |
 | merged | `> [!TIP]` | `✅ Merged · \`9c41e07\`` |
-| blocked, red check | `> [!WARNING]` | `🛑 Blocked · needs Eric` |
+| blocked, red check | `> [!WARNING]` | `🛑 Blocked · needs @<operator>` |
 
 A partial PR writes `Refs #N`, never `Closes #N`. A human-only step can ride inside the
 alert, one `> needs-you: <command>` line each; the merge gate reads it there or under Risk:
@@ -160,7 +160,7 @@ goes in Before | After.
 - [x] No request over 10 MB\
   ↳ spec asserts 0 calls · HAR in `runs/issue-790-qa-v2/`
 - [ ] No new Sentry events after deploy\
-  ↳ not verified: needs prod deploy · Eric
+  ↳ not verified: needs prod deploy · @<operator>
 ```
 
 **Iteration history** — folded in `<details>`, so the reader sees Problem to Risk first.
@@ -230,6 +230,7 @@ status alert.
 | `## Context` | `- **Where:**` + lettered steps (one per line), `- **Who:**`, screenshot embedded | yes · screenshot for UI |
 | `## Evidence` | the folded 12-row table below | bugs |
 | `## Fix` | the intended change in 1–3 lines. No implementation plan | yes |
+| `## Tool run` | the exact command, then one line per rule family marked **Semantic rewrite** (can change what code does: Rector, a codemod, a risky formatter rule) or **Layout-only reformat** (whitespace, line breaks, ordering, names only) | when the ticket runs a tool over code |
 | `## Acceptance Criteria` | 2–5 `- [ ]` items, each checkable by a test | yes |
 | `## Risk` | 🟢/🟡/🔴 level + one line | yes |
 | `## Blocked by` | `- #N — why` bullets, or exactly `- None.` | yes |
@@ -344,13 +345,22 @@ Next: <owner>
 | role (who writes it) | `builder` · `qa` · `reviewer` · `collect` · `orchestrator` |
 | label | `blocker` · `issue` · `suggestion` · `nit` · `question` · `praise` · `report` |
 | status emoji | ✅ pass/done · ❌ fail · ⏳ in progress · 🛑 blocked · 🙋 needs you · ↩️ moved back · ⚠️ warning |
-| Next | `builder` · `qa` · `reviewer` · `Eric` · `none` |
+| Next | `builder` · `qa` · `reviewer` · `@<operator>` · `none` |
+
+`@<operator>` (fork F7) is the GitHub login of the person who claimed the run: the wave passes it
+in as `operator`; otherwise `gh api user --jq .login`. The @ notifies them, so write it only where
+they act next.
+The default is whoever gh is signed in as. If gh runs as a bot or machine account, pass
+`operator` explicitly, or the @-mention notifies the bot.
 
 Header regex: `^\[(builder|qa|reviewer|collect|orchestrator)\] \[(blocker|issue|suggestion|nit|question|praise|report)\] \S`
 
 - ≤ 8 lines of prose. Evidence before adjectives: the command, the sha, the file:line.
-- Machine lines (`Local tests:`, `gh-quota-on-exit:`, `blocked-by:`, `root-cause-hash:`) go
-  last and do not count toward the 8.
+- Machine lines (`Local tests:`, `gh-quota-on-exit:`, `blocked-by:`, `root-cause-hash:`,
+  `size:`, `Rules kept:`, `Rules dropped:`) go last and do not count toward the 8. The two rule
+  lines appear only on a tool-run build (super-build → "Tool run (Semantic rewrite)").
+  `size: N / cap` is on every Builder report: the merge gate's own count (`--local` mode of
+  `super-board-merge-policy.py`) against the Size cap.
 - Screenshots (QA) go below, as an embedded table. They do not count either.
 - The Block template (`block-template.md`) uses the same header and keeps its fields.
 
@@ -367,7 +377,8 @@ Local tests: npx playwright test e2e/upload-size.spec.ts
 
 **Review threads** (line-level, resolvable) start with the lane that owns the fix, then the
 label: `[builder] [blocker] uses new Date() — replace with clock.now()`. Owners: `builder`,
-`qa`, `reviewer`.
+`qa`, `reviewer`. A Gemini finding (Adversarial reviewer) adds the source label `[reviewer:gemini]`
+after the owner: `[builder] [reviewer:gemini] [blocker] add() subtracts — calc.py:2`.
 
 **Reviewer report** — ONE comment per PR, edited in place every round (find it by the
 `<!-- super-review:report -->` marker, PATCH it; post a new one only on the first round).

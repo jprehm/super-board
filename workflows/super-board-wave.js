@@ -17,6 +17,21 @@ export const meta = {
 //     lane: 'build' | 'qa' | 'review' — a Ready card labelled `qa` has lane 'qa'
 //     and skips the Builder; every other Ready card is built first (v3.0.0).
 //   tier: 'low' | 'medium' | 'high' (optional, default 'medium'),  // run model ladder
+//   operator: '<login>' (optional, fork F7) — who claimed this run; lanes write
+//     @<login> wherever a template says @<operator>
+//   host: '<name>', hostMode: 'multi' | 'takeover' (optional together, fork F9) —
+//     the Host running this Board run. 'multi' = this run owns only cards
+//     labelled host:<name>; 'takeover' = single-Host run that also owns unlabelled
+//     cards. Absent = no Host, prompts unchanged.
+//   adversarialReviewer: true | false (optional, fork F16) — the config's
+//     adversarial_reviewer.enabled. true adds the Adversarial step (Gemini) to the
+//     Review lane prompt; absent or false = prompts unchanged. A JSON boolean only.
+//   adversarialBackend: 'agy-cli' | 't3' (optional, #45) — the config's
+//     adversarial_reviewer.backend. 't3' (with adversarialReviewer: true) adds the
+//     T3 child-task step after it; absent or 'agy-cli' = the CLI step alone.
+//   cardsFile: '/abs/path/cards.json' (optional) — the same hydrated `cards` as a
+//     JSON array. Lanes pipe it into the skills check with a fixed jq command
+//     instead of retyping the card JSON. Absent = JSON pasted into the prompt.
 // }
 // The harness can deliver `args` as a JSON-encoded string (the tool param is
 // untyped) — normalize before validating.
@@ -35,6 +50,46 @@ if (input.variant && input.variant !== 'full') {
 // Lane for a card entering at Ready: the planner's `lane`, else its labels.
 const labelsOf = (card) => (card.labels || []).map((l) => String(l).toLowerCase())
 const readyLane = (card) => card.lane || (labelsOf(card).includes('qa') ? 'qa' : 'build')
+// Fork F7: the person who claimed the run gets the @-mention. A GitHub login only:
+// it is pasted into every lane prompt.
+const operator = input.operator ? String(input.operator).replace(/^@/, '') : ''
+if (operator && !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(operator)) {
+  throw new Error(`super-board-wave: operator "${input.operator}" is not a GitHub login`)
+}
+const OPERATOR = operator
+  ? `Operator: @${operator} claimed this run. Write @${operator} wherever a template says @<operator> (Owner, Next, needs); only where they act next.`
+  : `Operator: write the claim login (gh api user --jq .login, the person running this board) as @<login> wherever a template says @<operator>; only where they act next.`
+// Fork F9: the run's Host. Pasted into every lane prompt, so a label-safe name only.
+const host = input.host ? String(input.host).toLowerCase() : ''
+if (host && !/^[a-z0-9][a-z0-9._-]{0,62}$/.test(host)) {
+  throw new Error(`super-board-wave: host "${input.host}" is not a Host name (letters, digits, . _ -)`)
+}
+if (input.hostMode && !['multi', 'takeover'].includes(input.hostMode)) {
+  throw new Error(`super-board-wave: unknown hostMode "${input.hostMode}" — use multi | takeover`)
+}
+if (Boolean(host) !== Boolean(input.hostMode)) {
+  throw new Error('super-board-wave: host and hostMode go together (hostMode multi | takeover needs a host)')
+}
+const HOST = !host ? []
+  : input.hostMode === 'multi'
+    ? [`Host: ${host} (multi-Host mode). This run owns only cards labelled host:${host}; other Hosts drain the rest of this board under the same claim login. Never claim, move or comment on a card labelled for another Host.`]
+    : [`Host: ${host} (single-Host mode). This run owns unlabelled cards and cards labelled host:${host}. Never claim, move or comment on an in-flight card labelled for another Host.`]
+// The planner's hydrated cards as a JSON array on disk (optional). It is pasted
+// into a shell command inside single quotes, so an absolute plain path only.
+const cardsFile = input.cardsFile ? String(input.cardsFile) : ''
+if (cardsFile && !/^\/[A-Za-z0-9._\/-]+\.json$/.test(cardsFile)) {
+  throw new Error(`super-board-wave: cardsFile "${input.cardsFile}" must be an absolute .json path (letters, digits, . _ - /)`)
+}
+// Fork F16: this runtime cannot read the config, so the orchestrator passes
+// adversarial_reviewer.enabled. A string "false" is truthy in JS: booleans only.
+if (input.adversarialReviewer !== undefined && typeof input.adversarialReviewer !== 'boolean') {
+  throw new Error(`super-board-wave: adversarialReviewer must be true or false (the config's adversarial_reviewer.enabled), got ${JSON.stringify(input.adversarialReviewer)}`)
+}
+const adversarialReviewer = input.adversarialReviewer === true
+if (input.adversarialBackend !== undefined && !['agy-cli', 't3'].includes(input.adversarialBackend)) {
+  throw new Error(`super-board-wave: adversarialBackend must be "agy-cli" or "t3" (the config's adversarial_reviewer.backend), got ${JSON.stringify(input.adversarialBackend)}`)
+}
+const adversarialT3 = adversarialReviewer && input.adversarialBackend === 't3'
 if (input.tier && !['low', 'medium', 'high'].includes(input.tier)) {
   throw new Error(`super-board-wave: unknown tier "${input.tier}" — use low | medium | high`)
 }
@@ -53,6 +108,27 @@ const READ_SHAPES = [
   `A read whose output misses its shape exits 64 for that call only and prints the valid form: fix the read, do not halt.`,
 ].join('\n')
 const READ_FAILURE = READ_SHAPES + '\n' + `Verification-readiness exit 9 means missing/unusable config.verify_commands: preserve card/worktree/approval/claims, report status=halted (preflight verdict=halted), stop dispatch, repair project configuration before explicit restart; no Build bounce or automatic retries. ` + `Required GitHub reads use .claude/bin/super-board-github-read.py: three total attempts, exit 79 means run halted. Check --check before any GitHub write, migration, or merge. On exit 79 preserve worktree/card/approval/claims, make no more GitHub calls, and report status=halted (preflight verdict=halted). Never retry a mutation. Config: ${input.configPath}.`
+
+// Fork F12 (keystone #808): a lane's reads name its card, so a lane-only read failure
+// (exit 77) stops that card and the wave goes on; the planner flags it next wave.
+// Classify has no failed status: it returns ok and the lane stops at its first --check.
+// The lane rule is CARD_SCOPE in super-board-github-read.py (--card <N> --prompt), which
+// the claude-p and Codex lanes print. This runtime cannot run it, so the text is repeated
+// here; tests/test_lane_prompts.py fails if the two drift (fork F13).
+const CARD_READS = (n, classify = false) => `Card scope: add --card ${n} (before --kind) to every super-board-github-read.py read and --check for this card. ` +
+  `Exit 77 (from the helper or the merge gate) means only card #${n} halted: make no more GitHub calls for it, preserve worktree/card/approval/claims, ` +
+  (classify
+    ? `and return status=ok with the label's kind (else feature) and complexity low (never halted); the run continues. `
+    : `and report status=failed with detail beginning "card-halt:" (never halted); the run continues. `) +
+  `Exit 79 still halts the run.`
+
+// Fork F16 (ADR-0005): the Review lane's Adversarial step. The one copy is LANE_RULE in
+// super-board-adversarial-review.py (--prompt), which the claude-p and Codex lanes print.
+// This runtime cannot run it, so the text is repeated here word for word;
+// tests/test_lane_prompts.py fails if the two drift (the F13 pattern).
+const ADVERSARIAL_STEP = `Adversarial reviewer (Gemini; not the Truth-check), on (adversarial_reviewer.enabled): follow super-review → "Adversarial reviewer (Gemini)". Every Review round, start python3 .claude/bin/super-board-adversarial-review.py --config <config> --pr <PR> --head <head sha you review> --card <N> --prior <prior_report body file> in the background alongside your own review, and wait for it before you route, report or exit. It sees its own earlier findings (the report's super-review:adversarial line) and never your current findings. Exit 0 clean, 10 blocking, 11 failed open (report ⚠️ "Adversarial review skipped — Claude reviewed alone"), 14 the same with an earlier Gemini blocker still open (same ⚠️; status failure; run it once more, then route or dispute its open_blockers yourself), 12 status write failed (run it once more, else Blocked 🙋), 15 held (a Claude dispute already passed this head: no agy, no status; keep its rows disputed and run the merge protocol), 6 head moved (review the new head), 77/79 card-halt/run-halt as above. Post each new Gemini finding as a line thread "<owner> [reviewer:gemini] <label>", give it its own R-id with source gemini G<n> in the report, and route an undisputed blocking one like your own ([builder] → Ready, [qa] → QA). Dispute one only with file:line proof that its claim is false: when nothing undisputed blocks, write {"G<n>": "<file:line proof>"} for every blocking G-id to a file and run the runner with --dispute <that file> --prior adversarial.json (same --config --pr --head --card); it sets success "Claude dispute" and records each proof in its report_line. Then reply to each disputed thread with the proof, resolve it, mark the row disputed, and run the merge protocol. Never set the super-review/adversarial status yourself; only the runner sets it, and the only exception is --dispute. Exit 23 = no passing Adversarial review on this head: run the Adversarial step on the pinned head, route its findings, re-run the gate once; the card stays in Review.`
+// #45: added after it when adversarialBackend is 't3' (T3_RULE in the same script, same drift test).
+const ADVERSARIAL_T3_STEP = `Backend t3 (adversarial_reviewer.backend): run that review as a T3 Code child task, not the agy CLI. (a) Run the runner with --print-request instead (same --config --pr --head --card --prior) > request.json; exit 6 = head moved, exit 15 = held (start no child; as exit 15 above). (b) Start a T3 delegate_task child: target provider antigravity, model gemini-4-neon, thought_level from request.json (adversarial_reviewer.thought_level) as the target option orchestrator_capabilities names, interactionMode plan, role review, read-only (it must not edit, run tools or touch GitHub), task = request.json .task verbatim (the CLI prompt plus its JSON schema). When it finishes, save task_status .summary (its final answer, as is) to a file. (c) Run the runner with --from-result <that file> and the same --config --pr --head --card --prior: it re-checks the head, checks the answer against the schema, sets the status and prints the same JSON and report_line, with the same exits (no answer, or one that is not JSON or misses the schema = 11 failed open, 14 with an earlier Gemini blocker still open). If T3 tools (delegate_task) are not available, run the agy-cli command above instead and put "⚠️ T3 tools unavailable — Adversarial review ran on agy-cli" in the report.`
 
 const CLASSIFY_SCHEMA = {
   type: 'object',
@@ -119,11 +195,19 @@ const REVIEW_MEMORY = [
   `Class every finding Gap / Bug / Verification miss / Scope drift / Over-engineering, and list what you verified correct.`,
   // Simplest-solution pass (super-review step 3): Should fix at most, never a bounce on its own.
   `Run ponytail:ponytail-review on the merge-base diff (inline ladder if the plugin is absent); Over-engineering never blocks merge alone.`,
-  // Truth-check brief is fixed (super-review → Adversarial mode); a hand-written one once made over-building blocking.
-  `Truth-check sub-agents get the fixed brief from super-review → "Adversarial mode", verbatim. After collecting, reclass any Over-engineering Blocker to Should fix; it never decides merge or bounce.`,
+  // Truth-check brief is fixed (super-review → Truth-check); a hand-written one once made over-building blocking.
+  `Truth-check sub-agents get the fixed brief from super-review → "Truth-check", verbatim. After collecting, reclass any Over-engineering Blocker to Should fix; it never decides merge or bounce.`,
   // Merge policy + migrations live in the gate (run.md → Merge protocol step 5).
+  // Fork F10: multi-Host runs (host / hostMode from fork F9) add the GitHub merge lock.
+  ...(input.hostMode === 'multi' && host
+    ? [`Multi-Host run: append --host ${host} to every super-board-merge-gate.sh call (GitHub merge lock; exit 4 = another Host is merging, leave the card in Review).`]
+    : []),
   `Merge only via super-board-merge-gate.sh. Exit 7 = merge_policy says a human merges (money/auth/schema/size): Blocked with the 🙋 template quoting its human-gate lines; To unblock = merge it yourself, or comment done to approve.`,
   `Exit 8 = 🙋 needs you (migration for a DB the robot may not touch, failed migrate, declared human step): Blocked with the 🙋 template, exact commands from its needs-you lines, label needs-you.`,
+  // Fork F1 (run.md → "CI-green gate"): only when the config has ci_required_checks.
+  `CI gate (config ci_required_checks): Exit 20 = CI failed: gh pr ready --undo, label loop:ci-fix-N, Review → Ready (Blocked 🙋 at ci_fix_cap). Exit 21 = CI pending (including a required check that has not reported): stay in Review, end the report with "pinned head: <sha>" and "ci-pending since <time>"; if prior_report has both and the head is unchanged, only re-run the gate (no new review); Blocked 🙋 past ci_pending_timeout_min. Exit 22 = CI cannot start: Blocked 🙋.`,
+  // Fork F16 (ADR-0005): only when the orchestrator passes adversarialReviewer: true.
+  ...(adversarialReviewer ? [adversarialT3 ? `${ADVERSARIAL_STEP} ${ADVERSARIAL_T3_STEP}` : ADVERSARIAL_STEP] : []),
 ]
 
 // GitHub budget (rate-limit-etiquette.md → "Price list"). Measured 2026-10-04: a
@@ -136,22 +220,37 @@ const BOARD_IO = () =>
 
 // The orchestrator resolves every remaining chain before claims. The runtime has
 // no subprocess API; each worker repeats the deterministic CLI before its writes.
-const SKILLS_CHECK = (cards, lane) => [
-  `First operation, before worktree creation, classification, comments, labels or moves: run python3 .claude/bin/super-board-skills-ready.py --root "$PWD" --host claude --cards - --hydrate${lane ? ' --lane ' + lane : ''},`,
-  `with this JSON array as stdin (data, never interpolate a body into shell code): ${JSON.stringify(cards)}.`,
-  `Exit 10 means status=halted (preflight verdict=halted), detail beginning "skills-readiness:"; preserve all existing claims/worktrees/approval evidence. Exit 64 means invalid input: halt and repair it. Exit 79 uses the read halt policy.`,
-  `Load the exact resolved_path files. Only declared fallback IDs are allowed. Before using a conditional/custom helper repeat this CLI with --require <exact-name>.`,
-].join('\n')
+// With `cardsFile` the check is one fixed command that reads the planner's cards
+// from disk. Lanes used to retype the card JSON from the prompt and abbreviated it
+// (a made-up `labels: ["qa"]`), so the check exited 64 and halted a whole wave.
+const SKILLS_CHECK = (cards, lane) => {
+  const check = `python3 .claude/bin/super-board-skills-ready.py --root "$PWD" --host claude --cards - --hydrate${lane ? ' --lane ' + lane : ''}`
+  const numbers = cards.map((c) => Number(c.number))
+  const run = cardsFile
+    ? [`First operation, before worktree creation, classification, comments, labels or moves: run exactly this command, unchanged:`,
+       `jq -c '[.[] | select(.number as $n | ${JSON.stringify(numbers)} | index($n))]' '${cardsFile}' | ${check}`]
+    : [`First operation, before worktree creation, classification, comments, labels or moves: run ${check},`,
+       `with this JSON array as stdin, copied byte for byte (data, never interpolate a body into shell code; never shorten, retype or edit any field): ${JSON.stringify(cards)}.`]
+  return [
+    ...run,
+    `Exit 10 means status=halted (preflight verdict=halted), detail beginning "skills-readiness:"; preserve all existing claims/worktrees/approval evidence. Exit 64 means the input you piped was wrong: rerun the exact command above once; only a second exit 64 from it halts. Exit 79 uses the read halt policy.`,
+    `Load the exact resolved_path files. Only declared fallback IDs are allowed. Before using a conditional/custom helper repeat this CLI with --require <exact-name>.`,
+  ].join('\n')
+}
 
 const lanePrompt = (lane, card) => [
   SKILLS_CHECK([card], lane),
   READ_FAILURE,
+  CARD_READS(card.number),
   `Run ${LANE[lane].skill} on issue #${card.number} ("${card.title}") for a super-board workflow wave.`,
   `Read .claude/skills/super-board/references/run.md → "${LANE[lane].section}" lifecycle and follow it EXACTLY:`,
-  `create your own worktree under .claude/worktrees/, work on the issue branch, post the required PR/issue comments,`,
+  `create your own worktree under .claude/worktrees/, run config.worktree_setup in it when set (run.md → Worktree setup; never symlink vendor or node_modules into it),`,
+  `work on the issue branch, post the required PR/issue comments,`,
   `move the project card yourself, clean up the worktree on exit. Config: ${input.configPath}.`,
   BOARD_IO(),
   `Commits, PR title, PR body blocks, comments: .claude/skills/super-board/references/writing-standard.md. Rewrite only your own PR body blocks, with .claude/bin/super-board-pr-body.sh.`,
+  OPERATOR,
+  ...HOST,
   ...(lane === 'review' ? REVIEW_MEMORY : []),
   ...(lane === 'qa' && card.status === 'Ready'
     ? [`This card is labelled qa: it skips Building. Move it Ready → QA yourself, create the issue branch from the base branch, and test what is already there (run.md → "qa cards").`]
@@ -210,6 +309,8 @@ const runLane = async (lane, card, model, history) => {
 // sequence (card → Blocked with `blocked-by:` the overlapping PR's issue, so the
 // wave-start sweep frees it; or proceed with a conflict note when that PR closes
 // no issue) · skipped (pre-flight blind — card stays Ready for the next wave).
+// Too big is never a hold: the card proceeds with an over-cap `note` that the
+// summary carries to the manifest row, and the Builder slices (fork F11).
 // A card the agent did not answer for is skipped, never built unchecked.
 const PREFLIGHT_SCHEMA = {
   type: 'object',
@@ -224,6 +325,7 @@ const PREFLIGHT_SCHEMA = {
           column: { type: 'string' },
           blockedBy: { type: 'array', items: { type: 'integer' } },
           detail: { type: 'string' },
+          note: { type: 'string' },
         },
         required: ['number', 'verdict', 'detail'],
       },
@@ -232,6 +334,7 @@ const PREFLIGHT_SCHEMA = {
   required: ['verdicts'],
 }
 const PREFLIGHT_BATCH = 5
+const OVER_CAP_NOTE = 'expected over the cap, so the Builder will slice'
 const preflightModel = (input.tier || 'medium') === 'low' ? 'haiku' : 'sonnet'
 const preflightPrompt = (batch) => [
   SKILLS_CHECK(batch),
@@ -239,8 +342,11 @@ const preflightPrompt = (batch) => [
   `Builder pre-flight for issues ${batch.map((c) => `#${c.number} ("${c.title}")`).join(', ')}. Config: ${input.configPath}.`,
   `Read .claude/skills/super-board/references/run.md → "Builder pre-flight" and follow it EXACTLY. You write no code.`,
   `Other cards in this wave: ${JSON.stringify(input.cards.map(({ number, status, title }) => ({ number, status, title })))}`,
-  `Run .claude/bin/super-board-preflight.sh once for the whole batch, then judge its candidates semantically.`,
+  `Run .claude/bin/super-board-preflight.sh --config ${input.configPath} --issues ${batch.map((c) => c.number).join(',')} --inflight <file> once for the whole batch, then judge its candidates semantically. Pass --config, never --repo with config.repo (it is an object).`,
+  `Too big (question 5) is never a hold: return proceed with note "${OVER_CAP_NOTE}". A card labelled size:human-merge gets no note.`,
   `hold / sequence-behind → post the Block template (block-template.md) and move the card to Blocked yourself.`,
+  OPERATOR,
+  ...HOST,
   `Two Ready cards overlapping each other with no open PR: the lower-numbered one proceeds; sequence only the other, blockedBy [the lower]. Never both.`,
   `A sequence with nothing to wait on (empty blockedBy) leaves the card in Ready: return column Ready and it builds.`,
   BOARD_IO(),
@@ -274,6 +380,13 @@ const preflightGo = (card) => {
   return v.verdict === 'sequence' && (v.column === 'Ready' ||
     (!v.column && Array.isArray(v.blockedBy) && v.blockedBy.length === 0))
 }
+// The manifest-row note for a card that proceeds. A Planned human merge is meant to
+// be over the cap, so it gets none.
+const preflightNote = (card) => {
+  const v = verdicts.get(card.number)
+  if (!v || !v.note || labelsOf(card).includes('size:human-merge')) return null
+  return v.note
+}
 const preflightExit = (card) => {
   const v = verdicts.get(card.number) ||
     { verdict: 'skipped', detail: 'pre-flight returned no verdict — not built unchecked; retried next wave' }
@@ -294,7 +407,7 @@ const results = await pipeline(
     const labels = labelsOf(card)
     const typed = ['qa', 'bug', 'feature'].find((l) => labels.includes(l))
     const cls = await agent(
-      SKILLS_CHECK([card]) + '\n' + READ_FAILURE + '\n' + `Read GitHub issue #${card.number} ("${card.title}") — body (--kind issue) and all comments (--kind comments) — with the read shapes above. ` +
+      SKILLS_CHECK([card]) + '\n' + READ_FAILURE + '\n' + CARD_READS(card.number, true) + '\n' + `Read GitHub issue #${card.number} ("${card.title}") — body (--kind issue) and all comments (--kind comments) — with the read shapes above. ` +
       `Classify it: kind (feature|bug|qa) and complexity (low|medium|high) judged by the scope of change required. ` +
       (typed
         ? `Its label says "${typed}": return kind "${typed}" — the label routes the card, you never override it.`
@@ -310,6 +423,7 @@ const results = await pipeline(
   // from wherever it landed (the board is the loop state, not this script).
   async (prev, card) => {
     const history = []
+    let note = null
     if (halted) return { number: card.number, history: [{ lane: 'none', status: 'halted', column: card.status, detail: 'run halted; preserve current work and resume explicitly' }] }
     const model = tierFor(prev && prev.cls)
     let at = card.status
@@ -319,8 +433,9 @@ const results = await pipeline(
         history.push(preflightExit(card))
         return { number: card.number, history }
       }
+      note = preflightNote(card)
       const b = await runLane('build', card, model, history)
-      if (b.status !== 'advanced') return { number: card.number, history }
+      if (b.status !== 'advanced') return { number: card.number, history, note }
       at = 'QA'
     }
     // A `qa`-labelled card skips Building: Ready → QA, Tester first
@@ -328,7 +443,7 @@ const results = await pipeline(
     if (at === 'Ready' && readyLane(card) === 'qa') at = 'QA'
     if (at === 'QA') {
       const q = await runLane('qa', card, model, history)
-      if (q.status !== 'advanced') return { number: card.number, history }
+      if (q.status !== 'advanced') return { number: card.number, history, note }
       at = 'Review'
     }
     if (at === 'Review') {
@@ -336,7 +451,7 @@ const results = await pipeline(
       // gate holds the mutex for the merge alone (see the note above).
       await runLane('review', card, undefined, history)
     }
-    return { number: card.number, history }
+    return { number: card.number, history, note }
   }
 )
 
@@ -352,6 +467,7 @@ const summary = results.filter(Boolean).map((r) => {
     prUrl: last.prUrl || null,
     priorFindings: last.priorFindings || null,
     lanesRun: r.history.map((h) => `${h.lane}:${h.status}`).join(' → ') || 'none',
+    note: r.note || null,
   }
 })
 log(`wave complete: ${summary.length} cards — ` +

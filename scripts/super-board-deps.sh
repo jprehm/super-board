@@ -45,12 +45,23 @@
 #             "blockers": [32,36], "openBlockers": [32],
 #             "parseable": true, "humanGated": false, "runnable": false, "why": "",
 #             "needsYou": false, "needsYouDone": false } }
+# Fork F5 adds to each entry: "needsYouCleared": false,
+#   "body": { "parseable": true, "blockers": [32,36], "openBlockers": [32], "why": "" }
+#
+# `body` (fork F5) — the same reading taken from the issue body alone, ignoring
+# Block comments. A `blocked-by: -` comment is true while the card sits in Blocked
+# and stale once a person has dragged it back to Ready. This script cannot see the
+# column, so `humanGated` and `runnable` still follow the comment; the wave planner
+# reads `body` for a human-gated Ready card.
 #
 # `needsYou` — the newest Block comment carries the 🙋 reason tag, or the issue
 # has the `needs-you` label: a human-only command is waiting (block-template.md).
 # `needsYouDone` — verified by super-board-approval.py: a trusted human replied
 # done after a pinned request for the current PR head. Labels are never authority.
 # Saved --from payloads stay offline and cannot assert verified human approval.
+# `needsYouCleared` (fork F5) — set by super-board-approval.py: the 🙋 gate was
+# answered by a later human `done` or a newer non-🙋 Block comment. It frees a
+# Ready card for the Builder; it never approves a merge. Saved payloads cannot assert it.
 # A 🙋 card stays humanGated either way — only the resume path moves it.
 #
 # `runnable` is true only when the line parses, no blocker is still open, AND the
@@ -58,6 +69,8 @@
 # "nothing on this board clears it" — credentials, permissions, a product ruling.
 # The sweep must never free one of those; only a person can.
 set -euo pipefail
+# Fixed read commands (fork F3): a 404 or unknown field is a bug here, so it halts.
+export SB_GITHUB_READ_STRICT=1
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=""; LIMIT="200"; ONLY=""; FROM=""
@@ -154,6 +167,12 @@ echo "$ISSUES" | jq --arg only "$ONLY" '
       | . as $i
       | ($i.body | section) as $sec
       | ($i | comment_line) as $cl
+      # Fork F5: run.md has lanes write `blocked-by: #<lower>`; drop the # before a number.
+      | ($cl | if . == null then . else gsub("#(?=[0-9])"; "") end) as $cl
+      # Fork F5: read twice, with the Block comment ($p) and from the body alone ($bp).
+      # Once a person drags a `blocked-by: -` card back to Ready, the body is the only
+      # live statement of what it waits on; the planner decides which applies.
+      | [ ($cl, null) | . as $cl
       | ( if $cl != null then
             ( $cl | capture("blocked-by:[ \t]*(?<v>.*)$"; "i").v | gsub("[ \t]"; "") ) as $v
             | if $v == "-" or $v == "" then
@@ -181,7 +200,9 @@ echo "$ISSUES" | jq --arg only "$ONLY" '
             { parseable: false, blockers: [], human_gated: false,
               why: "`## Blocked by` section has no `- #N` bullets and no `- None.`" }
           end ) as $p
+      | $p ] as [$p, $bp]
       | ( [ $p.blockers[] | select(. as $b | $open | index($b)) ] ) as $stillOpen
+      | ( [ $bp.blockers[] | select(. as $b | $open | index($b)) ] ) as $bodyOpen
       | { number: $i.number, title: $i.title, state: $i.state,
           blockers: $p.blockers, openBlockers: $stillOpen,
           parseable: $p.parseable,
@@ -190,6 +211,8 @@ echo "$ISSUES" | jq --arg only "$ONLY" '
           why: $p.why,
           needsYou: ($i | needs_you),
           needsYouDone: false }
+        + { body: { parseable: $bp.parseable, blockers: $bp.blockers,
+                    openBlockers: $bodyOpen, why: $bp.why } }
     ]
   | ( if $filter == null then . else map(select(.number as $n | $filter | index($n))) end )
   | INDEX(.number | tostring)' | python3 "$(dirname "${BASH_SOURCE[0]}")/super-board-approval.py" --deps --repo "$APPROVAL_REPO"

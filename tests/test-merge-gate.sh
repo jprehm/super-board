@@ -65,7 +65,7 @@ teardown
 setup
 mkdir -p "$LOCK"; echo $(( $(date +%s) - 60 )) > "$LOCK/at"
 OUT=$("$GATE" --config "$TMP/c.json" --pr 1 --lock-timeout 6 2>&1 || true)
-echo "$OUT" | grep -q "reaping" && fail "a 60s-old lock must survive an impatient waiter (floor is 1800s)"
+echo "$OUT" | grep -q "reaping" && fail "a 60s-old lock must survive an impatient waiter (floor is 3600s)"
 echo "$OUT" | grep -q "could not take the merge lock" || fail "the impatient waiter should time out, got: $OUT"
 teardown
 
@@ -118,9 +118,35 @@ head_setup() {
   git -C "$TMP" push -q origin feat; git -C "$TMP" checkout -q staging
   SHA=$(git -C "$TMP" rev-parse feat)
   mkdir -p "$TMP/bin"; export GH_LOG="$TMP/gh.log"; : > "$GH_LOG"
+  export LOCK_STATE="$TMP/ghlock"; mkdir -p "$LOCK_STATE"
   cat > "$TMP/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$GH_LOG"
+# Fork F10: a GitHub refs API stub. $LOCK_STATE/ref holds the lock ref's commit
+# sha; $LOCK_STATE/commit-<sha> holds that commit's JSON.
+REF_PATH="repos/x/y/git/ref/heads/super-board-lock/staging"
+case "$*" in
+  "api repos/x/y/commits/staging --jq .commit.tree.sha")
+    echo treesha; exit 0 ;;
+  "api -X POST repos/x/y/git/commits --input -")
+    [ "${STUB_REFS_FAIL:-0}" = 0 ] || { echo 'gh: Resource not accessible (HTTP 403)' >&2; exit 1; }
+    n=$(ls "$LOCK_STATE" | grep -c '^commit-' || true); sha="lock$((n + 1))"
+    jq -c --arg sha "$sha" '{sha:$sha, message:.message}' > "$LOCK_STATE/commit-$sha"
+    cat "$LOCK_STATE/commit-$sha"; exit 0 ;;
+  "api -X POST repos/x/y/git/refs"*)
+    if [ -f "$LOCK_STATE/ref" ]; then echo 'gh: Reference already exists (HTTP 422)' >&2; exit 1; fi
+    sha=$(printf '%s\n' "$*" | sed -E 's/.*sha=([^ ]+).*/\1/'); echo "$sha" > "$LOCK_STATE/ref"
+    jq -n --arg sha "$sha" '{object:{sha:$sha}}'; exit 0 ;;
+  "api $REF_PATH")
+    [ -f "$LOCK_STATE/ref" ] || { echo 'gh: Not Found (HTTP 404)' >&2; exit 1; }
+    jq -n --arg sha "$(cat "$LOCK_STATE/ref")" '{object:{sha:$sha}}'; exit 0 ;;
+  "api repos/x/y/git/commits/"*)
+    f="$LOCK_STATE/commit-${2##*/}"; [ -f "$f" ] || { echo 'gh: Not Found (HTTP 404)' >&2; exit 1; }
+    cat "$f"; exit 0 ;;
+  "api -X DELETE repos/x/y/git/refs/heads/super-board-lock/staging")
+    [ -f "$LOCK_STATE/ref" ] || { echo 'gh: Reference does not exist (HTTP 422)' >&2; exit 1; }
+    rm -f "$LOCK_STATE/ref"; exit 0 ;;
+esac
 case "$1 $2" in
   "pr view")
     case "$*" in *state,mergeCommit*)
@@ -183,6 +209,132 @@ head_setup
 RC=0; STUB_OID="$SHA" gate --expect-head "$SHA" >/dev/null 2>&1 || RC=$?
 [ "$RC" -eq 0 ] || fail "a matching head should merge (exit 0), got $RC"
 grep -q -- "--match-head-commit $SHA" "$GH_LOG" || fail "merge must pass --match-head-commit $SHA, got: $(cat "$GH_LOG")"
+# Fork F10: without --host the gate never touches the refs API.
+grep -q 'git/ref\|git/commits\|commits/staging' "$GH_LOG" && fail "no --host must make no refs API calls, got: $(cat "$GH_LOG")"
+teardown
+
+# ── GitHub merge lock (fork F10, 9c-9g). With --host the gate also holds
+#    refs/heads/super-board-lock/<base>, created through the refs API.
+lock_msg() {  # $1 = age in seconds
+  local e=$(( $(date +%s) - $1 ))
+  printf 'super-board merge lock host=other at=2026-01-01T00:00:00Z epoch=%s' "$e"
+}
+hold_lock() {  # $1 = age in seconds
+  jq -n --arg m "$(lock_msg "$1")" '{sha:"held1", message:$m}' > "$LOCK_STATE/commit-held1"
+  echo held1 > "$LOCK_STATE/ref"
+}
+line_of() { grep -n -- "$1" "$GH_LOG" | head -1 | cut -d: -f1; }
+last_line_of() { grep -n -- "$1" "$GH_LOG" | tail -1 | cut -d: -f1; }
+
+# 9c — a free lock: created before verify, held through the merge, deleted after.
+head_setup
+RC=0; OUT=$(STUB_OID="$SHA" gate --expect-head "$SHA" --host ironman 2>&1) || RC=$?
+[ "$RC" -eq 0 ] || fail "--host with a free lock should merge, got $RC: $OUT"
+[ ! -f "$LOCK_STATE/ref" ] || fail "the lock ref must be deleted after a merge"
+C=$(line_of 'POST repos/x/y/git/refs'); M=$(line_of '^pr merge'); D=$(last_line_of 'DELETE repos/x/y/git/refs')
+[ -n "$C" ] && [ -n "$M" ] && [ -n "$D" ] && [ "$C" -lt "$M" ] && [ "$M" -lt "$D" ] \
+  || fail "lock must be created before the merge and deleted after it, got: $(cat "$GH_LOG")"
+grep -q 'host=ironman' "$LOCK_STATE"/commit-lock1 || fail "the lock commit must name the holding Host"
+teardown
+
+# 9d — a held, fresh lock: wait, then the existing lock-timeout exit 4; no merge.
+head_setup; hold_lock 30
+RC=0; OUT=$(STUB_OID="$SHA" gate --expect-head "$SHA" --host ironman --stale-after 9999 2>&1) || RC=$?
+[ "$RC" -eq 4 ] || fail "a held GitHub lock should exit 4, got $RC: $OUT"
+grep -q '^pr merge' "$GH_LOG" && fail "no merge may happen while another Host holds the lock"
+[ "$(cat "$LOCK_STATE/ref" 2>/dev/null)" = held1 ] || fail "the loser must not delete the other Host's lock ref"
+grep -q 'POST repos/x/y/git/refs' "$GH_LOG" && fail "a held lock is polled with GETs, never a rejected create"
+[ "$(grep -c 'git/commits/held1' "$GH_LOG")" -eq 1 ] || fail "the holder's commit is read once per distinct sha"
+[ ! -d "$LOCK" ] || fail "the local lock must be released after a GitHub lock timeout"
+teardown
+
+# 9e — a lock older than the stale limit is taken over and the merge proceeds.
+head_setup; hold_lock 99999
+RC=0; OUT=$(STUB_OID="$SHA" gate --expect-head "$SHA" --host ironman --stale-after 60 2>&1) || RC=$?
+[ "$RC" -eq 0 ] || fail "a stale GitHub lock should be taken over and merged, got $RC: $OUT"
+echo "$OUT" | grep -q 'taking over' || fail "a takeover should be reported, got: $OUT"
+grep -q '^pr merge' "$GH_LOG" || fail "the merge must proceed after a takeover"
+[ ! -f "$LOCK_STATE/ref" ] || fail "the taken-over lock ref must be deleted after the merge"
+teardown
+
+# 9f — verify fails: exit 2, and the lock ref is deleted.
+head_setup
+jq '.verify_commands = ["git rev-parse --verify nonexistent-ref"]' "$TMP/c.json" > "$TMP/f.json" && mv "$TMP/f.json" "$TMP/c.json"
+RC=0; STUB_OID="$SHA" gate --expect-head "$SHA" --host ironman >/dev/null 2>&1 || RC=$?
+[ "$RC" -eq 2 ] || fail "a verify failure under --host should exit 2, got $RC"
+grep -q 'POST repos/x/y/git/refs' "$GH_LOG" || fail "the lock ref must have been taken"
+[ ! -f "$LOCK_STATE/ref" ] || fail "the lock ref must be deleted after a verify failure"
+teardown
+
+# 9g — release never deletes a lock ref that now points at another holder's commit.
+head_setup
+cat > "$TMP/bin/takeover-verify" <<'SH'
+#!/usr/bin/env bash
+jq -n '{sha:"other9", message:"super-board merge lock host=other at=x epoch=1"}' > "$LOCK_STATE/commit-other9"
+echo other9 > "$LOCK_STATE/ref"
+SH
+chmod +x "$TMP/bin/takeover-verify"
+jq --arg c "$TMP/bin/takeover-verify" '.verify_commands = [$c]' "$TMP/c.json" > "$TMP/f.json" && mv "$TMP/f.json" "$TMP/c.json"
+RC=0; STUB_OID="$SHA" gate --expect-head "$SHA" --host ironman >/dev/null 2>&1 || RC=$?
+[ "$(cat "$LOCK_STATE/ref" 2>/dev/null)" = other9 ] || fail "release must leave another holder's lock ref alone"
+teardown
+
+# 9h — the lock commit is stamped when the lock is taken, not when waiting began.
+head_setup; hold_lock 30
+START=$(date +%s)
+( sleep 4; rm -f "$LOCK_STATE/ref" ) &
+RC=0; STUB_OID="$SHA" gate --expect-head "$SHA" --host ironman --stale-after 9999 --lock-timeout 30 >/dev/null 2>&1 || RC=$?
+wait
+[ "$RC" -eq 0 ] || fail "a lock released while waiting should be taken and merged, got $RC"
+E=$(jq -r .message "$LOCK_STATE"/commit-lock* | sed -nE 's/.*epoch=([0-9]+).*/\1/p' | tail -1)
+[ -n "$E" ] && [ "$E" -ge $(( START + 4 )) ] || fail "lock epoch $E must be at acquisition (>= $(( START + 4 )))"
+teardown
+
+# 9j — two gates started together on one host both merge when the holder's
+#      verify run is shorter than the wait (fork F15, keystone-api 2026-11-30:
+#      a 30-minute Browser suite outlasted the old 1800s wait, so every queued
+#      gate exited 4). The wait comes from merge_gate.lock_timeout_s; no flag.
+head_setup
+jq '.verify_commands = ["sleep 8"] | .merge_gate = {lock_timeout_s: 30}' "$TMP/c.json" > "$TMP/f.json" && mv "$TMP/f.json" "$TMP/c.json"
+both() {
+  RC1=0; RC2=0
+  STUB_OID="$SHA" SB_GITHUB_RETRY_DELAY=0 "$GATE" --config "$TMP/c.json" --pr 1 --expect-head "$SHA" >"$TMP/g1.out" 2>&1 & P1=$!
+  STUB_OID="$SHA" SB_GITHUB_RETRY_DELAY=0 "$GATE" --config "$TMP/c.json" --pr 1 --expect-head "$SHA" >"$TMP/g2.out" 2>&1 & P2=$!
+  wait "$P1" || RC1=$?; wait "$P2" || RC2=$?
+}
+both
+[ "$RC1" -eq 0 ] && [ "$RC2" -eq 0 ] || fail "both gates should merge within merge_gate.lock_timeout_s, got $RC1 and $RC2: $(cat "$TMP/g1.out" "$TMP/g2.out")"
+[ "$(grep -c '^pr merge' "$GH_LOG")" -eq 2 ] || fail "each gate must merge once, got: $(cat "$GH_LOG")"
+# The same pair with a wait shorter than the holder's verify run: one gives up with 4.
+jq '.merge_gate.lock_timeout_s = 3' "$TMP/c.json" > "$TMP/f.json" && mv "$TMP/f.json" "$TMP/c.json"
+both
+[ $(( RC1 + RC2 )) -eq 4 ] || fail "with a 3s wait one gate should exit 4 and one merge, got $RC1 and $RC2"
+teardown
+
+# 9k — a lock timeout that is not a positive whole number is a usage error (64).
+setup
+for bad in '0' '"soon"' '-5'; do
+  jq --argjson v "$bad" '.merge_gate = {lock_timeout_s: $v}' "$TMP/c.json" > "$TMP/b.json"
+  RC=0; "$GATE" --config "$TMP/b.json" --pr 1 >/dev/null 2>&1 || RC=$?
+  [ "$RC" -eq 64 ] || fail "merge_gate.lock_timeout_s=$bad should exit 64, got $RC"
+done
+RC=0; "$GATE" --config "$TMP/c.json" --pr 1 --lock-timeout abc >/dev/null 2>&1 || RC=$?
+[ "$RC" -eq 64 ] || fail "--lock-timeout abc should exit 64, got $RC"
+teardown
+
+# 9i — a token that cannot write refs halts the run (79, halt recorded); no merge.
+head_setup
+RC=0; STUB_REFS_FAIL=1 STUB_OID="$SHA" gate --expect-head "$SHA" --host ironman --lock-timeout 30 >/dev/null 2>&1 || RC=$?
+[ "$RC" -eq 79 ] || fail "repeated lock write failures should halt with 79, got $RC"
+[ -f "$TMP/halt.json" ] || fail "the halt must be recorded"
+grep -q '^pr merge' "$GH_LOG" && fail "no merge after a lock halt"
+teardown
+
+# --host needs a GitHub repo to lock on.
+setup
+jq '.repo.remote = ""' "$TMP/c.json" > "$TMP/n.json"
+RC=0; "$GATE" --config "$TMP/n.json" --pr 1 --host ironman >/dev/null 2>&1 || RC=$?
+[ "$RC" -eq 64 ] || fail "--host without repo.remote should exit 64, got $RC"
 teardown
 
 # 9b — the squash message: --subject and --body-file reach `gh pr merge` (writing standard).
@@ -544,5 +696,215 @@ RC=0; STUB_OID="$SHA" "$GATE" --config "$TMP/failing.json" --pr 1 --expect-head 
 [ "$RC" -eq 2 ] || fail "failed configured project check must exit 2, got $RC"
 grep -q '^pr merge' "$GH_LOG" && fail "failed check must not merge"
 teardown
+
+# ── Flaky Browser rerun (26-36, fork F17). keystone-api 2026-12-06: 4 of 9 gate
+#    failures were Browser tests outside the diff that passed on the next gate
+#    unchanged, each costing a whole Build, QA and Review round. A failed Browser
+#    command reruns only its failed test files once; everything else stays strict.
+#    The base carries three Browser test files; feat changes app.txt (and, with
+#    $1 = in-diff, AlphaTest.php too). browser.sh is a fake Pest runner:
+#    FAIL_TESTS  — classes the first (no-argument) run reports FAILED
+#    FAIL_TEXT   — printed instead of Pest output when set (an unparseable failure)
+#    RERUN_RC    — exit code of a run that is given test files
+#    MAX_PATHS   — when set, more test paths than this exit 1 "Too many
+#                  arguments" before running, as paratest (`--parallel`) does
+flaky_setup() {
+  head_setup
+  git -C "$TMP" checkout -q staging
+  mkdir -p "$TMP/tests/Browser"
+  for t in AlphaTest BetaTest GammaTest; do echo "<?php // $t" > "$TMP/tests/Browser/$t.php"; done
+  git -C "$TMP" add tests; git -C "$TMP" -c user.email=t@t -c user.name=t commit -q -m tests
+  git -C "$TMP" push -q origin staging
+  git -C "$TMP" checkout -q feat
+  git -C "$TMP" -c user.email=t@t -c user.name=t merge -q --no-edit staging
+  echo change > "$TMP/app.txt"
+  [ "${1:-}" != in-diff ] || echo "<?php // changed" > "$TMP/tests/Browser/AlphaTest.php"
+  git -C "$TMP" add -A app.txt tests; git -C "$TMP" -c user.email=t@t -c user.name=t commit -q -m change
+  git -C "$TMP" push -q origin feat; git -C "$TMP" checkout -q staging
+  SHA=$(git -C "$TMP" rev-parse feat)
+  export BROWSER_LOG="$TMP/browser.log"; : > "$BROWSER_LOG"
+  cat > "$TMP/bin/browser.sh" <<'SH'
+#!/usr/bin/env bash
+echo "${*:-<all>}" >> "$BROWSER_LOG"
+if [ -n "${MAX_PATHS:-}" ] && [ $# -gt "$MAX_PATHS" ]; then echo "Too many arguments, expected arguments \"command\" \"path\"."; exit 1; fi
+if [ $# -gt 0 ]; then
+  [ "${RERUN_RC:-0}" -eq 0 ] && { echo "  Tests:    $# passed"; exit 0; }
+  for f in "$@"; do c=$(basename "$f" .php); printf '  \033[41;1m FAILED \033[0m Tests\\Browser\\%s > it still fails\n' "$c"; done
+  exit "$RERUN_RC"
+fi
+if [ -n "${FAIL_TEXT:-}" ]; then echo "$FAIL_TEXT"; exit 1; fi
+for c in $FAIL_TESTS; do
+  printf '  \033[31m⨯\033[0m it opens the menu\n'
+  printf '  \033[41;1m FAILED \033[0m Tests\\Browser\\%s > it opens the menu   TimeoutException\n' "$c"
+  printf '  at tests/Browser/%s.php:233\n' "$c"
+done
+echo "  Tests:    1 failed, 20 passed"
+exit 1
+SH
+  chmod +x "$TMP/bin/browser.sh"
+  cp "$TMP/bin/browser.sh" "$TMP/bin/unit.sh"
+  jq '.verify_commands = ["browser.sh"]' "$TMP/c.json" > "$TMP/f.json" && mv "$TMP/f.json" "$TMP/c.json"
+}
+INFLIGHT_REL=".claude/super-board/inflight"
+
+# 26 — the only Browser failure passes on rerun: merge, a `flaky:` line on stdout,
+#      one line in flaky-tests.jsonl. Only the failed file is rerun.
+flaky_setup
+RC=0; OUT=$(FAIL_TESTS=AlphaTest RERUN_RC=0 STUB_OID="$SHA" gate --expect-head "$SHA" 2>"$TMP/err") || RC=$?
+[ "$RC" -eq 0 ] || fail "a Browser failure that passes on rerun should merge, got $RC: $(cat "$TMP/err")"
+grep -q '^pr merge' "$GH_LOG" || fail "a flaky pass must merge"
+echo "$OUT" | grep -q "^flaky: tests/Browser/AlphaTest.php passed on rerun (first-run log: .*gate-1-.*\.log)$" \
+  || fail "stdout must carry the flaky: line, got: $OUT"
+[ "$(sed -n 2p "$BROWSER_LOG")" = "tests/Browser/AlphaTest.php" ] || fail "only the failed file is rerun, got: $(cat "$BROWSER_LOG")"
+[ "$(wc -l < "$BROWSER_LOG" | tr -d ' ')" -eq 2 ] || fail "one first run and one rerun, got: $(cat "$BROWSER_LOG")"
+REC="$TMP/$INFLIGHT_REL/flaky-tests.jsonl"
+[ "$(wc -l < "$REC" | tr -d ' ')" -eq 1 ] || fail "one flaky-tests.jsonl line per Flaky pass"
+jq -e --arg sha "$SHA" '.pr == 1 and .head == $sha and .test == "tests/Browser/AlphaTest.php"
+  and (.host | length > 0) and (.at | test("^[0-9]{4}-")) and (.logs | length == 2)
+  and all(.logs[]; test("gate-1-.*\\.log$"))' "$REC" >/dev/null || fail "bad flaky record: $(cat "$REC")"
+for l in $(jq -r '.logs[]' "$REC"); do [ -f "$l" ] || fail "kept log missing: $l"; done
+teardown
+
+# The gate's run count: how many times browser.sh (or unit.sh) was invoked.
+runs() { wc -l < "$BROWSER_LOG" | tr -d ' '; }
+no_merge_exit2() {  # $1 = rc, $2 = what
+  [ "$1" -eq 2 ] || fail "$2 should exit 2, got $1: $(cat "$TMP/err")"
+  grep -q '^pr merge' "$GH_LOG" && fail "$2 must not merge"
+  [ ! -f "$TMP/$INFLIGHT_REL/flaky-tests.jsonl" ] || fail "$2 must record no Flaky pass"
+}
+
+# 26b — a dry run reruns and prints the flaky: line, but records nothing.
+flaky_setup
+RC=0; OUT=$(FAIL_TESTS=AlphaTest STUB_OID="$SHA" gate --expect-head "$SHA" --dry-run 2>"$TMP/err") || RC=$?
+[ "$RC" -eq 0 ] || fail "a dry-run flaky pass should exit 0, got $RC: $(cat "$TMP/err")"
+echo "$OUT" | grep -q '^flaky: tests/Browser/AlphaTest.php' || fail "a dry run still prints the flaky: line"
+[ ! -f "$TMP/$INFLIGHT_REL/flaky-tests.jsonl" ] || fail "a dry run must not record a Flaky pass"
+teardown
+
+# 27 — the failed test fails again on rerun: exit 2, both logs kept.
+flaky_setup
+RC=0; OUT=$(FAIL_TESTS=AlphaTest RERUN_RC=1 STUB_OID="$SHA" gate --expect-head "$SHA" 2>"$TMP/err") || RC=$?
+no_merge_exit2 "$RC" "a test that fails again on rerun"
+[ "$(runs)" -eq 2 ] || fail "exactly one rerun, got: $(cat "$BROWSER_LOG")"
+ls "$TMP/$INFLIGHT_REL"/gate-1-*-first.log >/dev/null 2>&1 || fail "the first-run log must be kept"
+ls "$TMP/$INFLIGHT_REL"/gate-1-*-rerun.log >/dev/null 2>&1 || fail "the rerun log must be kept"
+echo "$OUT" | grep -q '^flaky:' && fail "no flaky: line when the rerun fails"
+teardown
+
+# 28 — more than max_files (default 2) failed files: exit 2, no rerun. A Repo
+#      may raise the cap with merge_gate.flaky_rerun.max_files.
+flaky_setup
+RC=0; FAIL_TESTS="AlphaTest BetaTest GammaTest" STUB_OID="$SHA" gate --expect-head "$SHA" >/dev/null 2>"$TMP/err" || RC=$?
+no_merge_exit2 "$RC" "three failed files"
+[ "$(runs)" -eq 1 ] || fail "three failed files must not rerun, got: $(cat "$BROWSER_LOG")"
+teardown
+flaky_setup
+jq '.merge_gate = {flaky_rerun: {max_files: 3}}' "$TMP/c.json" > "$TMP/f.json" && mv "$TMP/f.json" "$TMP/c.json"
+RC=0; FAIL_TESTS="AlphaTest BetaTest GammaTest" STUB_OID="$SHA" gate --expect-head "$SHA" >/dev/null 2>"$TMP/err" || RC=$?
+[ "$RC" -eq 0 ] || fail "max_files 3 should rerun three files, got $RC: $(cat "$TMP/err")"
+[ "$(sed -n '2,$p' "$BROWSER_LOG" | tr '\n' ' ')" = "tests/Browser/AlphaTest.php tests/Browser/BetaTest.php tests/Browser/GammaTest.php " ] \
+  || fail "each of the three files reruns in its own call, got: $(cat "$BROWSER_LOG")"
+[ "$(runs)" -eq 4 ] || fail "one first run and three single-file reruns, got: $(cat "$BROWSER_LOG")"
+[ "$(wc -l < "$TMP/$INFLIGHT_REL/flaky-tests.jsonl" | tr -d ' ')" -eq 3 ] || fail "one record per Flaky pass"
+teardown
+
+# 28b — two failed files under a runner that takes one path (paratest behind
+#       `--parallel`, keystone-api 2026-12-07: "Too many arguments" before any
+#       test ran): the default reruns each file in its own call, and merges.
+flaky_setup
+RC=0; OUT=$(MAX_PATHS=1 FAIL_TESTS="AlphaTest BetaTest" STUB_OID="$SHA" gate --expect-head "$SHA" 2>"$TMP/err") || RC=$?
+[ "$RC" -eq 0 ] || fail "two flaky files under a one-path runner should merge, got $RC: $(cat "$TMP/err")"
+[ "$(runs)" -eq 3 ] || fail "one first run and one rerun per file, got: $(cat "$BROWSER_LOG")"
+[ "$(echo "$OUT" | grep -c '^flaky: ')" -eq 2 ] || fail "one flaky: line per file, got: $OUT"
+teardown
+
+# 28c — per-file reruns: one file that fails again fails the gate.
+flaky_setup
+cat > "$TMP/bin/browser.sh.wrap" <<'SH'
+#!/usr/bin/env bash
+case "$*" in *BetaTest*) export RERUN_RC=1 ;; esac
+exec "$(dirname "$0")/browser.sh.real" "$@"
+SH
+mv "$TMP/bin/browser.sh" "$TMP/bin/browser.sh.real"; mv "$TMP/bin/browser.sh.wrap" "$TMP/bin/browser.sh"; chmod +x "$TMP/bin/browser.sh"
+RC=0; OUT=$(FAIL_TESTS="AlphaTest BetaTest" STUB_OID="$SHA" gate --expect-head "$SHA" 2>"$TMP/err") || RC=$?
+no_merge_exit2 "$RC" "one of two files failing again"
+echo "$OUT" | grep -q '^flaky:' && fail "no flaky: line when any rerun fails"
+teardown
+
+# 29 — output that names no test file (or a file the tree does not track): exit 2, no rerun.
+for text in "PHP Fatal error: out of memory" ' FAILED  Tests\Browser\NoSuchTest > it is gone'; do
+  flaky_setup
+  RC=0; FAIL_TEXT="$text" STUB_OID="$SHA" gate --expect-head "$SHA" >/dev/null 2>"$TMP/err" || RC=$?
+  no_merge_exit2 "$RC" "unparseable output ($text)"
+  [ "$(runs)" -eq 1 ] || fail "unparseable output must not rerun ($text)"
+  teardown
+done
+
+# 30 — a failed test file that is in the PR's diff: exit 2, no rerun.
+flaky_setup in-diff
+RC=0; FAIL_TESTS=AlphaTest STUB_OID="$SHA" gate --expect-head "$SHA" >/dev/null 2>"$TMP/err" || RC=$?
+no_merge_exit2 "$RC" "a failed test in the diff"
+[ "$(runs)" -eq 1 ] || fail "a test in the diff must not rerun"
+grep -q "in the PR's diff" "$TMP/err" || fail "the reason must be logged"
+teardown
+
+# 31 — a non-Browser command is never rerun, even with Pest-shaped output.
+flaky_setup
+jq '.verify_commands = ["unit.sh"]' "$TMP/c.json" > "$TMP/f.json" && mv "$TMP/f.json" "$TMP/c.json"
+RC=0; FAIL_TESTS=AlphaTest STUB_OID="$SHA" gate --expect-head "$SHA" >/dev/null 2>"$TMP/err" || RC=$?
+no_merge_exit2 "$RC" "a non-Browser failure"
+[ "$(runs)" -eq 1 ] || fail "a non-Browser command must run once"
+teardown
+
+# 32 — merge_gate.flaky_rerun: false restores the strict gate.
+flaky_setup
+jq '.merge_gate = {flaky_rerun: false}' "$TMP/c.json" > "$TMP/f.json" && mv "$TMP/f.json" "$TMP/c.json"
+RC=0; FAIL_TESTS=AlphaTest STUB_OID="$SHA" gate --expect-head "$SHA" >/dev/null 2>"$TMP/err" || RC=$?
+no_merge_exit2 "$RC" "flaky_rerun false"
+[ "$(runs)" -eq 1 ] || fail "flaky_rerun false must not rerun"
+teardown
+
+# 33 — once per gate run: a second failing Browser command gets no rerun.
+flaky_setup
+jq '.verify_commands = ["browser.sh", "FAIL_TESTS=BetaTest browser.sh"]' "$TMP/c.json" > "$TMP/f.json" && mv "$TMP/f.json" "$TMP/c.json"
+RC=0; FAIL_TESTS=AlphaTest STUB_OID="$SHA" gate --expect-head "$SHA" >"$TMP/out" 2>"$TMP/err" || RC=$?
+no_merge_exit2 "$RC" "a second Browser failure"
+[ "$(runs)" -eq 3 ] || fail "first run, its rerun, then the second command once, got: $(cat "$BROWSER_LOG")"
+grep -q '^flaky:' "$TMP/out" && fail "a gate that bounced prints no flaky: line"
+teardown
+
+# 34 — a non-Pest runner opts in with its own parse and rerun.
+flaky_setup
+jq '.merge_gate = {flaky_rerun: {parse: "^NOTOK (\\S+)$", rerun: "{cmd} --only {files}"}}' "$TMP/c.json" > "$TMP/f.json" && mv "$TMP/f.json" "$TMP/c.json"
+RC=0; OUT=$(FAIL_TEXT="NOTOK tests/Browser/BetaTest.php" STUB_OID="$SHA" gate --expect-head "$SHA" 2>"$TMP/err") || RC=$?
+[ "$RC" -eq 0 ] || fail "a custom parse/rerun should rerun and merge, got $RC: $(cat "$TMP/err")"
+[ "$(sed -n 2p "$BROWSER_LOG")" = "--only tests/Browser/BetaTest.php" ] || fail "custom rerun line, got: $(cat "$BROWSER_LOG")"
+echo "$OUT" | grep -q '^flaky: tests/Browser/BetaTest.php passed on rerun' || fail "custom flaky line, got: $OUT"
+teardown
+
+# 34b — a custom parse with no rerun stays strict (the default line suits Pest only).
+flaky_setup
+jq '.merge_gate = {flaky_rerun: {parse: "^NOTOK (\\S+)$"}}' "$TMP/c.json" > "$TMP/f.json" && mv "$TMP/f.json" "$TMP/c.json"
+RC=0; FAIL_TEXT="NOTOK tests/Browser/BetaTest.php" STUB_OID="$SHA" gate --expect-head "$SHA" >/dev/null 2>"$TMP/err" || RC=$?
+no_merge_exit2 "$RC" "a custom parse without rerun"
+[ "$(runs)" -eq 1 ] || fail "a custom parse without rerun must not rerun"
+teardown
+
+# 35 — flaky-tests.jsonl survives the 14-day prune of gate-*.log.
+flaky_setup
+touch -t 202001010000 "$TMP/$INFLIGHT_REL/flaky-tests.jsonl" "$TMP/$INFLIGHT_REL/gate-9-abcdef0.log"
+FAIL_TESTS="" STUB_OID="$SHA" gate --expect-head "$SHA" >/dev/null 2>&1 || true
+[ -f "$TMP/$INFLIGHT_REL/flaky-tests.jsonl" ] || fail "flaky-tests.jsonl must survive the prune"
+[ ! -f "$TMP/$INFLIGHT_REL/gate-9-abcdef0.log" ] || fail "an old gate log is still pruned"
+teardown
+
+# 36 — a bad flaky_rerun config is a usage error (64), before the lock.
+for bad in '{"max_files": 0}' '{"max_files": "two"}' '{"match": "("}' '{"rerun": "{cmd}"}'; do
+  flaky_setup
+  jq --argjson v "$bad" '.merge_gate = {flaky_rerun: $v}' "$TMP/c.json" > "$TMP/f.json" && mv "$TMP/f.json" "$TMP/c.json"
+  RC=0; STUB_OID="$SHA" gate --expect-head "$SHA" >/dev/null 2>&1 || RC=$?
+  [ "$RC" -eq 64 ] || fail "flaky_rerun=$bad should exit 64, got $RC"
+  teardown
+done
 
 echo "PASS: test-merge-gate.sh (merge, policy and approval scenarios)"
