@@ -890,6 +890,18 @@ no_merge_exit2 "$RC" "a custom parse without rerun"
 [ "$(runs)" -eq 1 ] || fail "a custom parse without rerun must not rerun"
 teardown
 
+# 34c — laravel/pao (F20): an agent-run Pest prints one JSON line instead of the
+#       FAILED lines. Browser files in failures[] and error_details[] are rerun,
+#       a non-Browser failure is not, and a file named twice is rerun once.
+flaky_setup
+PAO='{"tool":"pest","result":"failed","failures":[{"test":"P\\Tests\\Browser\\AlphaTest","file":"/scratch/wt/tests/Browser/AlphaTest.php","line":3},{"test":"P\\Tests\\Unit\\UnitTest","file":"/scratch/wt/tests/Unit/UnitTest.php","line":3}],"error_details":[{"test":"P\\Tests\\Browser\\BetaTest","file":"/scratch/wt/tests/Browser/BetaTest.php","line":9},{"test":"P\\Tests\\Browser\\AlphaTest","file":"/scratch/wt/tests/Browser/AlphaTest.php","line":5}]}'
+RC=0; OUT=$(FAIL_TEXT="$PAO" STUB_OID="$SHA" gate --expect-head "$SHA" 2>"$TMP/err") || RC=$?
+[ "$RC" -eq 0 ] || fail "a pao failure line should rerun and merge, got $RC: $(cat "$TMP/err")"
+[ "$(sed -n '2,$p' "$BROWSER_LOG" | sort | tr '\n' ' ')" = "tests/Browser/AlphaTest.php tests/Browser/BetaTest.php " ] \
+  || fail "pao rerun must cover each Browser file once, got: $(cat "$BROWSER_LOG")"
+[ "$(echo "$OUT" | grep -c '^flaky: ')" -eq 2 ] || fail "one flaky: line per pao file, got: $OUT"
+teardown
+
 # 35 — flaky-tests.jsonl survives the 14-day prune of gate-*.log.
 flaky_setup
 touch -t 202001010000 "$TMP/$INFLIGHT_REL/flaky-tests.jsonl" "$TMP/$INFLIGHT_REL/gate-9-abcdef0.log"

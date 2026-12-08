@@ -588,7 +588,9 @@ fi
 # the 14-day prune never takes it. The gate itself makes no GitHub writes.
 #
 # Parse: unset = Pest, `FAILED  Tests\Browser\Foo\BarTest > ...` becomes
-# tests/Browser/Foo/BarTest.php. Set = a regex whose first capture group is the
+# tests/Browser/Foo/BarTest.php; laravel/pao's JSON line (an agent run prints it
+# instead of the FAILED lines) is read too, from `failures[].file`.
+# Set = a regex whose first capture group is the
 # test file path as the runner takes it; a runner whose output does not match
 # names no file, so it stays strict. Rerun: the command line, `{cmd}` = the
 # failed command. `{file}` = one failed file: the line runs once per file, and
@@ -605,8 +607,10 @@ flaky_files() {  # $1 = log; prints one parsed test file per line, deduped; 1 = 
   if [ -n "$FLAKY_PARSE" ]; then
     out=$(jq -Rr --arg re "$FLAKY_PARSE" "$strip"' | (match($re).captures[0].string // empty)' "$1" 2>/dev/null) || return 1
   else
-    out=$(jq -Rr "$strip"' | (match("FAILED\\s+(Tests\\\\Browser\\\\[A-Za-z0-9_\\\\]+)").captures[0].string // empty)
-                     | sub("^Tests"; "tests") | gsub("\\\\"; "/") + ".php"' "$1" 2>/dev/null) || return 1
+    out=$(jq -Rr "$strip"' | ((match("FAILED\\s+(Tests\\\\Browser\\\\[A-Za-z0-9_\\\\]+)").captures[0].string // empty)
+                     | sub("^Tests"; "tests") | gsub("\\\\"; "/") + ".php"),
+                     ((fromjson? // empty) | (.failures[]?, .error_details[]?) | .file | strings | select(test("/tests/Browser/"))
+                     | sub("^.*/tests/Browser/"; "tests/Browser/"))' "$1" 2>/dev/null) || return 1
   fi
   printf '%s\n' "$out" | sort -u
 }
