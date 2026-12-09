@@ -321,6 +321,13 @@
   // scratch tree needs the same setup.
   "worktree_setup": "scripts/setup-worktree.sh",
 
+  // Optional Handoff check (run.md → Handoff check). Commands a lane must pass in the
+  // card's worktree, on the PR's current head commit, before
+  // `super-board-card.sh move` puts the card into QA or Review (exit 65 otherwise).
+  // Keep it fast (lint, static analysis); the Browser suite belongs in verify_commands.
+  // Absent, empty or all-blank: no check, moves behave as before.
+  "handoff_commands": ["composer lint"],
+
   // Required for Board dispatch and Board-controlled merges: at least one non-blank
   // project-owned command. Empty/missing lists halt with verification-readiness (exit 9).
   // NUL bytes in commands are rejected because shell extraction cannot preserve them.

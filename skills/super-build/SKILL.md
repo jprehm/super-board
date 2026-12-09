@@ -136,7 +136,7 @@ handoff complete. Add file summaries and critical inline notes on the PR, not in
 - `gh pr create --draft --base <base-branch> --head loop/issue-N --title "<emoji> [<type>] <scope>: <subject>" --body-file <body.md>` — title in commit-subject format, body = the marker-block template from `skills/super-board/references/run.md` (writing-standard.md § 2), `Closes #N` in the status card, `Docs:` bullets in Solution, Door + Blast radius in Risk
 - `gh issue edit N --remove-label loop:in-progress`
 - `gh issue comment N --body "[builder] [report] ✅ built · PR <URL>"` (Next line: `qa`)
-- Move the project card to `QA`. The Tester and Reviewer take it from there; the issue closes when the Reviewer merges through the merge gate.
+- Run the Handoff check (`run.md` → Handoff check), then move the project card to `QA`. The Tester and Reviewer take it from there; the issue closes when the Reviewer merges through the merge gate.
 - Leave the worktree in place — the merge gate (after the merge) or the cleanup-wt SessionStart hook removes it once the work is on the base branch.
 - Report: `✅ Super Build issue #N → PR <URL>, card in QA`
 - Recompute ready set; if new issues are now unblocked, dispatch in the next wave (respecting the worker cap)
@@ -246,7 +246,7 @@ Follow spec `.claude/skills/super-board/references/run.md` → Builder (first pa
 5. Commit + push (always). Run the size count (below) after each commit.
 6. Open **draft PR** with the PR description template from `run.md` — title in commit-subject format, every marker block filled, `Docs:` bullets in Solution, Door + Blast radius in Risk.
 7. Follow [PR author notes](../super-board/references/pr-author-notes.md), then post the `[builder] [report]` PR comment + the short issue comment with the PR URL (writing-standard.md § 4).
-8. Move card Ready/Building → QA.
+8. Run the Handoff check, then move card Ready/Building → QA (run.md → Handoff check). On a refusal, fix, commit, push and retry the move; if it can't pass, take the failure path below (`root-cause-hash:` comment, Blocked).
 
 ### Keep each PR small (every ticket)
 Each PR stays under the Size cap (`merge_policy.auto_max_lines`): changed lines =
@@ -303,7 +303,7 @@ Triggered when card returns to Ready/Building with `loop:rebuild-N` label.
    ```
 3. Address any new failure feedback from Tester's latest ❌ comment.
 4. Commit, run the size count (above) before the push, then push to same branch. Verify ALL `[builder]` threads are resolved before exit.
-5. Refresh [PR author notes](../super-board/references/pr-author-notes.md), rewrite your PR body blocks (`super-board-pr-body.sh`), post `[builder] [report]` PR + issue comments with the `size: N / cap` line. Over the Size cap on a rebuild: say so in the report and carry on: no stop, no Blocked; the merge gate parks the PR. Move card Ready/Building → QA.
+5. Refresh [PR author notes](../super-board/references/pr-author-notes.md), rewrite your PR body blocks (`super-board-pr-body.sh`), post `[builder] [report]` PR + issue comments with the `size: N / cap` line. Over the Size cap on a rebuild: say so in the report and carry on: no stop, no Blocked; the merge gate parks the PR. Run the Handoff check, then move card Ready/Building → QA (run.md → Handoff check).
 
 ### Docs before outside-tool code (every ticket)
 Before writing code, decide whether the ticket touches any of:
