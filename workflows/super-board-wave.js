@@ -216,7 +216,7 @@ const REVIEW_MEMORY = [
 // and its Status options with `gh project field-list` (101) before each move.
 const BOARD_IO = () =>
   `Board moves and reads: .claude/bin/super-board-card.sh --config ${input.configPath} move <issue> <Status> ` +
-  `(1 GraphQL point) · status <issue> · items. Comments, labels, PR reads: REST per .claude/skills/super-board/references/rate-limit-etiquette.md → "Price list". Read GitHub once per decision, never in a sleep loop.`
+  `(1 GraphQL point) · status <issue> · items. Before a move to QA or Review after pushing, run super-board-card.sh --config ${input.configPath} handoff-check in the worktree (run.md → Handoff check); move exit 65 = no pass on the PR head: fix, commit, push, re-check and move again, or take the failure path (root-cause-hash:, Blocked) if it can't pass. Comments, labels, PR reads: REST per .claude/skills/super-board/references/rate-limit-etiquette.md → "Price list". Read GitHub once per decision, never in a sleep loop.`
 
 // The orchestrator resolves every remaining chain before claims. The runtime has
 // no subprocess API; each worker repeats the deterministic CLI before its writes.

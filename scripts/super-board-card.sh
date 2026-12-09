@@ -14,11 +14,20 @@
 #   gh issue/pr view, pr list     1 each
 # Lanes moved a card as item-list + field-list + item-edit: ~305 points a move.
 # This script moves one for 1 point (cached ids) or 2 (first sight of an issue),
+# +1 for a move to QA or Review when handoff_commands is set,
 # and lists the whole board for ~1 point per 100 cards.
 #
 # Usage:
 #   super-board-card.sh [--config <cfg.json>] [--owner O --number N] [--repo owner/name] <verb>
-#     move <issue> <Status>   set the card's Status column (Ready, QA, Review, Blocked, Done, …)
+#     move <issue> <Status>   set the card's Status column (Ready, QA, Review, Blocked, Done, …).
+#                             With config handoff_commands set, a move to QA or Review first
+#                             reads the card's open PRs (1 point) and exits 65 unless every
+#                             PR head commit has a Handoff check pass (ADR-0007). No open PR,
+#                             a card already in Review, or any other column: unchecked.
+#     handoff-check           run config handoff_commands from this worktree's root on a clean
+#                             HEAD and record a pass for that commit. Exit 1 on a failed
+#                             command, uncommitted changes, or a command that changed files;
+#                             64 outside a git worktree.
 #     status <issue>          print the card's current Status name (1 point, never cached)
 #     item-id <issue>         print the card's project item id (cached)
 #     ids                     print {projectId, fieldId, options:{name:id}} (cached)
@@ -37,6 +46,8 @@
 # Owner/number/repo come from --config (project.owner, project.number,
 # repo.remote), else $BUILD_LOOP_OWNER / $BUILD_LOOP_PROJECT and the origin remote.
 #
+# Handoff check passes: <cache dir>/handoff/<commit sha>, holding the commands run.
+#
 # Cache: <main checkout>/.claude/super-board/cache/board-<owner>-<number>.json
 # (a submodule: <its git dir>/super-board/cache/), shared by every worktree. Option ids are reminted whenever someone edits the
 # column list, so a failed move drops the cache, re-reads it once, and retries
@@ -44,7 +55,8 @@
 #
 # Exit: 0 ok · 64 usage · 66 config · 69 GitHub read/mutation failed ·
 #       79 reads halted (super-board-github-read.py) · 77 slice: this card's reads halted ·
-#       3 issue not on this board / Status option missing.
+#       3 issue not on this board / Status option missing ·
+#       65 move: a PR head has no Handoff check pass (fix, commit, push, handoff-check, move again).
 set -euo pipefail
 # Fixed read commands: a malformed payload is GitHub's, so it halts (#32).
 export SB_GITHUB_READ_STRICT=1
@@ -57,13 +69,13 @@ while [ $# -gt 0 ]; do
     --owner)  OWNER="$2"; shift 2 ;;
     --number) NUMBER="$2"; shift 2 ;;
     --repo)   REPO="$2"; shift 2 ;;
-    -h|--help) sed -n '2,47p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,59p' "$0"; exit 0 ;;
     --) shift; break ;;
     -*) echo "unknown flag: $1" >&2; exit 64 ;;
     *) break ;;
   esac
 done
-VERB="${1:-}"; [ -n "$VERB" ] || { echo "usage: super-board-card.sh <move|status|item-id|ids|items|slice> …" >&2; exit 64; }
+VERB="${1:-}"; [ -n "$VERB" ] || { echo "usage: super-board-card.sh <move|status|item-id|ids|items|slice|handoff-check> …" >&2; exit 64; }
 shift
 
 if [ -n "$CONFIG" ]; then
@@ -72,7 +84,9 @@ if [ -n "$CONFIG" ]; then
   [ -n "$OWNER" ]  || OWNER=$(echo "$CJ" | jq -r '.project.owner // ""')
   [ -n "$NUMBER" ] || NUMBER=$(echo "$CJ" | jq -r '.project.number // ""')
   [ -n "$REPO" ]   || REPO=$(echo "$CJ" | jq -r '.repo.remote // ""')
+  HANDOFF_JSON=$(echo "$CJ" | jq -c '[.handoff_commands // [] | .[] | strings | select(test("\\S"))]')
 fi
+HANDOFF_JSON="${HANDOFF_JSON:-[]}"
 [ -n "$REPO" ] || REPO=$(git remote get-url origin 2>/dev/null || true)
 REPO=$(echo "$REPO" | sed -E 's#^(https?://github\.com/|git@github\.com:)##; s#\.git$##')
 [ -n "$OWNER" ] && [ -n "$NUMBER" ] || { echo "project owner/number unknown: pass --config or --owner/--number" >&2; exit 66; }
@@ -176,8 +190,83 @@ set_status() {  # $1 = item id, $2 = option id — one mutation
       -f p="$PROJECT_ID" -f i="$1" -f f="$FIELD_ID" -f o="$2" >/dev/null
 }
 
+# ── Handoff check (ADR-0007) ───────────────────────────────────────────
+# A pass is a file named for the commit it passed on, holding the commands it
+# ran: a changed handoff_commands list needs a fresh pass.
+handoff_pass() { echo "$CACHE_DIR/handoff/$1"; }
+tree_dirty() { [ -n "$(git -C "$1" status --porcelain --untracked-files=no)" ]; }
+
+# One read (1 point): the card's Status on this board and its open PRs, found by
+# GitHub's closing links and by the lane branch names issue-<N>-<slug> and
+# loop/issue-<N> among the 100 most recently updated open PRs.
+# Prints {status, prs:[{number, headRefOid}]}.
+handoff_read() {  # $1 = issue
+  [ -n "$REPO" ] || { echo "repo unknown: pass --repo or a config with repo.remote" >&2; return 66; }
+  local out
+  out=$(gh_read api graphql -f query='query($owner:String!,$name:String!,$issue:Int!){
+      repository(owner:$owner,name:$name){
+        issueOrPullRequest(number:$issue){ ... on Issue {
+          projectItems(first:20){ nodes{ project{ number owner{ ... on User{login} ... on Organization{login} } }
+            fieldValueByName(name:"Status"){ ... on ProjectV2ItemFieldSingleSelectValue{ name } } } }
+          closedByPullRequestsReferences(first:10, includeClosedPrs:false){ nodes{ number state headRefOid } } } }
+        pullRequests(states:OPEN, first:100, orderBy:{field:UPDATED_AT, direction:DESC}){
+          nodes{ number headRefName headRefOid } } } }' \
+      -F owner="${REPO%%/*}" -F name="${REPO##*/}" -F issue="$1") || return $?
+  echo "$out" | no_errors || { echo "open PR read for #$1 returned errors" >&2; return 69; }
+  echo "$out" | jq -c --arg pre "issue-$1-" --arg loop "loop/issue-$1" --argjson n "$NUMBER" --arg o "$OWNER" '
+    .data.repository as $r
+    | { status: ([ ($r.issueOrPullRequest.projectItems.nodes // [])[]
+                   | select(.project.number == $n and ((.project.owner.login // "") | ascii_downcase) == ($o | ascii_downcase))
+                   | .fieldValueByName.name // "" ][0] // ""),
+        prs: ([ ($r.issueOrPullRequest.closedByPullRequestsReferences.nodes // [])[] | select(.state == "OPEN") ]
+              + [ ($r.pullRequests.nodes // [])[] | select((.headRefName | startswith($pre)) or .headRefName == $loop) ]
+              | unique_by(.number) | map({number, headRefOid})) }'
+}
+
+# 0 = may move, 65 = an open PR head has no pass. A card already in Review is
+# not handed off: a Reviewer bounce to QA, or the gate's exit 6 back to Review.
+handoff_gate() {  # $1 = issue
+  local read pr sha missing=0
+  read=$(handoff_read "$1") || return $?
+  [ "$(echo "$read" | jq -r .status)" != Review ] || return 0
+  while read -r pr sha; do
+    [ -n "$pr" ] || continue
+    if [ "$(cat "$(handoff_pass "$sha")" 2>/dev/null)" != "$HANDOFF_JSON" ]; then
+      echo "handoff check: PR #$pr head $sha has no pass. Run super-board-card.sh --config <cfg> handoff-check in the card's worktree on that commit, then move again." >&2
+      missing=1
+    fi
+  done < <(echo "$read" | jq -r '.prs[] | "\(.number) \(.headRefOid)"')
+  [ "$missing" = 0 ] || return 65
+}
+
+# Runs handoff_commands from the worktree root on a clean HEAD and records a pass
+# for that commit. Exit 1 when a command fails, the tree is dirty, or a command
+# changed tracked files (an autofix: commit it, then run again); 64 outside git.
+handoff_check() {
+  [ "$HANDOFF_JSON" != "[]" ] || { echo "no handoff_commands in the config; nothing to check"; return 0; }
+  local root sha cmd tmp i=0
+  root=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "handoff-check: run it inside the card's worktree" >&2; return 64; }
+  tree_dirty "$root" && { echo "handoff-check: uncommitted changes; commit them first so the pass names a commit" >&2; return 1; }
+  sha=$(git -C "$root" rev-parse HEAD)
+  while IFS= read -r cmd <&3; do
+    i=$((i + 1)); echo "handoff-check [$i]: $cmd" >&2
+    (cd "$root" && bash -c "$cmd" </dev/null) || { echo "handoff-check: failed on $sha: $cmd" >&2; return 1; }
+  done 3< <(echo "$HANDOFF_JSON" | jq -r '.[]')
+  if [ "$(git -C "$root" rev-parse HEAD)" != "$sha" ] || tree_dirty "$root"; then
+    echo "handoff-check: the commands changed the worktree; commit the changes and run again" >&2; return 1
+  fi
+  mkdir -p "$CACHE_DIR/handoff"
+  [ -f "$CACHE_DIR/.gitignore" ] || echo '*' > "$CACHE_DIR/.gitignore"
+  tmp=$(mktemp "$CACHE_DIR/handoff/.pass.XXXXXX")
+  printf '%s' "$HANDOFF_JSON" > "$tmp" && mv "$tmp" "$(handoff_pass "$sha")"
+  echo "handoff check passed on $sha"
+}
+
 move() {  # $1 = issue, $2 = Status name
   local issue="$1" name="$2" opt attempt
+  case "$name" in
+    QA|Review) [ "$HANDOFF_JSON" = "[]" ] || handoff_gate "$issue" || return $? ;;
+  esac
   for attempt in 1 2; do
     load_ids || return $?
     opt=$(echo "$OPTIONS_JSON" | jq -r --arg n "$name" '.[$n] // empty')
@@ -266,5 +355,6 @@ case "$VERB" in
   item-id) [ $# -eq 1 ] || { echo "usage: item-id <issue>" >&2; exit 64; }; item_id "$1"; echo "$ITEM_ID" ;;
   ids)     load_ids; jq -n --arg p "$PROJECT_ID" --arg f "$FIELD_ID" --argjson o "$OPTIONS_JSON" '{projectId:$p, fieldId:$f, options:$o}' ;;
   items)   items ;;
+  handoff-check) [ $# -eq 0 ] || { echo "usage: handoff-check (run in the card's worktree)" >&2; exit 64; }; handoff_check ;;
   *) echo "unknown verb: $VERB" >&2; exit 64 ;;
 esac

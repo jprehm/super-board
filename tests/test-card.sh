@@ -20,6 +20,7 @@ q=""; for a in "$@"; do case "$a" in query=*) q="${a#query=}" ;; esac; done
 kind=other
 case "$q" in
   *mutation*) kind=mutation ;;
+  *'pullRequests(states:OPEN'*) kind=prs ;;
   *'field(name:"Status")'*) kind=ids ;;
   *issueOrPullRequest*) kind=card ;;
   *'items(first:100'*) kind=items ;;
@@ -30,13 +31,14 @@ case "$kind" in
     if [ -f "$FAKE_DIR/fail-mutation-once" ]; then rm -f "$FAKE_DIR/fail-mutation-once"
       echo 'GraphQL: The single select option Id does not belong to the field' >&2; exit 1; fi
     echo '{"data":{"updateProjectV2ItemFieldValue":{"projectV2Item":{"id":"PVTI_232"}}}}' ;;
-  ids) echo '{"data":{"repositoryOwner":{"projectV2":{"id":"PVT_1","field":{"id":"PVTSSF_1","options":[{"id":"opt_ready","name":"Ready"},{"id":"opt_qa","name":"QA"}]}}}}}' ;;
+  ids) echo '{"data":{"repositoryOwner":{"projectV2":{"id":"PVT_1","field":{"id":"PVTSSF_1","options":[{"id":"opt_ready","name":"Ready"},{"id":"opt_qa","name":"QA"},{"id":"opt_review","name":"Review"},{"id":"opt_blocked","name":"Blocked"},{"id":"opt_done","name":"Done"}]}}}}}' ;;
   card)
     case "$*" in
       *issue=999*) echo '{"data":{"repository":{"issueOrPullRequest":{"projectItems":{"nodes":[{"id":"PVTI_other","project":{"number":7,"owner":{"login":"acme"}},"fieldValueByName":null}]}}}}}' ;;
       *) echo '{"data":{"repository":{"issueOrPullRequest":{"projectItems":{"nodes":[{"id":"PVTI_other","project":{"number":7,"owner":{"login":"acme"}},"fieldValueByName":null},{"id":"PVTI_232","project":{"number":15,"owner":{"login":"Acme"}},"fieldValueByName":{"name":"Building"}}]}}}}}' ;;
     esac ;;
   items) cat "$FAKE_DIR/items.json" ;;
+  prs) cat "$FAKE_DIR/prs.json" ;;
   *) echo "unexpected gh call: $*" >&2; exit 1 ;;
 esac
 EOF
@@ -124,5 +126,121 @@ G -C "$TMP/super" submodule add -q "$TMP/origin" projects/a
 [ -f "$TMP/super/.git/modules/projects/a/super-board/cache/board-acme-15.json" ] || fail "submodule cache not in its own git dir"
 [ ! -e "$TMP/super/.git/modules/.claude" ] || fail "submodule cache leaked into shared .git/modules"
 ok "cache stays inside its own repo (normal + submodule)"
+
+# ── Handoff check (ADR-0007) ───────────────────────────────────────────
+# A Repo's handoff_commands must pass on the PR's head commit before its card
+# can move to QA or Review. The pass is recorded per commit by `handoff-check`.
+export SB_CARD_CACHE_DIR="$TMP/hcache"
+WT="$TMP/wt"; mkdir -p "$WT"; G init -q "$WT"; G -C "$WT" commit --allow-empty -qm one
+HEAD1=$(git -C "$WT" rev-parse HEAD)
+hcfg() {  # $1 = handoff_commands JSON (or "null" for no key)
+  jq -n --argjson h "$1" '{project:{owner:"acme",number:15},repo:{remote:"acme/app"},verify_commands:["true"]}
+    + (if $h == null then {} else {handoff_commands:$h} end)' > "$TMP/cfg.json"
+}
+open_pr() {  # $1 = head sha of issue 232's open PR ("" = no open PR)
+  if [ -n "$1" ]; then
+    jq -n --arg h "$1" '{data:{repository:{issueOrPullRequest:{closedByPullRequestsReferences:{nodes:[]}},
+      pullRequests:{nodes:[{number:5,headRefName:"issue-2-other",headRefOid:"aaaa"},{number:40,headRefName:"issue-232-fix-lint",headRefOid:$h}]}}}}' > "$TMP/prs.json"
+  else
+    echo '{"data":{"repository":{"issueOrPullRequest":{"closedByPullRequestsReferences":{"nodes":[]}},"pullRequests":{"nodes":[{"number":5,"headRefName":"issue-2-other","headRefOid":"aaaa"}]}}}}' > "$TMP/prs.json"
+  fi
+}
+hcard() { (cd "$WT" && "$CARD" --config "$TMP/cfg.json" "$@"); }
+
+# 11 — no pass for the PR head: QA and Review moves are refused (65), nothing moves.
+hcfg '["true"]'; open_pr "$HEAD1"
+for col in QA Review; do
+  reset_log; RC=0; ERR=$(hcard move 232 "$col" 2>&1 >/dev/null) || RC=$?
+  [ "$RC" = 65 ] && [ "$(calls mutation)" = 0 ] || fail "move to $col without a pass should exit 65 unmoved (rc=$RC): $ERR"
+  echo "$ERR" | grep -q "$HEAD1" || fail "refusal should name the head commit: $ERR"
+done
+ok "no Handoff check pass → QA/Review refused (65)"
+
+# 12 — handoff-check runs the commands in the worktree and records HEAD; the move then goes.
+hcfg '["touch ran-1", "touch ran-2"]'
+OUT=$(hcard handoff-check) || fail "handoff-check should pass: $OUT"
+[ -f "$WT/ran-1" ] && [ -f "$WT/ran-2" ] || fail "handoff-check did not run every command in the worktree"
+rm -f "$WT/ran-1" "$WT/ran-2"
+reset_log; OUT=$(hcard move 232 QA) || fail "move after a pass should succeed: $OUT"
+[ "$OUT" = "moved #232 → QA" ] && [ "$(calls mutation)" = 1 ] || fail "move after pass: $OUT $(cat "$FAKE_LOG")"
+ok "handoff-check pass on the head → move goes"
+
+# 13 — a pass is for the commands it ran: a changed list needs a new pass.
+hcfg '["true"]'
+RC=0; hcard move 232 Review >/dev/null 2>&1 || RC=$?
+[ "$RC" = 65 ] || fail "a pass under other handoff_commands must not count (rc=$RC)"
+ok "changed handoff_commands → pass no longer counts"
+
+# 14 — a new commit after a pass: refused again until the check passes on it.
+hcard handoff-check >/dev/null 2>&1 || fail "handoff-check on head 1"
+G -C "$WT" commit --allow-empty -qm two; HEAD2=$(git -C "$WT" rev-parse HEAD); open_pr "$HEAD2"
+reset_log; RC=0; ERR=$(hcard move 232 QA 2>&1 >/dev/null) || RC=$?
+[ "$RC" = 65 ] && [ "$(calls mutation)" = 0 ] && echo "$ERR" | grep -q "$HEAD2" || fail "new head should be refused (rc=$RC): $ERR"
+hcard handoff-check >/dev/null 2>&1 || fail "handoff-check on head 2"
+hcard move 232 QA >/dev/null || fail "move after passing on the new head"
+ok "new commit → refused until it passes"
+
+# 15 — a failing command records nothing; a dirty tree is refused before running.
+G -C "$WT" commit --allow-empty -qm three; HEAD3=$(git -C "$WT" rev-parse HEAD); open_pr "$HEAD3"
+hcfg '["true", "exit 3", "touch never"]'
+RC=0; hcard handoff-check >/dev/null 2>&1 || RC=$?
+[ "$RC" = 1 ] && [ ! -e "$WT/never" ] || fail "failing check should exit 1 and stop (rc=$RC)"
+RC=0; hcard move 232 QA >/dev/null 2>&1 || RC=$?
+[ "$RC" = 65 ] || fail "a failed check must record no pass (rc=$RC)"
+hcfg '["true"]'; echo x > "$WT/tracked"; G -C "$WT" add tracked; RC=0; hcard handoff-check >/dev/null 2>&1 || RC=$?
+[ "$RC" = 1 ] || fail "uncommitted changes should refuse handoff-check (rc=$RC)"
+G -C "$WT" commit -qm four
+ok "failed check or dirty tree → no pass"
+
+# 16 — never checked: no handoff_commands key, an empty or blank list, no open PR,
+# or a target other than QA/Review. Unchecked moves add no PR read.
+G -C "$WT" commit --allow-empty -qm five; open_pr "$(git -C "$WT" rev-parse HEAD)"
+for h in null '[]' '["", "  "]'; do
+  hcfg "$h"; reset_log
+  hcard move 232 QA >/dev/null || fail "handoff_commands=$h must not check"
+  [ "$(calls prs)" = 0 ] || fail "handoff_commands=$h read PRs"
+done
+hcfg '["true"]'
+for col in Blocked Ready Done; do
+  reset_log; hcard move 232 "$col" >/dev/null || fail "move to $col must not check"
+  [ "$(calls prs)" = 0 ] || fail "move to $col read PRs"
+done
+open_pr ""; reset_log
+hcard move 232 QA >/dev/null || fail "a card with no open PR must move unchecked"
+ok "unchecked: no/empty handoff_commands, no open PR, Blocked/Ready/Done"
+
+# 17 — a PR found only by GitHub's closing link (any branch name) is checked too;
+# a closed one is not.
+jq -n '{data:{repository:{issueOrPullRequest:{closedByPullRequestsReferences:{nodes:[
+  {number:41,state:"OPEN",headRefOid:"bbbb"},{number:39,state:"CLOSED",headRefOid:"cccc"}]}},pullRequests:{nodes:[]}}}}' > "$TMP/prs.json"
+RC=0; ERR=$(hcard move 232 QA 2>&1 >/dev/null) || RC=$?
+[ "$RC" = 65 ] && echo "$ERR" | grep -q '#41' && ! echo "$ERR" | grep -q '#39' || fail "closing-link PR gate (rc=$RC): $ERR"
+ok "closing-link PR checked, closed PR ignored"
+
+# 18 — the lane's legacy branch loop/issue-<N> is the card's PR too.
+jq -n '{data:{repository:{issueOrPullRequest:{closedByPullRequestsReferences:{nodes:[]}},
+  pullRequests:{nodes:[{number:42,headRefName:"loop/issue-232",headRefOid:"dddd"},{number:43,headRefName:"loop/issue-2320",headRefOid:"eeee"}]}}}}' > "$TMP/prs.json"
+RC=0; ERR=$(hcard move 232 QA 2>&1 >/dev/null) || RC=$?
+[ "$RC" = 65 ] && echo "$ERR" | grep -q '#42' && ! echo "$ERR" | grep -q '#43' || fail "loop/issue-N PR gate (rc=$RC): $ERR"
+ok "loop/issue-<N> branch PR checked, loop/issue-<N>0 not"
+
+# 19 — a card already in Review is not handed off: a Reviewer bounce to QA, or
+# back to Review after the gate's exit 6, moves unchecked.
+jq '.data.repository.issueOrPullRequest.projectItems = {nodes:[
+  {project:{number:7,owner:{login:"acme"}},fieldValueByName:{name:"QA"}},
+  {project:{number:15,owner:{login:"Acme"}},fieldValueByName:{name:"Review"}}]}' "$TMP/prs.json" > "$TMP/p2" && mv "$TMP/p2" "$TMP/prs.json"
+for col in QA Review; do hcard move 232 "$col" >/dev/null || fail "move Review → $col must not check"; done
+jq '.data.repository.issueOrPullRequest.projectItems.nodes[1].fieldValueByName.name = "Building"' "$TMP/prs.json" > "$TMP/p2" && mv "$TMP/p2" "$TMP/prs.json"
+RC=0; hcard move 232 QA >/dev/null 2>&1 || RC=$?
+[ "$RC" = 65 ] || fail "Building → QA must still check when another board says QA (rc=$RC)"
+ok "card in Review → bounce to QA / back to Review unchecked"
+
+# 20 — commands get no stdin: one that reads it sees nothing and cannot swallow
+# the rest of the list or the caller's input.
+hcfg '["cat > seen-stdin", "touch ran-after-cat"]'
+echo "caller input" > "$TMP/stdin"
+hcard handoff-check < "$TMP/stdin" >/dev/null 2>&1 || fail "handoff-check with a stdin reader"
+[ -f "$WT/ran-after-cat" ] && [ ! -s "$WT/seen-stdin" ] || fail "a command read stdin or swallowed the rest"
+ok "commands run with no stdin"
 
 echo "PASS: $pass card-helper checks"

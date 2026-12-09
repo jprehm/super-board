@@ -154,6 +154,22 @@ report it, don't work around it.
   denies it.
 - With no `worktree_setup`, install the project's dependencies in the worktree as its docs say.
 
+## Handoff check
+
+When `config.handoff_commands` is set, a card with an open PR moves to QA or Review only after
+those commands pass on the PR's current head commit (ADR-0007 in the Home). Every lane that
+pushes a commit and then moves a card to QA or Review does this, after its last push:
+
+a. Run `.claude/bin/super-board-card.sh --config <cfg> handoff-check` in the card's worktree, on a clean, pushed HEAD.
+b. On exit 1, fix the errors, commit, push and run it again. If a command autofixed files, commit those.
+c. Move the card. `move` exits 65 when any open PR head has no pass: run a. again on the pushed head, then move again.
+
+If it can't pass, take the lane's existing failure path: a failure comment with `root-cause-hash:`,
+then Blocked. There is no separate retry counter. Moves to Blocked, Ready or Done, cards with no
+open PR, cards already in Review (a Reviewer bounce to QA, or back to Review after merge-gate
+exit 6), and Repos without `handoff_commands` are never checked. The merge gate's
+`verify_commands` stays the backstop.
+
 ## PR description template
 
 Format: `writing-standard.md` § 2. Title = the commit subject format
@@ -897,7 +913,7 @@ Workers share the dispatcher's gh-auth token bucket. The dispatcher's `gh_rate_g
 Before releasing the claim assignee and exiting, every worker MUST verify:
 
 - [ ] Issue comment AND PR comment both written (per "Commenting cadence" above).
-- [ ] Card column move's mutation returned success. **Trust the exit code of `super-board-card.sh move`** — a re-read of the board was the per-worker quota tax (`rate-limit-etiquette.md` §3). If the mutation returned non-zero, preserve its unknown outcome, leave the assignee in place, and pause the run locally. Reconcile the remote card state before any repeat; never blindly retry a write or depend on a successful halt comment.
+- [ ] Card column move's mutation returned success. **Trust the exit code of `super-board-card.sh move`** — a re-read of the board was the per-worker quota tax (`rate-limit-etiquette.md` §3). Exit 65 is not a failed mutation: the Handoff check refused the move and nothing was written (see "Handoff check"). For any other non-zero exit, preserve its unknown outcome, leave the assignee in place, and pause the run locally. Reconcile the remote card state before any repeat; never blindly retry a write or depend on a successful halt comment.
 - [ ] Claim assignee released (`gh issue edit --remove-assignee <bot_identity>`) and the descriptive `loop:in-*` label removed.
 - [ ] On failure handoff: `root-cause-hash:` line is present in the PR handoff comment (per "Root-cause hash" above).
 - [ ] On Block/Skip exit: the full template from `block-template.md` is populated on BOTH the issue and the PR (if a PR exists); the reason emoji is one of the nine in the vocabulary table (🔐 💳 🔑 ❓ 🛡 🧑 🤷 📦 🎨).
