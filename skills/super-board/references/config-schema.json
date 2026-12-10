@@ -191,15 +191,23 @@
   // Flaky Browser rerun (fork F17). On by default; `"flaky_rerun": false` turns
   // it off. When a verify command whose text matches `match` (regex,
   // case-insensitive, default "browser") fails, the gate reruns only its failed
-  // test files once, inside the lock, before exit 2. No rerun when more than
-  // `max_files` (default 2) failed, a failed file is in the PR's diff, or no
-  // tracked test file can be read from the output. A pass merges, prints
+  // test files once, inside the lock, before exit 2. Every failure must map to
+  // a test file: no rerun when the output gives no failure count or the mapped
+  // failures fall short of it (wusm-elentra-1x-api PR #1599). No rerun either
+  // when more than `max_files` (default 2) files failed, a failed file is in the
+  // PR's diff, or no tracked test file can be read from the output. A pass merges, prints
   // `flaky: <test> passed on rerun (first-run log: <path>)` and appends a line to
   // .claude/super-board/inflight/flaky-tests.jsonl (never pruned).
   //   parse — unset: Pest (`FAILED  Tests\Browser\FooTest > ...` →
-  //           tests/Browser/FooTest.php), plus laravel/pao's JSON line, from
-  //           `failures[].file` and `error_details[].file` (fork F20). Set: a regex whose first capture group
-  //           is the test file path as the runner takes it.
+  //           tests/Browser/FooTest.php, count from the `Tests: N failed`
+  //           summary), plus laravel/pao's JSON line (fork F20): each
+  //           failures[] / error_details[] entry by its `.test` class, then its
+  //           first `.trace` frame under tests/Browser/, then `.file`; count =
+  //           `.failed` + `.errors`. Set: a regex whose first capture group is
+  //           the test file path as the runner takes it.
+  //   parse_count — with a custom parse: a regex whose first capture group is
+  //           the runner's failure count (summed over matching lines). Unset,
+  //           a custom parse has no count and never reruns.
   //   rerun — the rerun command line; `{cmd}` = the failed command. `{file}` =
   //           one failed file, run once per file, every run must pass. `{files}`
   //           = all failed files, space-separated, in one run. Default

@@ -738,7 +738,7 @@ for c in $FAIL_TESTS; do
   printf '  \033[41;1m FAILED \033[0m Tests\\Browser\\%s > it opens the menu   TimeoutException\n' "$c"
   printf '  at tests/Browser/%s.php:233\n' "$c"
 done
-echo "  Tests:    1 failed, 20 passed"
+set -- $FAIL_TESTS; echo "  Tests:    $# failed, 20 passed"
 exit 1
 SH
   chmod +x "$TMP/bin/browser.sh"
@@ -772,6 +772,25 @@ no_merge_exit2() {  # $1 = rc, $2 = what
   grep -q '^pr merge' "$GH_LOG" && fail "$2 must not merge"
   [ ! -f "$TMP/$INFLIGHT_REL/flaky-tests.jsonl" ] || fail "$2 must record no Flaky pass"
 }
+
+# 26a — two gate runs on the same PR head (a re-ask after a human gate) keep two
+#       first-run logs, and each flaky-tests.jsonl record points at its own.
+#       wusm-elentra-1x-api PR #1599 had two flaky: lines naming one log path.
+flaky_setup
+for t in AlphaTest BetaTest; do
+  RC=0; FAIL_TESTS=$t STUB_OID="$SHA" gate --expect-head "$SHA" >/dev/null 2>"$TMP/err" || RC=$?
+  [ "$RC" -eq 0 ] || fail "26a run $t should pass, got $RC: $(cat "$TMP/err")"
+done
+[ "$(ls "$TMP/$INFLIGHT_REL" | grep -c -- '-first\.log$')" -eq 2 ] || fail "two gate runs need two first-run logs, got: $(ls "$TMP/$INFLIGHT_REL")"
+[ "$(grep -l 'Tests.Browser.AlphaTest' "$TMP/$INFLIGHT_REL"/*-first.log | wc -l | tr -d ' ')" -eq 1 ] \
+  && [ "$(grep -l 'Tests.Browser.BetaTest' "$TMP/$INFLIGHT_REL"/*-first.log | wc -l | tr -d ' ')" -eq 1 ] \
+  || fail "each run keeps its own first-run log, got: $(head -3 "$TMP/$INFLIGHT_REL"/*-first.log)"
+REC="$TMP/$INFLIGHT_REL/flaky-tests.jsonl"
+for t in AlphaTest BetaTest; do
+  L=$(jq -r --arg t "tests/Browser/$t.php" 'select(.test == $t) | .logs[0]' "$REC")
+  grep -q "Tests.Browser.$t" "$L" || fail "the $t record must point at its own first-run log, got: $L"
+done
+teardown
 
 # 26b — a dry run reruns and prints the flaky: line, but records nothing.
 flaky_setup
@@ -873,13 +892,22 @@ no_merge_exit2 "$RC" "a second Browser failure"
 grep -q '^flaky:' "$TMP/out" && fail "a gate that bounced prints no flaky: line"
 teardown
 
-# 34 — a non-Pest runner opts in with its own parse and rerun.
+# 34 — a non-Pest runner opts in with its own parse, parse_count and rerun.
 flaky_setup
-jq '.merge_gate = {flaky_rerun: {parse: "^NOTOK (\\S+)$", rerun: "{cmd} --only {files}"}}' "$TMP/c.json" > "$TMP/f.json" && mv "$TMP/f.json" "$TMP/c.json"
-RC=0; OUT=$(FAIL_TEXT="NOTOK tests/Browser/BetaTest.php" STUB_OID="$SHA" gate --expect-head "$SHA" 2>"$TMP/err") || RC=$?
+jq '.merge_gate = {flaky_rerun: {parse: "^NOTOK (\\S+)$", parse_count: "^# failed (\\d+)$", rerun: "{cmd} --only {files}"}}' "$TMP/c.json" > "$TMP/f.json" && mv "$TMP/f.json" "$TMP/c.json"
+RC=0; OUT=$(FAIL_TEXT=$'NOTOK tests/Browser/BetaTest.php\n# failed 1' STUB_OID="$SHA" gate --expect-head "$SHA" 2>"$TMP/err") || RC=$?
 [ "$RC" -eq 0 ] || fail "a custom parse/rerun should rerun and merge, got $RC: $(cat "$TMP/err")"
 [ "$(sed -n 2p "$BROWSER_LOG")" = "--only tests/Browser/BetaTest.php" ] || fail "custom rerun line, got: $(cat "$BROWSER_LOG")"
 echo "$OUT" | grep -q '^flaky: tests/Browser/BetaTest.php passed on rerun' || fail "custom flaky line, got: $OUT"
+teardown
+
+# 34a — a custom parse with no parse_count has no failure count: no rerun.
+flaky_setup
+jq '.merge_gate = {flaky_rerun: {parse: "^NOTOK (\\S+)$", rerun: "{cmd} --only {files}"}}' "$TMP/c.json" > "$TMP/f.json" && mv "$TMP/f.json" "$TMP/c.json"
+RC=0; FAIL_TEXT="NOTOK tests/Browser/BetaTest.php" STUB_OID="$SHA" gate --expect-head "$SHA" >/dev/null 2>"$TMP/err" || RC=$?
+no_merge_exit2 "$RC" "a custom parse without parse_count"
+[ "$(runs)" -eq 1 ] || fail "a custom parse without parse_count must not rerun"
+grep -q 'flaky rerun: the output gives no failure count; no rerun' "$TMP/err" || fail "34a reason, got: $(cat "$TMP/err")"
 teardown
 
 # 34b — a custom parse with no rerun stays strict (the default line suits Pest only).
@@ -892,14 +920,116 @@ teardown
 
 # 34c — laravel/pao (F20): an agent-run Pest prints one JSON line instead of the
 #       FAILED lines. Browser files in failures[] and error_details[] are rerun,
-#       a non-Browser failure is not, and a file named twice is rerun once.
+#       and a file named twice is rerun once. Its count is .failed + .errors.
 flaky_setup
-PAO='{"tool":"pest","result":"failed","failures":[{"test":"P\\Tests\\Browser\\AlphaTest","file":"/scratch/wt/tests/Browser/AlphaTest.php","line":3},{"test":"P\\Tests\\Unit\\UnitTest","file":"/scratch/wt/tests/Unit/UnitTest.php","line":3}],"error_details":[{"test":"P\\Tests\\Browser\\BetaTest","file":"/scratch/wt/tests/Browser/BetaTest.php","line":9},{"test":"P\\Tests\\Browser\\AlphaTest","file":"/scratch/wt/tests/Browser/AlphaTest.php","line":5}]}'
+PAO='{"tool":"pest","result":"failed","failed":1,"errors":2,"failures":[{"test":"P\\Tests\\Browser\\AlphaTest","file":"/scratch/wt/tests/Browser/AlphaTest.php","line":3}],"error_details":[{"test":"P\\Tests\\Browser\\BetaTest","file":"/scratch/wt/tests/Browser/BetaTest.php","line":9},{"test":"P\\Tests\\Browser\\AlphaTest","file":"/scratch/wt/tests/Browser/AlphaTest.php","line":5}]}'
 RC=0; OUT=$(FAIL_TEXT="$PAO" STUB_OID="$SHA" gate --expect-head "$SHA" 2>"$TMP/err") || RC=$?
 [ "$RC" -eq 0 ] || fail "a pao failure line should rerun and merge, got $RC: $(cat "$TMP/err")"
 [ "$(sed -n '2,$p' "$BROWSER_LOG" | sort | tr '\n' ' ')" = "tests/Browser/AlphaTest.php tests/Browser/BetaTest.php " ] \
   || fail "pao rerun must cover each Browser file once, got: $(cat "$BROWSER_LOG")"
 [ "$(echo "$OUT" | grep -c '^flaky: ')" -eq 2 ] || fail "one flaky: line per pao file, got: $OUT"
+teardown
+
+# 34c2 — a failure that maps to no Browser test file (here a Unit test in the
+#        Browser command's output) is never rerun, so nothing is: exit 2, the
+#        failure is named, and no "rebase pass" line, since a rebase fixes nothing.
+flaky_setup
+PAO='{"tool":"pest","result":"failed","failed":2,"failures":[{"test":"P\\Tests\\Browser\\AlphaTest::it works","file":"/scratch/wt/tests/Browser/AlphaTest.php","line":3},{"test":"P\\Tests\\Unit\\UnitTest::it adds","file":"/scratch/wt/tests/Unit/UnitTest.php","line":3}]}'
+RC=0; FAIL_TEXT="$PAO" STUB_OID="$SHA" gate --expect-head "$SHA" >"$TMP/out" 2>"$TMP/err" || RC=$?
+no_merge_exit2 "$RC" "a pao failure that maps to no Browser file"
+[ "$(runs)" -eq 1 ] || fail "an unmapped failure must stop the rerun, got: $(cat "$BROWSER_LOG")"
+grep -q 'flaky rerun: 1 of 2 failures name no test file; no rerun' "$TMP/err" || fail "34c2 count line, got: $(cat "$TMP/err")"
+grep -qF 'flaky rerun: no test file for: P\Tests\Unit\UnitTest::it adds' "$TMP/err" || fail "34c2 must name the failure, got: $(cat "$TMP/err")"
+grep -q 'rebase pass' "$TMP/err" && fail "a failed Browser run is not a rebase pass, got: $(cat "$TMP/err")"
+grep -q 'send it back to Build' "$TMP/err" || fail "34c2 still bounces to Build, got: $(cat "$TMP/err")"
+teardown
+
+# 34c2b — Pest text: an unmapped FAILED line is named, and a FAILED string
+#         that is not at a line start (an assertion message, a page dump) can
+#         not stand in for it, even when the counts would then match.
+flaky_setup
+RC=0; FAIL_TEXT=$'  FAILED  Tests\\Browser\\AlphaTest > it opens\n  FAILED  Tests\\Unit\\UnitTest > it adds\n  Expected "FAILED  Tests\\Browser\\BetaTest" in the page\n  Tests:    2 failed, 20 passed' \
+  STUB_OID="$SHA" gate --expect-head "$SHA" >/dev/null 2>"$TMP/err" || RC=$?
+no_merge_exit2 "$RC" "Pest text with an unmapped failure"
+[ "$(runs)" -eq 1 ] || fail "34c2b must not rerun, got: $(cat "$BROWSER_LOG")"
+grep -qF 'flaky rerun: no test file for: Tests\Unit\UnitTest' "$TMP/err" || fail "34c2b must name the Pest failure, got: $(cat "$TMP/err")"
+teardown
+
+# 34c2c — a trace frame under tests/Browser/ that is not a test file (a page
+#         helper) maps nothing: a rerun of it would run no test.
+flaky_setup
+mkdir -p "$TMP/tests/Browser/Support"; echo '<?php // helper' > "$TMP/tests/Browser/Support/Page.php"
+git -C "$TMP" add tests; git -C "$TMP" -c user.email=t@t -c user.name=t commit -q -m helper
+git -C "$TMP" push -q origin staging; git -C "$TMP" checkout -q feat
+git -C "$TMP" -c user.email=t@t -c user.name=t merge -q --no-edit staging; git -C "$TMP" push -q origin feat
+git -C "$TMP" checkout -q staging; SHA=$(git -C "$TMP" rev-parse feat)
+PAO='{"result":"failed","failed":1,"failures":[{"test":"P\\Tests\\Unit\\HelperTest::it","file":"/w/vendor/x/E.php","line":4,"trace":["/w/vendor/x/E.php:4","/w/tests/Browser/Support/Page.php:9"]}]}'
+RC=0; FAIL_TEXT="$PAO" STUB_OID="$SHA" gate --expect-head "$SHA" >/dev/null 2>"$TMP/err" || RC=$?
+no_merge_exit2 "$RC" "a trace that hits a Browser helper"
+[ "$(runs)" -eq 1 ] || fail "34c2c must not rerun, got: $(cat "$BROWSER_LOG")"
+teardown
+
+# 34c3 — a failure whose .test names no Browser class still maps through its
+#        first .trace frame under tests/Browser/, then through .file.
+flaky_setup
+PAO='{"result":"failed","failed":2,"failures":[{"test":"closure","file":"/w/vendor/x/Exception.php","line":4,"trace":["/w/vendor/x/Exception.php:4","/w/tests/Browser/AlphaTest.php:12"]},{"test":"closure","file":"/w/tests/Browser/BetaTest.php","line":7}]}'
+RC=0; OUT=$(FAIL_TEXT="$PAO" STUB_OID="$SHA" gate --expect-head "$SHA" 2>"$TMP/err") || RC=$?
+[ "$RC" -eq 0 ] || fail "trace and file mapping should rerun and merge, got $RC: $(cat "$TMP/err")"
+[ "$(sed -n '2,$p' "$BROWSER_LOG" | sort | tr '\n' ' ')" = "tests/Browser/AlphaTest.php tests/Browser/BetaTest.php " ] \
+  || fail "34c3 reruns the trace and .file tests, got: $(cat "$BROWSER_LOG")"
+teardown
+
+# 34c4 — pao reports more failures than it lists: the missing ones were never
+#        read, so no rerun.
+flaky_setup
+PAO='{"result":"failed","failed":3,"failures":[{"test":"P\\Tests\\Browser\\AlphaTest::it works","file":"/w/tests/Browser/AlphaTest.php","line":3}]}'
+RC=0; FAIL_TEXT="$PAO" STUB_OID="$SHA" gate --expect-head "$SHA" >/dev/null 2>"$TMP/err" || RC=$?
+no_merge_exit2 "$RC" "a pao count above its list"
+[ "$(runs)" -eq 1 ] || fail "34c4 must not rerun, got: $(cat "$BROWSER_LOG")"
+grep -q 'flaky rerun: 2 of 3 failures name no test file; no rerun' "$TMP/err" || fail "34c4 reason, got: $(cat "$TMP/err")"
+teardown
+
+# 34c5 — Pest text with FAILED lines but no `Tests:` summary has no failure
+#        count: no rerun.
+flaky_setup
+RC=0; FAIL_TEXT=$'  FAILED  Tests\\Browser\\AlphaTest > it opens the menu' STUB_OID="$SHA" gate --expect-head "$SHA" >/dev/null 2>"$TMP/err" || RC=$?
+no_merge_exit2 "$RC" "Pest text without a summary"
+[ "$(runs)" -eq 1 ] || fail "34c5 must not rerun, got: $(cat "$BROWSER_LOG")"
+grep -q 'flaky rerun: the output gives no failure count; no rerun' "$TMP/err" || fail "34c5 reason, got: $(cat "$TMP/err")"
+teardown
+
+# 34c6 — a failed command the Flaky rerun does not match keeps the rebase-pass line.
+flaky_setup
+jq '.verify_commands = ["FAIL_TESTS=AlphaTest unit.sh"]' "$TMP/c.json" > "$TMP/f.json" && mv "$TMP/f.json" "$TMP/c.json"
+RC=0; STUB_OID="$SHA" gate --expect-head "$SHA" >/dev/null 2>"$TMP/err" || RC=$?
+no_merge_exit2 "$RC" "a failed non-Browser command"
+grep -q 'the branch is stale against staging — send it back to Build for a rebase pass' "$TMP/err" \
+  || fail "34c6 keeps the rebase-pass line, got: $(cat "$TMP/err")"
+teardown
+
+# 34d — wusm-elentra-1x-api PR #1599, 2026-12-10: pao reported 5 failures in 4
+#       files, but a Pest Browser assertion's `.file` is the vendor exception
+#       class. Only 1 file was read, rerun and passed; 4 failed files were never
+#       rerun and the PR merged. Each failure now maps through its `.test` class,
+#       so 4 files are over max_files 2: exit 2, no rerun.
+flaky_setup
+for t in SideNavBookmarksTest Me/Exams/ExamExamsTest Smoke/AllSectionsSmokeTest Smoke/SpaSmokeTest; do
+  mkdir -p "$TMP/tests/Browser/$(dirname "$t")"; echo "<?php // $t" > "$TMP/tests/Browser/$t.php"
+done
+git -C "$TMP" add tests; git -C "$TMP" -c user.email=t@t -c user.name=t commit -q -m more-tests
+git -C "$TMP" push -q origin staging; git -C "$TMP" checkout -q feat
+git -C "$TMP" -c user.email=t@t -c user.name=t merge -q --no-edit staging; git -C "$TMP" push -q origin feat
+git -C "$TMP" checkout -q staging; SHA=$(git -C "$TMP" rev-parse feat)
+V='/w/vendor/pestphp/pest-plugin-browser/src/Exceptions/ExpectationFailedException.php'
+vf() {  # $1 = test class under Tests\Browser (backslashes), $2 = its path under tests/Browser
+  printf '{"test":"P\\\\Tests\\\\Browser\\\\%s::it works","file":"%s","line":40,"message":"x","trace":["%s:40","/w/tests/Browser/%s.php:12"]}' "$1" "$V" "$V" "$2"
+}
+PAO="{\"result\":\"failed\",\"tests\":292,\"passed\":285,\"failed\":5,\"failures\":[$(vf SideNavBookmarksTest SideNavBookmarksTest),$(vf SideNavBookmarksTest SideNavBookmarksTest),$(vf 'Me\\\\Exams\\\\ExamExamsTest' Me/Exams/ExamExamsTest),$(vf 'Smoke\\\\AllSectionsSmokeTest' Smoke/AllSectionsSmokeTest),{\"test\":\"P\\\\Tests\\\\Browser\\\\Smoke\\\\SpaSmokeTest::it loads\",\"file\":\"/w/tests/Browser/Smoke/SpaSmokeTest.php\",\"line\":9,\"message\":\"x\"}]}"
+echo "$PAO" | jq -e '.failures | length == 5' >/dev/null || fail "34d fixture is not valid pao JSON"
+RC=0; FAIL_TEXT="$PAO" STUB_OID="$SHA" gate --expect-head "$SHA" >"$TMP/out" 2>"$TMP/err" || RC=$?
+no_merge_exit2 "$RC" "pao failures in 4 files"
+[ "$(runs)" -eq 1 ] || fail "4 failed files are over max_files: no rerun, got: $(cat "$BROWSER_LOG")"
+grep -q 'flaky rerun: 4 test files failed (max_files 2); no rerun' "$TMP/err" || fail "34d must name 4 files, got: $(cat "$TMP/err")"
 teardown
 
 # 35 — flaky-tests.jsonl survives the 14-day prune of gate-*.log.
