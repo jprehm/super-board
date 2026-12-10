@@ -221,12 +221,13 @@ FLAKY_ON=$(echo "$CONFIG_JSON" | jq -r '[.merge_gate | objects | .flaky_rerun][0
 FLAKY_CFG=$(echo "$CONFIG_JSON" | jq -c '[.merge_gate | objects | .flaky_rerun | objects][0] // {}')
 FLAKY_MATCH=$(echo "$FLAKY_CFG" | jq -r '.match // "browser"')
 FLAKY_PARSE=$(echo "$FLAKY_CFG" | jq -r '.parse // ""')
+FLAKY_PARSE_COUNT=$(echo "$FLAKY_CFG" | jq -r '.parse_count // ""')
 # A custom parse with no rerun stays strict: the default line may suit only Pest.
 FLAKY_RERUN=$(echo "$FLAKY_CFG" | jq -r 'if (.parse // "") != "" and (.rerun // "") == "" then "" else .rerun // "{cmd} {file}" end')
 FLAKY_MAX=$(echo "$FLAKY_CFG" | jq -r '.max_files // 2')
 if [ "$FLAKY_ON" = true ]; then
   [[ "$FLAKY_MAX" =~ ^[1-9][0-9]*$ ]] || { echo "merge_gate.flaky_rerun.max_files must be a positive whole number, got: $FLAKY_MAX" >&2; exit 64; }
-  for re in "$FLAKY_MATCH" ${FLAKY_PARSE:+"$FLAKY_PARSE"}; do
+  for re in "$FLAKY_MATCH" ${FLAKY_PARSE:+"$FLAKY_PARSE"} ${FLAKY_PARSE_COUNT:+"$FLAKY_PARSE_COUNT"}; do
     jq -n --arg re "$re" '"" | test($re)' >/dev/null 2>&1 || { echo "merge_gate.flaky_rerun: not a valid regex: $re" >&2; exit 64; }
   done
   case "$FLAKY_RERUN" in ""|*"{files}"*|*"{file}"*) : ;; *) echo "merge_gate.flaky_rerun.rerun must contain {file} or {files}, got: $FLAKY_RERUN" >&2; exit 64 ;; esac
@@ -580,7 +581,9 @@ fi
 # merge_gate.flaky_rerun.match, default "browser", case-insensitive) reruns only
 # its failed test files, once per gate run, here inside the lock and the scratch
 # worktree. Every other command stays strict. No rerun, and exit 2 as before, when
-# the output names no test file, a named file is not tracked in the tree, more than
+# the output gives no failure count, any failure maps to no Browser test file (the
+# mapped count must equal the runner's own count; see flaky_scan), the output
+# names no test file, a named file is not tracked in the tree, more than
 # max_files (default 2) failed, or a failed file is in the PR's diff (no
 # page-to-test mapping is attempted). A pass prints one stdout line per file,
 # `flaky: <test> passed on rerun (first-run log: <path>)`, and appends one line per
@@ -589,10 +592,10 @@ fi
 #
 # Parse: unset = Pest, `FAILED  Tests\Browser\Foo\BarTest > ...` becomes
 # tests/Browser/Foo/BarTest.php; laravel/pao's JSON line (an agent run prints it
-# instead of the FAILED lines) is read too, from `failures[].file`.
-# Set = a regex whose first capture group is the
-# test file path as the runner takes it; a runner whose output does not match
-# names no file, so it stays strict. Rerun: the command line, `{cmd}` = the
+# instead of the FAILED lines) is read too, by `.test` class, `.trace`, then `.file`.
+# Set = a regex whose first capture group is the test file path as the runner
+# takes it, and parse_count = a regex whose first capture group is the runner's
+# failure count; with no parse_count there is no count, so it stays strict. Rerun: the command line, `{cmd}` = the
 # failed command. `{file}` = one failed file: the line runs once per file, and
 # every run must pass. `{files}` = all the failed files, space-separated, in one
 # run. Default "{cmd} {file}" with the Pest parse only: a custom parse with no
@@ -600,19 +603,50 @@ fi
 # run because Pest's --parallel runner (paratest) takes a single path: keystone-api
 # 2026-12-07, "{cmd} {files}" with two failed files died "Too many arguments"
 # before any test ran, and the Flaky pass never came.
-FLAKY_USED=0
+FLAKY_USED=0 FLAKY_FOR=
 FLAKY_LINES=(); FLAKY_RECORDS=()
-flaky_files() {  # $1 = log; prints one parsed test file per line, deduped; 1 = unreadable
-  local strip='gsub("\u001b\\[[0-9;]*[A-Za-z]"; "")' out
+# flaky_scan accounts for every failure, not just the ones whose file is easy to
+# read (wusm-elentra-1x-api PR #1599, 2026-12-10: pao's `.file` for a Pest Browser
+# assertion is the vendor exception class, so 4 of 5 failures were dropped, the
+# one file left was rerun, passed, and the PR merged with 4 files never rerun).
+# It prints {count, files, unmapped}: count = the runner's own failure count (null
+# when the output gives none), files = one test file per mapped failure (not
+# deduped), unmapped = names of failures that map to no Browser test file.
+#   Pest text: count = the sum of `N failed` on `Tests:` summary lines; each
+#     line that starts with `FAILED  <class> > ...` maps by its class (a FAILED
+#     string inside a message is not a failure).
+#   pao JSON: count = .failed + .errors; each failures[] / error_details[] entry
+#     maps by its `.test` class (`P\Tests\Browser\Foo\BarTest::it ...`), then the
+#     first `.trace` frame that is a *Test.php under tests/Browser/, then
+#     `.file` the same way. Any unmapped failure stops the rerun, even when the
+#     counts match.
+#   Custom parse: files = the parse capture per matching line; count = the sum of
+#     the parse_count capture, null without parse_count (so no rerun).
+flaky_scan() {  # $1 = log; prints the JSON object; 1 = unreadable
+  local lines='[inputs | gsub("\u001b\\[[0-9;]*[A-Za-z]"; "")] as $l'
   if [ -n "$FLAKY_PARSE" ]; then
-    out=$(jq -Rr --arg re "$FLAKY_PARSE" "$strip"' | (match($re).captures[0].string // empty)' "$1" 2>/dev/null) || return 1
-  else
-    out=$(jq -Rr "$strip"' | ((match("FAILED\\s+(Tests\\\\Browser\\\\[A-Za-z0-9_\\\\]+)").captures[0].string // empty)
-                     | sub("^Tests"; "tests") | gsub("\\\\"; "/") + ".php"),
-                     ((fromjson? // empty) | (.failures[]?, .error_details[]?) | .file | strings | select(test("/tests/Browser/"))
-                     | sub("^.*/tests/Browser/"; "tests/Browser/"))' "$1" 2>/dev/null) || return 1
+    jq -Rn --arg re "$FLAKY_PARSE" --arg cre "$FLAKY_PARSE_COUNT" '
+      '"$lines"'
+      | {files: [$l[] | (match($re).captures[0].string // empty)],
+         count: (if $cre == "" then null
+                 else [$l[] | (match($cre).captures[0].string // empty) | tonumber] | if length == 0 then null else add end end),
+         unmapped: []}' "$1" 2>/dev/null
+    return
   fi
-  printf '%s\n' "$out" | sort -u
+  jq -Rn '
+    def cls: (capture("(?:^|\\\\)Tests\\\\Browser\\\\(?<c>[A-Za-z0-9_\\\\]+)").c | "tests/Browser/" + gsub("\\\\"; "/") + ".php") // empty;
+    def path: (capture("(?:^|/)tests/Browser/(?<p>[A-Za-z0-9_./-]+?Test\\.php)").p | "tests/Browser/" + .) // empty;
+    def detail: [(.test | strings | cls), (.trace[]? | strings | path), (.file | strings | path)][0];
+    '"$lines"'
+    | [$l[] | capture("^\\s*FAILED\\s+(?<t>\\S+)").t | {name: ., file: ([cls][0])}] as $text
+    | [$l[] | capture("Tests:.*?\\b(?<n>[0-9]+) failed").n | tonumber] as $sums
+    | [$l[] | (fromjson? // empty) | objects | select(has("failures") or has("error_details") or has("failed") or has("errors"))] as $pao
+    | [$pao[] | (.failures // [])[], (.error_details // [])[] | {name: (.test // .file // "?"), file: detail}] as $det
+    | ($text + $det) as $all
+    | {count: (if ($sums | length) + ($pao | length) == 0 then null
+               else ($sums | add // 0) + ([$pao[] | (.failed // 0) + (.errors // 0)] | add // 0) end),
+       files: [$all[] | .file | strings],
+       unmapped: [$all[] | select(.file == null) | .name]}' "$1" 2>/dev/null
 }
 path_in() {  # $1 = file, stdin = paths; 0 = a path equals $1 or ends in /$1
   awk -v f="$1" 'NF && ($0 == f || substr($0, length($0) - length(f)) == "/" f) {hit=1} END {exit !hit}'
@@ -622,11 +656,30 @@ flaky_rerun() {  # $1 = failed command; 0 = every failed file passed on its reru
   local files=()
   [ "$FLAKY_ON" = true ] && [ "$FLAKY_USED" -eq 0 ] || return 1
   jq -en --arg c "$cmd" --arg re "$FLAKY_MATCH" '$c | test($re; "i")' >/dev/null || return 1
-  FLAKY_USED=1
+  FLAKY_USED=1 FLAKY_FOR="$cmd"
   [ -n "$FLAKY_RERUN" ] || { say "flaky rerun: merge_gate.flaky_rerun sets parse but no rerun; no rerun"; return 1; }
   # Every guard fails closed: this function runs with set -e off (it is called in a
   # `&&` list), so each step that can fail is checked by hand.
-  list=$(flaky_files "$SCRATCH/.verify.log") || { say "flaky rerun: the output could not be read; no rerun"; return 1; }
+  local scan count mapped
+  scan=$(flaky_scan "$SCRATCH/.verify.log") && [ -n "$scan" ] \
+    && count=$(echo "$scan" | jq -r '.count // "none"') && mapped=$(echo "$scan" | jq -r '.files | length') \
+    || { say "flaky rerun: the output could not be read; no rerun"; return 1; }
+  if ! [[ "$count" =~ ^[1-9][0-9]*$ ]]; then
+    say "flaky rerun: the output gives no failure count; no rerun"; return 1
+  fi
+  if [ "$mapped" -ne "$count" ] || [ "$(echo "$scan" | jq '.unmapped | length')" -gt 0 ]; then
+    if [ "$mapped" -lt "$count" ]; then
+      say "flaky rerun: $(( count - mapped )) of ${count} failures name no test file; no rerun"
+    elif [ "$mapped" -eq "$count" ]; then
+      say "flaky rerun: $(echo "$scan" | jq '.unmapped | length') failures name no test file; no rerun"
+    else
+      say "flaky rerun: ${mapped} failures read but the runner reports ${count}; no rerun"
+    fi
+    list=$(echo "$scan" | jq -r '.unmapped | join(", ")')
+    [ -z "$list" ] || say "flaky rerun: no test file for: ${list}"
+    return 1
+  fi
+  list=$(echo "$scan" | jq -r '.files[]' | sort -u)
   while IFS= read -r f; do [ -n "$f" ] && files+=("$f"); done <<<"$list"
   n=${#files[@]}
   if [ "$n" -eq 0 ]; then say "flaky rerun: no failed test file could be read from the output; no rerun"; return 1; fi
@@ -647,8 +700,14 @@ flaky_rerun() {  # $1 = failed command; 0 = every failed file passed on its reru
     fi
   done
   dir="$(dirname "$LOCK_DIR")"
-  first="${dir}/gate-${PR}-${HEAD_SHA:0:7}-first.log"
-  rerun_log="${dir}/gate-${PR}-${HEAD_SHA:0:7}-rerun.log"
+  # One UTC stamp per gate run names the pair, so a re-ask on the same head keeps
+  # the earlier run's logs (PR #1599 had two flaky: lines naming one path). Two
+  # runs in one second get a -2, -3 suffix. No %N: BSD date has none.
+  local stem k=1
+  stem="${dir}/gate-${PR}-${HEAD_SHA:0:7}-$(date -u +%Y%m%dT%H%M%SZ)"
+  first="${stem}-first.log"
+  while [ -e "$first" ]; do k=$((k + 1)); first="${stem}-${k}-first.log"; done
+  rerun_log="${first%-first.log}-rerun.log"
   cp "$SCRATCH/.verify.log" "$first" || { say "flaky rerun: could not keep the first-run log; no rerun"; return 1; }
   # {files}: one run with every file. Else {file}: one run per file. A "{file}"
   # gsub never touches "{files}", so the order only matters for templates with both.
@@ -690,7 +749,12 @@ for cmd in "${VERIFY[@]}"; do
     # needs it to tell a real failure from a load timeout. Pruned after 14 days.
     KEPT_LOG="$(dirname "$LOCK_DIR")/gate-${PR}-${HEAD_SHA:0:7}.log"
     cp "$SCRATCH/.verify.log" "$KEPT_LOG" 2>/dev/null && say "full verify log kept at ${KEPT_LOG}"
-    say "the branch is stale against ${BASE} — send it back to Build for a rebase pass"
+    if [ "$FLAKY_FOR" = "$cmd" ]; then
+      # A failed Browser run that no Flaky rerun cleared: a rebase fixes nothing.
+      say "${cmd} failed against ${BASE} and no Flaky rerun cleared it — send it back to Build"
+    else
+      say "the branch is stale against ${BASE} — send it back to Build for a rebase pass"
+    fi
     exit 2
   fi
 done
