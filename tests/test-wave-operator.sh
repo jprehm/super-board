@@ -32,12 +32,14 @@ async function run(extra) {
     if (!p) throw Error('no prompt for ' + label + ': ' + Object.keys(prompts))
     if (!p.includes('@octo-cat') || !p.includes('@<operator>')) throw Error(label + ' must name the operator: ' + p.slice(0, 200))
   }
+  const emu = await run({ operator: 'octo-cat_acme' })
+  if (!emu['build:#1'].includes('@octo-cat_acme')) throw Error('an Enterprise Managed User login must be accepted')
   const none = await run({})
   if (!none['build:#1'].includes('gh api user')) throw Error('without operator a lane must resolve the claim login itself')
   let refused = false
   try { await run({ operator: 'bad login; rm -rf' }) } catch (e) { refused = /operator/.test(e.message) }
   if (!refused) throw Error('a malformed operator login must be refused')
-  console.log('PASS: test-wave-operator.sh (3 scenarios)')
+  console.log('PASS: test-wave-operator.sh (4 scenarios)')
 })().catch(e => { console.error(e); process.exit(1) })
 JS
 
