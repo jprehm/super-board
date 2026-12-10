@@ -50,10 +50,10 @@ if (input.variant && input.variant !== 'full') {
 // Lane for a card entering at Ready: the planner's `lane`, else its labels.
 const labelsOf = (card) => (card.labels || []).map((l) => String(l).toLowerCase())
 const readyLane = (card) => card.lane || (labelsOf(card).includes('qa') ? 'qa' : 'build')
-// Fork F7: the person who claimed the run gets the @-mention. A GitHub login only:
-// it is pasted into every lane prompt.
+// Fork F7: the claimer gets the @-mention. A GitHub login only (pasted into every lane
+// prompt); `_` admits Enterprise Managed User logins, <handle>_<shortcode>, 39 chars total.
 const operator = input.operator ? String(input.operator).replace(/^@/, '') : ''
-if (operator && !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(operator)) {
+if (operator && !/^[A-Za-z0-9][A-Za-z0-9_-]{0,38}$/.test(operator)) {
   throw new Error(`super-board-wave: operator "${input.operator}" is not a GitHub login`)
 }
 const OPERATOR = operator
