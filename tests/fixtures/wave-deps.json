@@ -113,7 +113,8 @@
     "needsYou": true,
     "number": 20,
     "title": "needs you, done",
-    "needsYouDone": true
+    "needsYouDone": true,
+    "approvedHead": "cccccccccccccccccccccccccccccccccccccccc"
   },
   "21": {
     "state": "OPEN",

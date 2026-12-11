@@ -110,7 +110,7 @@
 # Stdout:
 #   { "cards": [ {"number":10,"status":"Review","title":"…","lane":"review","labels":[]} ],
 #     "sweep": [ {"number":37,"title":"…","clearedBy":[32]} ],
-#     "resume": [ {"number":51,"title":"…"} ],
+#     "resume": [ {"number":51,"title":"…","approvedHead":"<40-hex sha>"} ],
 #     "refreshApproval": [ {"number":52,"title":"…","why":"PR head changed after review"} ],
 #     "flag":  [ {"number":82,"title":"…","why":"…"} ],
 #     "stranded": [ {"number":44,"title":"…"} ],
@@ -384,7 +384,7 @@ echo "$ITEMS" | jq --argjson cols "$COLUMNS" --argjson cap "$MAX_WORKERS" --argj
       resume: [ $all[]
                 | select(.status == "Blocked")
                 | select(dep(.number) != null and (dep(.number).needsYouDone // false))
-                | { number, title } ],
+                | { number, title, approvedHead: dep(.number).approvedHead } ],
 
       # Changed code while Blocked needs a new review/request, never approval.
       refreshApproval: [ $all[]

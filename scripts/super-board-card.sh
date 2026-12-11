@@ -24,6 +24,11 @@
 #                             reads the card's open PRs (1 point) and exits 65 unless every
 #                             PR head commit has a Handoff check pass (ADR-0007). No open PR,
 #                             a card already in Review, or any other column: unchecked.
+#                             --approved-head <sha> marks an Approved resume (ADR-0007): a Blocked
+#                             card moving to Review whose every open PR head is <sha>, the head a
+#                             human approved, skips the pass check. Any other move ignores it. A
+#                             refused move with it holds the card (github-read --hold-card) so the
+#                             planner stops relisting it; --resume --card <N> clears the hold.
 #     handoff-check           run config handoff_commands from this worktree's root on a clean
 #                             HEAD and record a pass for that commit. Exit 1 on a failed
 #                             command, uncommitted changes, or a command that changed files;
@@ -225,10 +230,15 @@ handoff_read() {  # $1 = issue
 
 # 0 = may move, 65 = an open PR head has no pass. A card already in Review is
 # not handed off: a Reviewer bounce to QA, or the gate's exit 6 back to Review.
-handoff_gate() {  # $1 = issue
+handoff_gate() {  # $1 = issue, $2 = target Status, $3 = approved head ("" = none)
   local read pr sha missing=0
   read=$(handoff_read "$1") || return $?
   [ "$(echo "$read" | jq -r .status)" != Review ] || return 0
+  # Approved resume: the pass is a local file, so a card built on another Host has none here.
+  if [ -n "${3:-}" ] && [ "$2" = Review ] && [ "$(echo "$read" | jq -r .status)" = Blocked ] \
+     && echo "$read" | jq -e --arg h "$3" '.prs | all(.headRefOid == $h)' >/dev/null; then
+    return 0
+  fi
   while read -r pr sha; do
     [ -n "$pr" ] || continue
     if [ "$(cat "$(handoff_pass "$sha")" 2>/dev/null)" != "$HANDOFF_JSON" ]; then
@@ -262,10 +272,10 @@ handoff_check() {
   echo "handoff check passed on $sha"
 }
 
-move() {  # $1 = issue, $2 = Status name
-  local issue="$1" name="$2" opt attempt
+move() {  # $1 = issue, $2 = Status name, $3 = approved head (optional)
+  local issue="$1" name="$2" approved="${3:-}" opt attempt
   case "$name" in
-    QA|Review) [ "$HANDOFF_JSON" = "[]" ] || handoff_gate "$issue" || return $? ;;
+    QA|Review) [ "$HANDOFF_JSON" = "[]" ] || handoff_gate "$issue" "$name" "$approved" || return $? ;;
   esac
   for attempt in 1 2; do
     load_ids || return $?
@@ -350,7 +360,22 @@ case "$VERB" in
   slice)   [ $# -eq 3 ] || { echo "usage: slice <card> <title> <body-file> (always Backlog)" >&2; exit 64; }
            [ -r "$3" ] || { echo "body file not found: $3" >&2; exit 64; }
            slice "$1" "$2" "$3" ;;
-  move)    [ $# -eq 2 ] || { echo "usage: move <issue> <Status>" >&2; exit 64; }; move "$1" "$2" ;;
+  move)    approved=""
+           if [ $# -eq 4 ] && [ "$3" = --approved-head ]; then
+             approved="$4"
+             printf '%s' "$approved" | grep -Eq '^[0-9a-f]{40}$' || { echo "--approved-head needs a full 40-hex commit sha" >&2; exit 64; }
+             set -- "$1" "$2"
+           fi
+           [ $# -eq 2 ] || { echo "usage: move <issue> <Status> [--approved-head <sha>]" >&2; exit 64; }
+           rc=0; move "$1" "$2" "$approved" || rc=$?
+           # A refused approved resume holds the card (a 🙋 card marker) so the planner stops
+           # relisting it under `resume` every wave; `super-board-github-read.py --resume --card <N>` clears it.
+           # Exit 77/79 already carry their own halt.
+           if [ "$rc" != 0 ] && [ -n "$approved" ] && [ "$rc" != 77 ] && [ "$rc" != 79 ] && [ -f "$HERE/super-board-github-read.py" ]; then
+             python3 "$HERE/super-board-github-read.py" --hold-card "$1" \
+               --reason "approved resume of #$1 to $2 refused (exit $rc) on approved head $approved; fix the cause, then move it by hand" || true
+           fi
+           exit "$rc" ;;
   status)  [ $# -eq 1 ] || { echo "usage: status <issue>" >&2; exit 64; }; read_card "$1"; echo "$STATUS_NAME" ;;
   item-id) [ $# -eq 1 ] || { echo "usage: item-id <issue>" >&2; exit 64; }; item_id "$1"; echo "$ITEM_ID" ;;
   ids)     load_ids; jq -n --arg p "$PROJECT_ID" --arg f "$FIELD_ID" --argjson o "$OPTIONS_JSON" '{projectId:$p, fieldId:$f, options:$o}' ;;

@@ -288,6 +288,8 @@ def main():
                     continue
                 result = github.check(request["pr"], head=request["head"], issue=entry["number"])
                 entry["needsYouDone"] = result["approved"]
+                if result["approved"]:
+                    entry["approvedHead"] = request["head"]
                 entry["approvalRefresh"] = result.get("headChanged", False)
                 entry["approvalWhy"] = result["why"]
             except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):

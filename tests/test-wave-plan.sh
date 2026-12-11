@@ -147,6 +147,9 @@ echo "$OUT" | jq -e '[.resume[].number] == [20]' >/dev/null \
   || fail "expected only #20 resumed, got: $(echo "$OUT" | jq -c .resume)"
 echo "$OUT" | jq -e '[.sweep[].number, .cards[].number] | (index(20) == null and index(21) == null)' >/dev/null \
   || fail "🙋 cards must not be swept to Ready or dispatched"
+# 18b — a resumed card carries the head the human approved, for move --approved-head.
+echo "$OUT" | jq -e '.resume[0].approvedHead == "'"$(jq -r '.["20"].approvedHead' "$DEPS")"'" and (.resume[0].approvedHead | test("^[0-9a-f]{40}$"))' >/dev/null \
+  || fail "resume entry must carry approvedHead, got: $(echo "$OUT" | jq -c .resume)"
 
 # 19 — a moved head while Blocked goes to request refresh, never approved resume.
 OUT19=$("$PLAN" --config <(echo "$NOCAP") --items "$ITEMS" --deps <(jq '.["21"].approvalRefresh=true | .["21"].approvalWhy="PR head changed"' "$DEPS"))
