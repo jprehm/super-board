@@ -36,4 +36,35 @@ E=$(mktemp -d); OUT=$(cd "$E" && "$EC" A || true); rm -rf "$E"
 RC=0; "$EC" >/dev/null 2>&1 || RC=$?; [ "$RC" -eq 64 ] || fail "no keys should exit 64, got $RC"
 RC=0; (cd "$T" && "$EC" 'A.*' >/dev/null 2>&1) || RC=$?; [ "$RC" -eq 64 ] || fail "a bad key name should exit 64, got $RC"
 
-echo "PASS: test-env-check.sh (5 scenarios)"
+# 6 — a key set in the process environment counts, with no dotenv at all
+#     (a card worktree has none; the app reads the shell env through env()).
+E=$(mktemp -d)
+RC=0; OUT=$(cd "$E" && SBENV_SHELL="$SECRET" SBENV_BLANK= "$EC" SBENV_SHELL SBENV_BLANK 2>&1) || RC=$?
+echo "$OUT" | grep -qx "SBENV_SHELL present" || fail "a shell-env key should read present: $OUT"
+echo "$OUT" | grep -qx "SBENV_BLANK empty"   || fail "an empty shell-env key should read empty: $OUT"
+echo "$OUT" | grep -q "abc123" && fail "a shell-env value leaked: $OUT"
+[ "$RC" -eq 1 ] || fail "an empty key should still exit 1, got $RC"
+(cd "$E" && SBENV_SHELL=1 "$EC" SBENV_SHELL >/dev/null) || fail "a shell-env key alone should exit 0"
+rm -rf "$E"
+
+# 7 — in a linked worktree with no dotenv, the main checkout's dotenv counts.
+#     Outside any repo, or in the main checkout itself, nothing extra is read.
+G=$(mktemp -d)
+git -C "$G" init -q main
+git -C "$G/main" -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
+printf 'MAINONLY=%s\nMAINBLANK=\n' "$SECRET" > "$G/main/$D"
+git -C "$G/main" worktree add -q "$G/wt" 2>/dev/null
+RC=0; OUT=$(cd "$G/wt" && "$EC" MAINONLY MAINBLANK SBENV_NOWHERE 2>&1) || RC=$?
+echo "$OUT" | grep -qx "MAINONLY present"    || fail "a worktree should see the main checkout's dotenv: $OUT"
+echo "$OUT" | grep -qx "MAINBLANK empty"     || fail "an empty main-checkout key should read empty: $OUT"
+echo "$OUT" | grep -qx "SBENV_NOWHERE missing" || fail "a key in neither place should read missing: $OUT"
+echo "$OUT" | grep -q "abc123" && fail "a main-checkout value leaked: $OUT"
+[ "$RC" -eq 1 ] || fail "a missing key should exit 1, got $RC"
+(cd "$G/wt/" && "$EC" MAINONLY >/dev/null) || fail "a main-checkout key alone should exit 0"
+# A worktree's own dotenv still wins as the file read for that worktree.
+printf 'WTONLY=1\n' > "$G/wt/$D"
+(cd "$G/wt" && "$EC" WTONLY MAINONLY | tr '\n' ' ' | grep -qx "WTONLY present MAINONLY present ") \
+  || fail "a worktree's own dotenv and the main checkout's should both count"
+rm -rf "$G"
+
+echo "PASS: test-env-check.sh (7 scenarios)"

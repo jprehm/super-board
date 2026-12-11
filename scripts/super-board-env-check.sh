@@ -12,8 +12,15 @@
 # Usage:
 #   super-board-env-check.sh [--file <dotenv>] KEY [KEY ...]
 #
-# --file defaults to the first that exists of .env.local, .env (in the CWD).
+# A key counts as its best state across: the process environment (a key the
+# shell profile exports), the dotenv file, and — in a linked git worktree such
+# as a board card's — the main checkout's dotenv.
+# --file defaults to the first that exists of .env.local, .env (in the CWD);
+# giving --file also turns off the main-checkout lookup.
 # Accepts `KEY=…` and `export KEY=…`; a commented line does not count.
+#
+# This says whether a key is set, not whether a test can run. QA proves setup
+# by running the test: a Setup block needs the test itself to skip or fail.
 #
 # Stdout, one line per key:   KEY present | KEY empty | KEY missing
 # Exit: 0 every key present · 1 at least one empty or missing · 64 usage
@@ -24,16 +31,41 @@ KEYS=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --file) FILE="${2:-}"; shift 2 ;;
-    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
     -*) echo "unknown option: $1" >&2; exit 64 ;;
     *) KEYS+=("$1"); shift ;;
   esac
 done
 [ "${#KEYS[@]}" -gt 0 ] || { echo "usage: $0 [--file <dotenv>] KEY [KEY ...]" >&2; exit 64; }
 
+# first_dotenv DIR — the first that exists of DIR/.env.local, DIR/.env.
+first_dotenv() { for f in "$1/.env.local" "$1/.env"; do [ -f "$f" ] && { echo "$f"; return; }; done; return 0; }
+
+# MAIN_FILE: in a linked git worktree (a board card's), the main checkout's
+# dotenv. The worktree has none of its own but runs the same app. Read only
+# when --file is not given.
+MAIN_FILE=""
 if [ -z "$FILE" ]; then
-  for f in .env.local .env; do [ -f "$f" ] && { FILE="$f"; break; }; done
+  FILE=$(first_dotenv .)
+  git_dir=$(git rev-parse --path-format=absolute --git-dir 2>/dev/null || true)
+  common_dir=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+  if [ -n "$git_dir" ] && [ "$git_dir" != "$common_dir" ] && [ "$(basename "$common_dir")" = .git ]; then
+    MAIN_FILE=$(first_dotenv "$(dirname "$common_dir")")
+  fi
 fi
+
+# rank: missing < empty < present. A key counts as its best state across sources.
+rank() { case "$1" in present) echo 2 ;; empty) echo 1 ;; *) echo 0 ;; esac; }
+
+file_state() { # $1 key, $2 file — awk prints a single word and nothing from the value.
+  awk -v k="$1" '
+    { sub(/^[ \t]+/, ""); sub(/^export[ \t]+/, "") }
+    index($0, k "=") == 1 {
+      v = substr($0, length(k) + 2); gsub(/^["'\'' \t]+|["'\'' \t\r]+$/, "", v)
+      s = (v == "") ? "empty" : "present"
+    }
+    END { print (s == "" ? "missing" : s) }' "$2"
+}
 
 rc=0
 for k in "${KEYS[@]}"; do
@@ -41,16 +73,17 @@ for k in "${KEYS[@]}"; do
     *[!A-Za-z0-9_]*|"") echo "invalid key name: $k" >&2; exit 64 ;;
   esac
   state=missing
-  if [ -n "$FILE" ] && [ -f "$FILE" ]; then
-    # awk prints a single word and nothing from the value itself.
-    state=$(awk -v k="$k" '
-      { sub(/^[ \t]+/, ""); sub(/^export[ \t]+/, "") }
-      index($0, k "=") == 1 {
-        v = substr($0, length(k) + 2); gsub(/^["'\'' \t]+|["'\'' \t\r]+$/, "", v)
-        s = (v == "") ? "empty" : "present"
-      }
-      END { print (s == "" ? "missing" : s) }' "$FILE")
+  # The process environment: printenv sees exported vars only, never this
+  # script's own. The value stays in a local and is never printed.
+  if v=$(printenv "$k"); then
+    if [ -n "$v" ]; then state=present; else state=empty; fi
   fi
+  unset v
+  for src in "$FILE" "$MAIN_FILE"; do
+    [ -n "$src" ] && [ -f "$src" ] || continue
+    s=$(file_state "$k" "$src")
+    if [ "$(rank "$s")" -gt "$(rank "$state")" ]; then state=$s; fi
+  done
   echo "$k $state"
   [ "$state" = present ] || rc=1
 done

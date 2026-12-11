@@ -23,7 +23,7 @@ Board: Backlog · Ready · Building · QA · Review · Blocked · Done. Labels r
 | Merge | auto for normal changes · money, auth, destructive schema (DROP/TRUNCATE/RENAME) → human · PR over the Size cap (`merge_policy.auto_max_lines`) → human |
 | Migrations | additive → robot migrates allowed DBs only · live DB ALWAYS → 🙋 needs you |
 | Blocked card | block-template comment · last line `blocked-by:` · 🙋 = needs you |
-| Secrets | NEVER read `.env`; key names via `.claude/bin/super-board-env-check.sh` |
+| Secrets | NEVER read `.env`; key names via `.claude/bin/super-board-env-check.sh` · NEVER block on a missing key until the test itself skips |
 
 ## Writing (super-board)
 
