@@ -243,4 +243,51 @@ hcard handoff-check < "$TMP/stdin" >/dev/null 2>&1 || fail "handoff-check with a
 [ -f "$WT/ran-after-cat" ] && [ ! -s "$WT/seen-stdin" ] || fail "a command read stdin or swallowed the rest"
 ok "commands run with no stdin"
 
+# 21 — Approved resume: a Blocked card a human approved on the PR head moves to
+# Review with --approved-head <that head>, with no local pass (another Host built it).
+blocked_pr() {  # $1 = head sha of issue 232's open PR; the card sits in Blocked on this board
+  jq -n --arg h "$1" '{data:{repository:{issueOrPullRequest:{
+      projectItems:{nodes:[{project:{number:15,owner:{login:"acme"}},fieldValueByName:{name:"Blocked"}}]},
+      closedByPullRequestsReferences:{nodes:[]}},
+    pullRequests:{nodes:[{number:40,headRefName:"issue-232-fix-lint",headRefOid:$h}]}}}}' > "$TMP/prs.json"
+}
+G -C "$WT" commit --allow-empty -qm six; HEAD6=$(git -C "$WT" rev-parse HEAD)
+hcfg '["true"]'; blocked_pr "$HEAD6"; reset_log
+OUT=$(hcard move 232 Review --approved-head "$HEAD6") || fail "approved resume should move: $OUT"
+[ "$OUT" = "moved #232 → Review" ] && [ "$(calls mutation)" = 1 ] || fail "approved resume: $OUT $(cat "$FAKE_LOG")"
+ok "approved resume on the approved head → Review without a pass"
+
+# 22 — a head that is not the approved one is still refused (65), nothing moves.
+reset_log; RC=0; ERR=$(hcard move 232 Review --approved-head "$HEAD1" 2>&1 >/dev/null) || RC=$?
+[ "$RC" = 65 ] && [ "$(calls mutation)" = 0 ] && echo "$ERR" | grep -q "$HEAD6" || fail "other head must be refused (rc=$RC): $ERR"
+ok "approved head ≠ PR head → refused (65)"
+
+# 22b — a refused approved resume holds the card (🙋 card marker, reason kept), so the
+# planner stops relisting it. A refusal without --approved-head holds nothing.
+export SB_GITHUB_HALT_FILE="$TMP/halt/github-halt.json"; mkdir -p "$TMP/halt"
+rm -f "$TMP/halt"/github-halt-card-*.json
+reset_log; hcard move 232 Review >/dev/null 2>&1 || true
+[ ! -e "$TMP/halt/github-halt-card-232.json" ] || fail "a plain refused move must not hold the card"
+hcard move 232 Review --approved-head "$HEAD1" >/dev/null 2>&1 || true
+jq -e '.reason | test("approved resume") and test("failed") and test("'"$HEAD1"'")' "$TMP/halt/github-halt-card-232.json" >/dev/null \
+  || fail "refused approved resume should hold card 232 with a reason: $(cat "$TMP/halt/github-halt-card-232.json" 2>&1)"
+rm -f "$TMP/halt"/github-halt-card-*.json
+hcard move 232 Review --approved-head "$HEAD6" >/dev/null || fail "approved resume still moves"
+[ ! -e "$TMP/halt/github-halt-card-232.json" ] || fail "an accepted resume must not hold the card"
+ok "refused approved resume → card held with a reason; plain refusal or success holds nothing"
+
+# 23 — --approved-head only counts for Blocked → Review. Another column, or a card
+# that is not Blocked, takes the normal check.
+reset_log; RC=0; hcard move 232 QA --approved-head "$HEAD6" >/dev/null 2>&1 || RC=$?
+[ "$RC" = 65 ] || fail "approved head must not open a move to QA (rc=$RC)"
+jq '.data.repository.issueOrPullRequest.projectItems.nodes[0].fieldValueByName.name = "Building"' "$TMP/prs.json" > "$TMP/p2" && mv "$TMP/p2" "$TMP/prs.json"
+RC=0; hcard move 232 Review --approved-head "$HEAD6" >/dev/null 2>&1 || RC=$?
+[ "$RC" = 65 ] || fail "approved head must not open a move from Building (rc=$RC)"
+ok "approved head only counts for Blocked → Review"
+
+# 24 — a malformed head is a usage error, not a quiet pass.
+RC=0; hcard move 232 Review --approved-head "not-a-sha" >/dev/null 2>&1 || RC=$?
+[ "$RC" = 64 ] || fail "bad --approved-head should be a usage error (rc=$RC)"
+ok "bad --approved-head → usage error (64)"
+
 echo "PASS: $pass card-helper checks"

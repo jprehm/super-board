@@ -165,6 +165,36 @@ class ResumeCard(unittest.TestCase):
         self.assertTrue(self.board.card_marker(808).exists())
 
 
+class HoldCard(unittest.TestCase):
+    """An approved resume the gate refused: the helper writes a card marker the planner flags."""
+
+    def setUp(self):
+        self.board = Board()
+        self.addCleanup(self.board.tmp.cleanup)
+
+    def test_hold_card_writes_a_marker_with_the_reason(self):
+        result = self.board.run('--hold-card', '1707', '--reason', 'approved resume refused: no pass')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        record = json.loads(self.board.card_marker(1707).read_text())
+        self.assertEqual(record['reason'], 'approved resume refused: no pass')
+        self.assertEqual(self.board.run('--check', '--card', '1707').returncode, 77)
+        self.assertEqual(self.board.run('--check').returncode, 0, 'only that card stops, not the board')
+
+    def test_hold_card_keeps_the_first_reason(self):
+        self.board.run('--hold-card', '1707', '--reason', 'first')
+        self.board.run('--hold-card', '1707', '--reason', 'second')
+        self.assertEqual(json.loads(self.board.card_marker(1707).read_text())['reason'], 'first')
+
+    def test_resume_card_clears_a_held_card(self):
+        self.board.run('--hold-card', '1707', '--reason', 'approved resume refused')
+        self.assertEqual(self.board.run('--resume', '--card', '1707').returncode, 0)
+        self.assertFalse(self.board.card_marker(1707).exists())
+        self.assertEqual(self.board.run('--check', '--card', '1707').returncode, 0)
+
+    def test_hold_card_needs_a_reason(self):
+        self.assertNotEqual(self.board.run('--hold-card', '1707').returncode, 0)
+
+
 def item(number, status):
     return {'id': f'I{number}', 'status': status, 'labels': [],
             'content': {'type': 'Issue', 'number': number, 'title': f'card {number}', 'assignees': []}}

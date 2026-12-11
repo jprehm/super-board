@@ -620,6 +620,19 @@ def read(args, kind='json', meta=None, recovering=False, card=None):
     halt(f'{last}; stopped after 3 failed attempts', 3, operation, card, board)
 
 
+def hold_card(card, reason):
+    """Mark one card as held by a human-only step. The first reason stays; `--resume --card`
+    rechecks the quota (the operation saved here) and archives the marker."""
+    path = card_halt_path(card)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with path.open('x') as stream:
+            json.dump({'reason': reason, 'attempts': 0, 'at': int(time.time()), 'card': card,
+                       'operation': {'args': ['api', 'rate_limit'], 'kind': 'quota'}}, stream)
+    except FileExistsError:
+        pass
+
+
 def resume(path, command, kind, meta_file, card=None):
     """Recheck the saved failed read (or its correction), then archive the marker.
 
@@ -654,12 +667,19 @@ def main():
     parser.add_argument('--resume', action='store_true')
     parser.add_argument('--card', type=int, help='issue this lane works; a lane-only read failure halts just this card')
     parser.add_argument('--card-halts', action='store_true', help='print live card markers as JSON')
+    parser.add_argument('--hold-card', type=int, help='stop this card with --reason, as a card marker; --resume --card clears it')
+    parser.add_argument('--reason', help='why --hold-card holds the card')
     parser.add_argument('--prompt', action='store_true', help='print the card-scope rule lane prompts carry for --card <N>')
     parser.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ['--'] else args.command
     if args.card is not None and args.card < 1:
         parser.error('--card needs a positive issue number')
+    if args.hold_card is not None:
+        if args.hold_card < 1 or not args.reason:
+            parser.error('--hold-card needs a positive issue number and --reason')
+        hold_card(args.hold_card, args.reason)
+        return 0
     if args.prompt:
         if args.card is None:
             parser.error('--prompt needs --card <N>')

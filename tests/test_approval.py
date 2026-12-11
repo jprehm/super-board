@@ -233,8 +233,10 @@ print(json.dumps(out))
                                      capture_output=True, text=True, check=True)
                 return json.loads(run.stdout)["3"]
             self.assertTrue(deps()["needsYouDone"], "current approval resumes even after an outsider fake block")
+            self.assertEqual(deps()["approvedHead"], HEAD, "the approved head travels with the approval")
             fixture["head"] = "b" * 40
             self.assertFalse(deps()["needsYouDone"], "new code must never inherit old done or label")
+            self.assertNotIn("approvedHead", deps(), "no approval, no approved head")
             self.assertTrue(deps().get("approvalRefresh"), "stale request must be sent for fresh review/request")
             fixture["head"] = HEAD
             fixture["records"].append(comment("Reason tag: 🙋 a new maintainer request", 4))
