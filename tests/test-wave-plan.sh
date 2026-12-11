@@ -156,4 +156,13 @@ OUT19=$("$PLAN" --config <(echo "$NOCAP") --items "$ITEMS" --deps <(jq '.["21"].
 echo "$OUT19" | jq -e '[.refreshApproval[].number] == [21]' >/dev/null || fail "stale approval must get a fresh request"
 echo "$OUT19" | jq -e '[.resume[].number, .cards[].number, .sweep[].number] | index(21) == null' >/dev/null || fail "refresh is not permission to merge or build"
 
-echo "PASS: test-wave-plan.sh (19 scenarios)"
+# 20 — a held resume (a refused approved-resume move, github-read --hold-card) leaves `resume`
+#      and is flagged 🙋 with its reason, so it is not relisted every wave; --resume --card clears it.
+HOLD=$(mktemp -d); export SB_GITHUB_HALT_FILE="$HOLD/github-halt.json"
+python3 ../scripts/super-board-github-read.py --hold-card 20 --reason "approved resume of #20 to Review failed (exit 65)" || fail "hold-card"
+OUT20=$("$PLAN" --config <(echo "$NOCAP") --items "$ITEMS" --deps "$DEPS")
+echo "$OUT20" | jq -e '(.resume | map(.number) | index(20)) == null' >/dev/null || fail "a held card must leave resume: $(echo "$OUT20" | jq -c .resume)"
+echo "$OUT20" | jq -e '.flag[] | select(.number == 20 and .cardHalt == true) | .why | test("approved resume")' >/dev/null || fail "held card must be flagged with its reason"
+unset SB_GITHUB_HALT_FILE; rm -rf "$HOLD"
+
+echo "PASS: test-wave-plan.sh (20 scenarios)"

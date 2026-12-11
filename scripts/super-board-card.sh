@@ -19,7 +19,8 @@
 #
 # Usage:
 #   super-board-card.sh [--config <cfg.json>] [--owner O --number N] [--repo owner/name] <verb>
-#     move <issue> <Status>   set the card's Status column (Ready, QA, Review, Blocked, Done, …).
+#     move <issue> <Status> [--approved-head <sha>]
+#                             set the card's Status column (Ready, QA, Review, Blocked, Done, …).
 #                             With config handoff_commands set, a move to QA or Review first
 #                             reads the card's open PRs (1 point) and exits 65 unless every
 #                             PR head commit has a Handoff check pass (ADR-0007). No open PR,
@@ -62,6 +63,8 @@
 #       79 reads halted (super-board-github-read.py) · 77 slice: this card's reads halted ·
 #       3 issue not on this board / Status option missing ·
 #       65 move: a PR head has no Handoff check pass (fix, commit, push, handoff-check, move again).
+#       64 also: --approved-head is not a full 40-hex sha. 77/79 pass through from the halt check;
+#       a refused move with --approved-head (any code but 77/79) also holds the card.
 set -euo pipefail
 # Fixed read commands: a malformed payload is GitHub's, so it halts (#32).
 export SB_GITHUB_READ_STRICT=1
@@ -373,7 +376,7 @@ case "$VERB" in
            # Exit 77/79 already carry their own halt.
            if [ "$rc" != 0 ] && [ -n "$approved" ] && [ "$rc" != 77 ] && [ "$rc" != 79 ] && [ -f "$HERE/super-board-github-read.py" ]; then
              python3 "$HERE/super-board-github-read.py" --hold-card "$1" \
-               --reason "approved resume of #$1 to $2 refused (exit $rc) on approved head $approved; fix the cause, then move it by hand" || true
+               --reason "approved resume of #$1 to $2 failed (exit $rc) on approved head $approved; fix the cause, then move it by hand" || true
            fi
            exit "$rc" ;;
   status)  [ $# -eq 1 ] || { echo "usage: status <issue>" >&2; exit 64; }; read_card "$1"; echo "$STATUS_NAME" ;;

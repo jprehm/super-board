@@ -260,7 +260,7 @@ Repeat until a done condition or halt gate fires:
    request) to `Review` with `super-board-card.sh move <N> Review --approved-head <approvedHead>`
    (ADR-0007: an Approved resume skips the Handoff check on any Host; a different head is still
    refused, and a refused move holds the card with a 🙋 so it is not relisted; it clears with
-   `super-board-github-read.py --resume --card <N>`); `needs-you:done` is display-only. Move `refreshApproval`
+   `super-board-github-read.py --resume --card <N>`). A `resume` entry with no `approvedHead` is moved without the flag: it is checked like any card; `needs-you:done` is display-only. Move `refreshApproval`
    cards to `Review` solely to review the changed head and post a fresh human request;
    clear their stale `needs-you:done` display labels. They have no approval to merge.
    Comment on flagged cards asking for their

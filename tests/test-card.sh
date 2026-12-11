@@ -269,7 +269,7 @@ rm -f "$TMP/halt"/github-halt-card-*.json
 reset_log; hcard move 232 Review >/dev/null 2>&1 || true
 [ ! -e "$TMP/halt/github-halt-card-232.json" ] || fail "a plain refused move must not hold the card"
 hcard move 232 Review --approved-head "$HEAD1" >/dev/null 2>&1 || true
-jq -e '.reason | test("approved resume") and test("'"$HEAD1"'")' "$TMP/halt/github-halt-card-232.json" >/dev/null \
+jq -e '.reason | test("approved resume") and test("failed") and test("'"$HEAD1"'")' "$TMP/halt/github-halt-card-232.json" >/dev/null \
   || fail "refused approved resume should hold card 232 with a reason: $(cat "$TMP/halt/github-halt-card-232.json" 2>&1)"
 rm -f "$TMP/halt"/github-halt-card-*.json
 hcard move 232 Review --approved-head "$HEAD6" >/dev/null || fail "approved resume still moves"
