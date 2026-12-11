@@ -5,7 +5,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 EC="$PWD/../scripts/super-board-env-check.sh"
 fail() { echo "FAIL: $1" >&2; exit 1; }
-T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+E=""; G=""
+T=$(mktemp -d); trap 'rm -rf "$T" "$E" "$G"' EXIT
 SECRET="sk_$(printf 'live')_$(printf 'abc123')"
 D=.env
 printf 'A=%s\nexport B="%s"\nC=\n# DCOMMENT=%s\n  E = x\n' "$SECRET" "$SECRET" "$SECRET" > "$T/$D"
@@ -29,7 +30,7 @@ printf 'ONLYLOCAL=1\n' > "$T/${D}.local"
 (cd "$T" && "$EC" --file "$D" A | grep -qx "A present") || fail "--file should select the file"
 
 # 4 — no file at all: every key is missing, no crash.
-E=$(mktemp -d); OUT=$(cd "$E" && "$EC" A || true); rm -rf "$E"
+E=$(mktemp -d); OUT=$(cd "$E" && "$EC" A || true); rm -rf "$E"; E=""
 [ "$OUT" = "A missing" ] || fail "no dotenv should read missing, got: $OUT"
 
 # 5 — usage: no keys, or a key name that could smuggle a pattern.
@@ -45,10 +46,10 @@ echo "$OUT" | grep -qx "SBENV_BLANK empty"   || fail "an empty shell-env key sho
 echo "$OUT" | grep -q "abc123" && fail "a shell-env value leaked: $OUT"
 [ "$RC" -eq 1 ] || fail "an empty key should still exit 1, got $RC"
 (cd "$E" && SBENV_SHELL=1 "$EC" SBENV_SHELL >/dev/null) || fail "a shell-env key alone should exit 0"
-rm -rf "$E"
+rm -rf "$E"; E=""
 
 # 7 — in a linked worktree with no dotenv, the main checkout's dotenv counts.
-#     Outside any repo, or in the main checkout itself, nothing extra is read.
+#     Outside a worktree nothing extra is read (scenario 4 is outside any repo).
 G=$(mktemp -d)
 git -C "$G" init -q main
 git -C "$G/main" -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
@@ -61,10 +62,26 @@ echo "$OUT" | grep -qx "SBENV_NOWHERE missing" || fail "a key in neither place s
 echo "$OUT" | grep -q "abc123" && fail "a main-checkout value leaked: $OUT"
 [ "$RC" -eq 1 ] || fail "a missing key should exit 1, got $RC"
 (cd "$G/wt/" && "$EC" MAINONLY >/dev/null) || fail "a main-checkout key alone should exit 0"
-# A worktree's own dotenv still wins as the file read for that worktree.
-printf 'WTONLY=1\n' > "$G/wt/$D"
-(cd "$G/wt" && "$EC" WTONLY MAINONLY | tr '\n' ' ' | grep -qx "WTONLY present MAINONLY present ") \
-  || fail "a worktree's own dotenv and the main checkout's should both count"
-rm -rf "$G"
+RC=0; (cd "$G/wt" && "$EC" SBENV_NOWHERE >/dev/null) || RC=$?
+[ "$RC" -eq 1 ] || fail "a key in neither place, alone, should exit 1, got $RC"
+# --file turns the main-checkout lookup off.
+printf 'OTHER=1\n' > "$G/other"
+OUT=$(cd "$G/wt" && "$EC" --file "$G/other" MAINONLY || true)
+[ "$OUT" = "MAINONLY missing" ] || fail "--file should skip the main checkout: $OUT"
+# The main checkout itself reads only its own dotenv (no double count, no crash).
+(cd "$G/main" && "$EC" MAINONLY | grep -qx "MAINONLY present") || fail "the main checkout should read its own dotenv"
 
-echo "PASS: test-env-check.sh (7 scenarios)"
+# 8 — precedence, the order the app sees: a key set in the shell (even empty)
+#     beats any dotenv, as immutable dotenv loaders never overwrite it; a
+#     worktree's own dotenv beats the main checkout's.
+printf 'WTONLY=1\nMAINONLY=\n' > "$G/wt/$D"
+OUT=$(cd "$G/wt" && "$EC" WTONLY MAINONLY MAINBLANK 2>&1 || true)
+echo "$OUT" | grep -qx "WTONLY present"  || fail "a worktree's own key should read present: $OUT"
+echo "$OUT" | grep -qx "MAINONLY empty"  || fail "a worktree's own empty key should beat main's value: $OUT"
+echo "$OUT" | grep -qx "MAINBLANK empty" || fail "a key only in main should still fall through: $OUT"
+OUT=$(cd "$G/wt" && WTONLY= "$EC" WTONLY || true)
+[ "$OUT" = "WTONLY empty" ] || fail "an empty shell key should beat a dotenv value: $OUT"
+OUT=$(cd "$G/wt" && MAINONLY="$SECRET" "$EC" MAINONLY 2>&1 || true)
+[ "$OUT" = "MAINONLY present" ] || fail "a shell key should beat an empty dotenv key: $OUT"
+
+echo "PASS: test-env-check.sh (8 scenarios)"

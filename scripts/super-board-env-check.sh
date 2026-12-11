@@ -12,11 +12,13 @@
 # Usage:
 #   super-board-env-check.sh [--file <dotenv>] KEY [KEY ...]
 #
-# A key counts as its best state across: the process environment (a key the
-# shell profile exports), the dotenv file, and — in a linked git worktree such
-# as a board card's — the main checkout's dotenv.
+# Sources, first match wins, in the order an app sees them: the process
+# environment (a key the shell profile exports, even empty, which immutable
+# dotenv loaders never overwrite), the dotenv file, then — in a linked git
+# worktree such as a board card's — the main checkout's dotenv.
 # --file defaults to the first that exists of .env.local, .env (in the CWD);
-# giving --file also turns off the main-checkout lookup.
+# giving --file also turns off the main-checkout lookup, which needs git 2.31+
+# (older git finds no main checkout, so it reads nothing extra).
 # Accepts `KEY=…` and `export KEY=…`; a commented line does not count.
 #
 # This says whether a key is set, not whether a test can run. QA proves setup
@@ -31,7 +33,7 @@ KEYS=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --file) FILE="${2:-}"; shift 2 ;;
-    -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
     -*) echo "unknown option: $1" >&2; exit 64 ;;
     *) KEYS+=("$1"); shift ;;
   esac
@@ -54,9 +56,6 @@ if [ -z "$FILE" ]; then
   fi
 fi
 
-# rank: missing < empty < present. A key counts as its best state across sources.
-rank() { case "$1" in present) echo 2 ;; empty) echo 1 ;; *) echo 0 ;; esac; }
-
 file_state() { # $1 key, $2 file — awk prints a single word and nothing from the value.
   awk -v k="$1" '
     { sub(/^[ \t]+/, ""); sub(/^export[ \t]+/, "") }
@@ -73,16 +72,17 @@ for k in "${KEYS[@]}"; do
     *[!A-Za-z0-9_]*|"") echo "invalid key name: $k" >&2; exit 64 ;;
   esac
   state=missing
-  # The process environment: printenv sees exported vars only, never this
-  # script's own. The value stays in a local and is never printed.
-  if v=$(printenv "$k"); then
-    if [ -n "$v" ]; then state=present; else state=empty; fi
+  # 1. The process environment, read with printenv (exported vars only). The
+  #    value is held only long enough to test for empty and is never printed.
+  if value=$(printenv "$k"); then
+    if [ -n "$value" ]; then state=present; else state=empty; fi
   fi
-  unset v
-  for src in "$FILE" "$MAIN_FILE"; do
-    [ -n "$src" ] && [ -f "$src" ] || continue
-    s=$(file_state "$k" "$src")
-    if [ "$(rank "$s")" -gt "$(rank "$state")" ]; then state=$s; fi
+  unset value
+  # 2. The dotenv file, then 3. the main checkout's: the first that names the key.
+  for dotenv in "$FILE" "$MAIN_FILE"; do
+    [ "$state" = missing ] || break
+    [ -n "$dotenv" ] && [ -f "$dotenv" ] || continue
+    state=$(file_state "$k" "$dotenv")
   done
   echo "$k $state"
   [ "$state" = present ] || rc=1
