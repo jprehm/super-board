@@ -491,8 +491,12 @@ acceptable; a fix can silently disable a feature to make a wrong spec pass.
      and in `iteration-N.md` Section 3. Apply the fix-flow rules
      ("Fix flow — PRs, never direct-to-main").
    - **Flaky:** mark `[?]` and append `→ FLAKY (iter:N)`.
-   - **Skipped (env block, missing seed, RBAC denied, etc):** mark `[!]`
-     with the one-line reason inline.
+   - **Skipped (Setup block, RBAC denied, etc):** mark `[!]`
+     with the one-line reason inline. A Setup block (a key, seed or service
+     the test needs isn't there) counts only after you ran that test and saw
+     it skip or fail for that reason; quote the skip line as evidence. A setup
+     check alone (`super-board-env-check.sh`, a config probe) never raises one:
+     the app may read the key from the shell env the check cannot see.
 
 5.5. **UX visual-review pass (MANDATORY for every green cell).** Functional
    greens can still ship terrible UX — overflowed grids, cluttered cards,

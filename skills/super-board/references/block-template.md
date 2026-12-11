@@ -92,7 +92,7 @@ closed as not planned (`gh issue close <N> --reason "not planned"`) and moves to
 | 🎨    | Pure design                 | no measurable AC; needs design pass first                                |
 | 👯    | Duplicate                   | pre-flight: a merged PR already delivers it, or an open PR / card is building it |
 | ⏳    | Sequenced                   | pre-flight: an open PR touches the same files — waits on the issue that PR closes |
-| 🙋    | Needs you (human-only step) | merge gate exit 7 (merge_policy: money/auth/schema/size — review and merge it, or comment `done` to approve) or exit 8: a migration for a DB the robot may not touch, an allowed migrate command failed, a `needs-you:` step in the PR body, `migrations.human_steps` |
+| 🙋    | Needs you (human-only step) | merge gate exit 7 (merge_policy: money/auth/schema/size — review and merge it, or comment `done` to approve) or exit 8: a migration for a DB the robot may not touch, an allowed migrate command failed, a `needs-you:` step in the PR body, `migrations.human_steps`, or a Setup block: a test you ran skipped or failed for a missing key, seed or service (never a setup check alone) |
 
 ## 🙋 Needs you — a command only a human may run
 
