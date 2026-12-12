@@ -82,9 +82,9 @@ DIFF = ('diff --git a/calc.py b/calc.py\nnew file mode 100644\n--- /dev/null\n++
         '@@ -0,0 +1,2 @@\n+def add(a, b):\n+    return a - b\n')
 
 
-def finding(cls='Bug', severity='Blocker', prior_id='', line=2):
-    return {'prior_id': prior_id, 'class': cls, 'severity': severity, 'file': 'calc.py', 'line': line,
-            'claim': f'{cls} {severity} claim', 'evidence': 'calc.py:2 returns a - b'}
+def finding(cls='Bug', severity='Blocker', prior_id='', line=2, origin='introduced'):
+    return {'prior_id': prior_id, 'class': cls, 'severity': severity, 'origin': origin, 'file': 'calc.py',
+            'line': line, 'claim': f'{cls} {severity} claim', 'evidence': 'calc.py:2 returns a - b'}
 
 
 def payload(findings=(), rechecks=()):
@@ -225,6 +225,19 @@ class RunnerTest(RunnerBase):
         self.assertEqual(len(self.out['findings']), 3)
         self.assertFalse(any(f['blocking'] for f in self.out['findings']))
 
+    def test_a_pre_existing_blocker_never_blocks(self):
+        # ADR-0009: a bug that was there before the PR is reported, never held against it.
+        code = self.run_runner(agy_payload=payload([finding('Bug', 'Blocker', origin='pre-existing')]))
+        self.assertEqual(code, CLEAN, self.stderr)
+        self.assert_status('success', 'clean')
+        [item] = self.out['findings']
+        self.assertEqual(item['origin'], 'pre-existing')
+        self.assertFalse(item['blocking'])
+
+    def test_a_finding_without_an_origin_fails_open(self):
+        bare = {k: v for k, v in finding().items() if k != 'origin'}
+        self.assert_failed_open(self.run_runner(agy_payload=payload([bare])))
+
     def test_model_comes_from_config_model_and_thought_level(self):
         self.config['adversarial_reviewer'].update(thought_level='xhigh', timeout='7m')
         self.run_runner(agy_payload=payload())
@@ -336,6 +349,30 @@ class RunnerTest(RunnerBase):
         self.assertEqual([f['id'] for f in self.out['findings']], ['G3', 'G4'])
         self.assertEqual(self.out['rechecks'][0]['verdict'], 'not fixed')
 
+    def test_earlier_pre_existing_findings_are_not_sent_back_for_a_recheck(self):
+        # ADR-0009: the Reviewer filed it as a card; this PR will not fix it, so it must not return each round.
+        prior = [{'id': 'G1', 'class': 'Bug', 'severity': 'Blocker', 'origin': 'introduced', 'file': 'calc.py',
+                  'line': 2, 'claim': 'subtracts instead of adding', 'evidence': 'return a - b'},
+                 {'id': 'G2', 'class': 'Bug', 'severity': 'Blocker', 'origin': 'pre-existing', 'file': 'util.py',
+                  'line': 9, 'claim': 'old helper divides by zero', 'evidence': 'util.py:9 x / 0'}]
+        code = self.run_runner(prior=prior, agy_payload=payload([finding('Gap', 'Nit')]))
+        [call] = self.lines('agy-calls.jsonl')
+        prompt = json.loads(call['stdin'])['message']['content']
+        self.assertIn('subtracts instead of adding', prompt)
+        self.assertNotIn('old helper divides by zero', prompt)
+        self.assertEqual(code, CLEAN, self.stderr)
+        self.assertEqual([f['id'] for f in self.out['findings']], ['G3'])
+
+    def test_an_earlier_introduced_blocker_cannot_turn_pre_existing(self):
+        # Fails closed: a later round re-labelling its own blocker must not clear the block.
+        prior = [{'id': 'G1', 'class': 'Bug', 'severity': 'Blocker', 'origin': 'introduced', 'file': 'calc.py',
+                  'line': 2, 'claim': 'subtracts', 'evidence': 'a - b'}]
+        code = self.run_runner(prior=prior, agy_payload=payload(
+            [finding('Bug', 'Blocker', prior_id='G1', origin='pre-existing')],
+            [{'id': 'G1', 'verdict': 'not fixed', 'evidence': 'still a - b'}]))
+        self.assertEqual(code, BLOCKING, self.stderr)
+        self.assertEqual(self.out['findings'][0]['origin'], 'introduced')
+
     def test_a_not_fixed_earlier_blocker_still_blocks_when_not_re_reported(self):
         prior = {'findings': [{'id': 'G1', 'class': 'Bug', 'severity': 'Blocker', 'file': 'calc.py', 'line': 2,
                                'claim': 'subtracts', 'evidence': 'a - b'}]}
@@ -445,6 +482,19 @@ class RunnerTest(RunnerBase):
         # The child task text is the same prompt plus the schema, for a child with no schema parameter.
         self.assertTrue(out['task'].startswith(out['prompt']))
         self.assertIn(json.dumps(out['schema']), out['task'])
+
+    def test_the_request_hunts_introduced_bugs_and_marks_pre_existing_ones(self):
+        # ADR-0009: one prompt and schema serve Gemini, Codex and the T3 child.
+        self.config['adversarial_reviewer']['backend'] = 't3'
+        self.assertEqual(self.run_runner('--print-request'), CLEAN, self.stderr)
+        items = self.out['schema']['properties']['findings']['items']
+        self.assertIn('origin', items['required'])
+        self.assertEqual(items['properties']['origin']['enum'], ['introduced', 'pre-existing'])
+        prompt = self.out['prompt']
+        self.assertIn('bugs this diff introduces', prompt)
+        self.assertIn('"origin": "pre-existing"', prompt)
+        self.assertIn('never blocks', prompt)
+        self.assertNotIn('Scope is the diff, never the whole codebase', prompt)
 
     def test_print_request_matches_what_the_cli_sends_agy(self):
         self.assertEqual(self.run_runner('--print-request'), CLEAN, self.stderr)

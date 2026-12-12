@@ -28,7 +28,8 @@ CODEX_MARKS = ('[reviewer:codex]', 'super-review/adversarial-codex', '--reviewer
                'replace only that line and keep the other')
 CODEX_T3_MARKS = ('target provider codex', 'Codex review ran on codex-cli')
 ADVERSARIAL_MARKS = ('.claude/bin/super-board-adversarial-review.py', '[reviewer:gemini]', 'Claude dispute',
-                     'super-review/adversarial', 'disputed', 'Exit 23')
+                     'super-review/adversarial', 'disputed', 'Exit 23',
+                     '--kind review-finding')
 # What the T3 backend (#45) adds; none of it may appear under agy-cli.
 T3_MARKS = ('T3', 'delegate_task', 'antigravity', 'gemini-4-neon', '--print-request', '--from-result')
 
@@ -306,6 +307,16 @@ class RunnerPrintsTheAdversarialRule(unittest.TestCase):
             result = subprocess.run(['python3', str(ADVERSARIAL), '--prompt', '--config', str(path)],
                                     capture_output=True, text=True, env=clean_env())
         self.assertEqual(result.returncode, 64)
+
+
+class PreExistingFindingsInTheRule(unittest.TestCase):
+    """ADR-0009: the lane rule tells the Reviewer a Pre-existing finding never blocks and is filed."""
+
+    def test_the_rule_files_pre_existing_findings_to_backlog(self):
+        rule = adversarial_rule()
+        for part in ('pre-existing', 'never blocks', '--kind review-finding', 'bug:review-finding', 'Backlog'):
+            with self.subTest(part=part):
+                self.assertIn(part, rule)
 
 
 class AdversarialStepInEveryBackend(unittest.TestCase):

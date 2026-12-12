@@ -67,7 +67,10 @@ If the input is ambiguous, default to reviewing the current branch against its u
      small interface, or does it widen one? Apply the deletion test to anything the
      diff adds that looks shallow.
    - Scope is the diff, **never the whole codebase**. A hot spot three modules away
-     is not this PR's problem.
+     is not this PR's problem. Hunt first for bugs **this diff introduces**: regressions,
+     callers it breaks, edge cases and error paths the new code misses. A problem in code
+     the diff touches or calls that was there before the PR is a **Pre-existing finding**:
+     see "Pre-existing findings" below.
    - Check app-specific conventions from the nearest `CLAUDE.md` / `AGENTS.md`, especially:
      - `clock.now()` instead of `new Date()`;
      - services own business logic, repositories own data access;
@@ -106,6 +109,9 @@ If the input is ambiguous, default to reviewing the current branch against its u
      blocks a merge.** A green PR does not get held for architecture taste — file it
      and merge. See "Deepening opportunities" below.
    - **Human gate:** product/design/ops decision that cannot be safely guessed.
+
+   Origin: `introduced` (the diff caused it; the default when unsure) or `pre-existing`
+   (see "Pre-existing findings").
 
 4. **Route fixes**
    - If a blocker is an implementation task, hand it to **Super Build**.
@@ -158,6 +164,7 @@ Next: <builder | qa | @<operator> | none>
 | R4 | builder | reviewer | Over-engineering | `src/fmt.py:1` | <what it builds> → <smaller thing> · should fix, never blocks alone | open |
 | R5 | builder | gemini G1 | Bug | `src/cart.py:40` | <Gemini's claim> · blocker | open |
 | R6 | reviewer | gemini G2 | Gap | `src/cart.py:7` | <Gemini's claim> · should fix | disputed: <file:line proof> |
+| R7 | reviewer | codex X1 | Bug | `src/tax.py:18` | ⚠️ pre-existing · <claim> · blocker | filed #412 |
 
 <!-- super-review:adversarial {...} -->
 ```
@@ -171,6 +178,8 @@ Next: <builder | qa | @<operator> | none>
 - Mark `blocker` or `should fix` in the Finding cell. Over-engineering is always `should fix`.
 - Deepening opportunities filed with `super-review-file-refactor.sh` get a row with Status
   `filed #<issue>`.
+- A Pre-existing finding gets a row with `⚠️ pre-existing` in the Finding cell, Owner `reviewer`,
+  and Status `filed #<issue>` or `not filed: <reason>`. It never counts as open.
 - Human gates: the header says `🙋 human-gated` and `Next: @<operator>`; the decision goes in a row.
 
 For short summaries (wave reports), keep it phone-friendly:
@@ -344,6 +353,7 @@ See `.claude/skills/super-board/references/run.md` → Reviewer. Summary of the 
    yours, `ponytail:ponytail-review`'s and the truth-check sub-agents': Over-engineering is
    Should fix, never Blocker, and never on its own a reason to bounce or block. Then:
    - **Deepening opportunity** → `scripts/super-review-file-refactor.sh`, then keep going. It is not a finding for merge purposes and never bounces a card.
+   - **Pre-existing finding** (yours, Gemini's or Codex's) → confirm and file it ("Pre-existing findings"), then keep going. It is not a finding for merge purposes and never bounces a card.
    - **No findings (Over-engineering aside) + threads clean + truth ≥ threshold + tests green** → run the **merge protocol** (below). Never move a card to Done any other way.
    - **Over-engineering only** (from `ponytail:ponytail-review`, see super-review step 3) → list it in the report, open no thread, and carry on to the merge decision; it never bounces a card alone. When the card bounces for another finding anyway, open a `[builder]` thread for each Over-engineering finding too, so the rebuild trims it.
    - **Code-side new finding** → new `[builder]`-prefixed thread, move card Review → Ready (`loop:rebuild-N`).
@@ -510,7 +520,8 @@ it before any route, report or exit, including a step 3b bounce.
 `<owner> [reviewer:gemini] <label> <claim> — <evidence>` (e.g.
 `[builder] [reviewer:gemini] [blocker] add() subtracts — calc.py:2`), owner `[builder]` (code)
 or `[qa]` (tests or evidence), label `[blocker]` (Blocker) or `[issue]` (Should-fix).
-Non-blocking (Nit, Deepening, Over-engineering) → a report row only; open its thread only when
+A Pre-existing finding (`"origin": "pre-existing"`) never gets a thread, not even when the card
+bounces: see "Pre-existing findings". Non-blocking (Nit, Deepening, Over-engineering) → a report row only; open its thread only when
 the card bounces anyway, as for your own Over-engineering (Gate 1 would bounce a card held in
 Review over an open nit thread). `line` 0, or a line GitHub rejects → a top-level PR comment
 with the same prefix and the path. A G-id Gemini re-reports keeps its thread: re-open it if it
@@ -526,6 +537,7 @@ JSON (exit 6, 64, 66, 77, 79) → keep the previous `super-review:adversarial` l
   undisputed blocks, the Claude dispute below clears the status and the card goes on to the
   merge protocol: no 🙋, no human `done`. A dispute without file:line proof is not a dispute.
 - Non-blocking (Nit, Deepening, Over-engineering) → report rows, never a bounce.
+- Pre-existing → never routed, never disputed: confirm and file it ("Pre-existing findings").
 
 **Deviations from the spec** (#42), on purpose:
 - Story 13 asks for every Gemini finding as a line thread. Non-blocking ones (Nit, Over-engineering,
@@ -598,6 +610,33 @@ with these differences:
   for its default, `thought_level` = the config's `codex.effort`), a T3 `delegate_task` child as in
   the Gemini t3 steps, then `--reviewer codex --from-result <answer file>`. No T3 tools → run
   `--reviewer codex` and put `⚠️ T3 tools unavailable — Codex review ran on codex-cli` in the report.
+
+### Pre-existing findings
+
+ADR-0009. A **Pre-existing finding** is a problem in code the diff touches or calls that was there
+before the PR: your own, or an Adversarial reviewer's finding with `"origin": "pre-existing"`. It
+never blocks, whatever its severity, never gets a PR thread (it may point outside the diff), and
+is never routed or disputed. The runner leaves it out of the earlier findings it sends back next
+round, so it does not come back.
+
+1. **Confirm.** Check the claim yourself on the base branch (`git show origin/<base>:<file>`).
+   It must be true there, with file:line evidence. False, or caused by this diff after all
+   (then it is `introduced`: route it like your own) → row Status `not filed: <reason>`.
+2. **File.** Write a ticket body in the bug format, with Found by and Evidence as
+   writing-standard.md § 3 "Pre-existing review findings" says. Then:
+
+   ```bash
+   .claude/bin/super-review-file-refactor.sh --config <cfg> --kind review-finding \
+     --title "<bare claim>" --body-file <body.md> --fingerprint "<file>|<class-slug>|<claim-slug>" --pr <PR>
+   ```
+
+   It always lands in **Backlog** (never Ready), labelled only `bug:review-finding`, titled
+   `🐛 [bug] <file>: <claim>`. The fingerprint dedupes: lowercase, hyphens, no spaces
+   (`src/tax.py|verification-miss|rounds-half-down`; the script refuses a space). A problem
+   Gemini and Codex both flag gets ONE fingerprint, the first finding's, and one card citing both
+   ids; one seen again on a later PR gets a comment on its card, and the script prints its number.
+3. **Report.** One row per finding (one R-id for a problem both flagged), `⚠️ pre-existing` in the
+   Finding cell, Status `filed #<issue>`. Exit 79 from the filer pauses the run as usual.
 
 ### `super-truth` is folded into super-review
 The standalone `super-truth` skill is removed (spec §10 item 8.9). The adversarial pattern is now built in as the Truth-check — see next section. It is not the Adversarial reviewer (Gemini, fork F16), which is a second model, not sub-agents.

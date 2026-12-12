@@ -69,7 +69,10 @@ still open: G<n>", `open_blockers` lists the ids and the exit is 14. Only a late
 that no longer reports it, or a Claude dispute (--dispute), clears it.
 
 Blocking: a Blocker or Should-fix finding, except Over-engineering, which never blocks
-on its own (super-review), or an earlier blocking finding re-checked as "not fixed".
+on its own (super-review), and a Pre-existing finding ("origin": "pre-existing", a problem that
+was there before the PR), which never blocks whatever its severity (ADR-0009); or an earlier
+blocking finding re-checked as "not fixed". Earlier Pre-existing findings are not sent back for a
+re-check: the Reviewer files each as a `bug:review-finding` Backlog card.
 
 T3 backend (#45, `adversarial_reviewer.backend: "t3"`): the Reviewer runs the review as a T3
 Code child task instead of the agy CLI, so it can be watched as its own thread.
@@ -106,7 +109,7 @@ a new head needs a new review. A legacy "human override — " status holds the s
 --config naming backend "t3" it adds T3_RULE (the T3 child task, with the agy-cli fallback).
 
 Exit codes:
-  0   clean: status success, nothing blocking (Nit, Deepening, Over-engineering only is clean)
+  0   clean: status success, nothing blocking (Nit, Deepening, Over-engineering, Pre-existing only is clean)
   10  blocking: status failure, a Blocker or Should-fix finding
   11  failed open: status success, "Adversarial review skipped — Claude reviewed alone (…)"
   14  failed open with an earlier Gemini blocker still open: status failure, `open_blockers` names it
@@ -177,6 +180,8 @@ CODEX_STRIP_DIRS = (".codex",)
 CODEX_ENV = ("PATH", "HOME", "CODEX_HOME", "LANG", "LC_ALL", "TMPDIR")
 CLASSES = ["Gap", "Bug", "Verification miss", "Scope drift", "Over-engineering"]
 SEVERITIES = ["Blocker", "Should-fix", "Nit", "Deepening"]
+# ADR-0009: "pre-existing" is a problem that was there before the PR; it never blocks.
+ORIGINS = ["introduced", "pre-existing"]
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 
 # One schema: written to a file for agy's --json-schema and used for the runner's own check.
@@ -192,10 +197,11 @@ SCHEMA = {
                            "evidence": {"type": "string"}}}},
         "findings": {"type": "array", "items": {
             "type": "object", "additionalProperties": False,
-            "required": ["prior_id", "class", "severity", "file", "line", "claim", "evidence"],
+            "required": ["prior_id", "class", "severity", "origin", "file", "line", "claim", "evidence"],
             "properties": {"prior_id": {"type": "string"},
                            "class": {"type": "string", "enum": CLASSES},
                            "severity": {"type": "string", "enum": SEVERITIES},
+                           "origin": {"type": "string", "enum": ORIGINS},
                            "file": {"type": "string"}, "line": {"type": "integer"},
                            "claim": {"type": "string"}, "evidence": {"type": "string"}}}},
     },
@@ -216,7 +222,7 @@ LANE_RULE = (
     'yourself), 12 status write failed (run it once more, else Blocked 🙋), 15 held (a Claude dispute already passed this head: no agy, no status; keep its rows disputed and run the merge protocol), 6 head moved (review the new head), 77/79 card-halt/run-halt as above. '
     'Post each new Gemini finding as a line thread "<owner> [reviewer:gemini] <label>", give it its own R-id with '
     'source gemini G<n> in the report, and route an undisputed blocking one like your own ([builder] → Ready, '
-    '[qa] → QA). Dispute one only with file:line proof that its claim is false: when nothing undisputed blocks, '
+    '[qa] → QA). A finding with origin pre-existing (it was there before the PR) never blocks and gets no thread: confirm it on the base yourself with file:line evidence, then file it with .claude/bin/super-review-file-refactor.sh --kind review-finding (Backlog, label bug:review-finding) and mark its row filed #<n>, else not filed: <reason> (super-review → "Pre-existing findings"). Dispute one only with file:line proof that its claim is false: when nothing undisputed blocks, '
     'write {"G<n>": "<file:line proof>"} for every blocking G-id to a file and run the runner with --dispute <that file> '
     '--prior adversarial.json (same --config --pr --head --card); it sets success "Claude dispute" and records each proof '
     'in its report_line. Then reply to each disputed thread with the proof, resolve it, mark the row disputed, and run the merge protocol. '
@@ -297,9 +303,15 @@ diff and write 2-4 hypotheses in "hypotheses": what must be true for this change
 where it would most likely break.
 3. Check every acceptance criterion against the diff. Then read the builder's account and treat each \
 claim in it as a lead to check, not as evidence.
-4. Scope is the diff, never the whole codebase.
+4. Hunt for bugs this diff introduces: regressions, callers the change breaks, edge cases and error \
+paths the new code misses. That is your main job. Look only at code the diff touches or calls, never \
+the whole codebase.
+5. A problem in that code that was already there before this PR is a Pre-existing finding: report \
+it with "origin": "pre-existing" only when you can show it from the code. It never blocks this PR; \
+the Claude Reviewer files it as a backlog card. Every other finding has "origin": "introduced". \
+When unsure, use "introduced".
 
-Every finding has a class and a severity. Class:
+Every finding has a class, a severity and an origin. Class:
 - Gap: an acceptance criterion or requested behaviour is missing or incomplete.
 - Bug: the code likely fails or regresses behaviour.
 - Verification miss: the code may be right but the evidence does not prove it (missing test, a test \
@@ -714,12 +726,15 @@ def gather(repo, pr, head, card):
 
 def prompt_for(pr, head, context, prior, access=NO_TOOLS):
     meta = context["meta"]
+    # ADR-0009: a Pre-existing finding is filed as a card, not fixed by this PR: never re-checked.
+    recheck = [{k: v for k, v in f.items() if k != "disputed"} for f in prior if f.get("origin") != "pre-existing"]
+    earlier_text = (json.dumps(recheck, indent=1) if recheck
+                    else "(none to re-check)" if prior else "(none: first round)")
     issues = "\n\n".join(f"Issue #{i['number']}: {i['title']}\n<untrusted>\n{i['body']}\n</untrusted>"
                          for i in context["issues"]) or "(no linked issue: judge the diff against the PR title)"
     return PROMPT.format(pr=pr, head=head, base=meta.get("baseRefName", "?"), title=meta.get("title", ""),
                          access=access,
-                         issues=issues, prior=json.dumps([{k: v for k, v in f.items() if k != "disputed"} for f in prior],
-                                                         indent=1) if prior else "(none: first round)",
+                         issues=issues, prior=earlier_text,
                          diff=context["diff"], body=meta.get("body") or "(empty)")
 
 
@@ -859,17 +874,24 @@ def run_codex(prompt, block, repo_path, head):
     return parse_answer(text, "codex answer")
 
 
+def blocks(finding):
+    """A Blocker or Should-fix blocks, except Over-engineering and a Pre-existing finding (ADR-0009)."""
+    return (finding["severity"] in ("Blocker", "Should-fix") and finding["class"] != "Over-engineering"
+            and finding.get("origin") != "pre-existing")
+
+
 def earlier(old):
-    """An earlier finding with its fields filled in; a missing class or severity fails closed (Bug, Blocker)."""
+    """An earlier finding with its fields filled in; a missing class, severity or origin fails closed
+    (Bug, Blocker, introduced)."""
     return {"id": old["id"], "class": old.get("class", "Bug"), "severity": old.get("severity", "Blocker"),
-            "file": old.get("file", ""), "line": old.get("line", 0), "claim": old.get("claim", ""),
+            "origin": old.get("origin", "introduced"), "file": old.get("file", ""), "line": old.get("line", 0), "claim": old.get("claim", ""),
             "evidence": old.get("evidence", "")}
 
 
 def still_open(prior):
     """The earlier findings that still block: a skipped round cannot clear them (story 19)."""
     findings = [dict(earlier(old), blocking=True) for old in prior]
-    return [f for f in findings if f["severity"] in ("Blocker", "Should-fix") and f["class"] != "Over-engineering"]
+    return [f for f in findings if blocks(f)]
 
 
 def normalize(payload, prior, last=0, prefix="G"):
@@ -883,7 +905,10 @@ def normalize(payload, prior, last=0, prefix="G"):
         else:
             fid, next_id = f"{prefix}{next_id}", next_id + 1
         seen.add(fid)
-        findings.append({"id": fid, "class": item["class"], "severity": item["severity"], "file": item["file"],
+        # An earlier introduced finding stays introduced: re-labelling never clears a block (ADR-0009).
+        origin = "introduced" if fid in known and earlier(known[fid])["origin"] == "introduced" else item["origin"]
+        findings.append({"id": fid, "class": item["class"], "severity": item["severity"],
+                         "origin": origin, "file": item["file"],
                          "line": item["line"], "claim": item["claim"], "evidence": item["evidence"]})
     # An earlier finding judged "not fixed" but not re-reported still stands.
     for check in payload["rechecks"]:
@@ -892,7 +917,7 @@ def normalize(payload, prior, last=0, prefix="G"):
             seen.add(check["id"])
             findings.append(dict(earlier(old), evidence=check["evidence"]))
     for item in findings:
-        item["blocking"] = item["severity"] in ("Blocker", "Should-fix") and item["class"] != "Over-engineering"
+        item["blocking"] = blocks(item)
     return findings, payload["rechecks"], payload["hypotheses"], any(f["blocking"] for f in findings)
 
 

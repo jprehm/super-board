@@ -278,6 +278,13 @@ the reported reason, the corrected pass and survival of behavior-preserving refa
 An unavailable prior witness stays unverified. See
 [correction prevention](../../super-collect/references/correction-prevention.md).
 
+**Pre-existing review findings** (ADR-0009) are bugs too: `🐛 [bug] <file>: <claim>`, filed by
+`super-review-file-refactor.sh --kind review-finding` into Backlog with only the label
+`bug:review-finding`. Context adds `- **Found by:**` the PR and the finding id (`gemini G<n>`,
+`codex X<n>` or `reviewer`). Evidence fills Error + stack with the file:line and the code that
+proves the claim; rows a code review cannot see say `n/a — found in code review`. One AC is
+`- [ ] a test that fails on today's code passes`.
+
 **Bug Evidence** — folded. All 12 rows, always; a missing one says `n/a — <why>`.
 
 ```

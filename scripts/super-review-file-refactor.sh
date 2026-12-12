@@ -7,6 +7,10 @@
 # warning; unavailable required evidence or an unknown write outcome pauses the
 # run (79) while preserving any issue already created. No mutation is retried.
 #
+# --kind review-finding (ADR-0009) files a Pre-existing finding instead: a bug that was there
+# before the PR under review. It always lands in Backlog, labelled only `bug:review-finding`,
+# so nothing is built until a person moves it.
+#
 # A card with real acceptance criteria lands in Ready; one without lands in Backlog.
 # A bare note has had no human eyes on it; auto-promoting it to Ready would feed the
 # build lane work nobody asked for. It waits for `super-board lint` like any other
@@ -18,13 +22,13 @@
 #     --body-file <path.md> \
 #     --fingerprint "<module>|<shape-problem>" \
 #     [--files "src/a.ts,src/b.ts"] [--strength strong|worth-exploring|speculative] \
-#     [--area <area>] [--pr <number>] [--column <name>]
+#     [--area <area>] [--pr <number>] [--column <name>] [--kind refactor|review-finding]
 #
 # Stdout: the issue number (new, or the existing one on a fingerprint hit).
 set -euo pipefail
 
 CONFIG=""; TITLE=""; BODY_FILE=""; FINGERPRINT=""
-FILES=""; STRENGTH="worth-exploring"; AREA=""; PR=""; COLUMN=""
+FILES=""; STRENGTH="worth-exploring"; AREA=""; PR=""; COLUMN=""; KIND="refactor"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -37,6 +41,7 @@ while [ $# -gt 0 ]; do
     --area)        AREA="$2"; shift 2 ;;
     --pr)          PR="$2"; shift 2 ;;
     --column)      COLUMN="$2"; shift 2 ;;
+    --kind)        KIND="$2"; shift 2 ;;
     *) echo "unknown arg: $1" >&2; exit 64 ;;
   esac
 done
@@ -51,6 +56,32 @@ done
 case "$STRENGTH" in
   strong|worth-exploring|speculative) ;;
   *) echo "--strength must be strong|worth-exploring|speculative (got: $STRENGTH)" >&2; exit 64 ;;
+esac
+
+# Everything the kind decides, in one place.
+case "$KIND" in
+  refactor)
+    TITLE_PREFIX="♻️ [refactor]"
+    LABELS=("refactor" "source:review" "strength:${STRENGTH}")
+    if [ -n "$AREA" ]; then LABELS+=("area:${AREA}"); fi
+    FOOTER="**Recommendation strength:** ${STRENGTH}
+
+_Filed by Super Review. Not a merge blocker — the PR that surfaced this merged._
+_Run \`improve-codebase-architecture\` against this card to design the fix._" ;;
+  review-finding)
+    # Backlog only: a Pre-existing finding has had no human eyes on it (ADR-0009).
+    case "$COLUMN" in ""|Backlog) COLUMN="Backlog" ;;
+      *) echo "--kind review-finding always lands in Backlog (got --column $COLUMN)" >&2; exit 64 ;;
+    esac
+    # Dedupe matches the stamp word by word, so a space would make every re-file a new card.
+    case "$FINGERPRINT" in *[[:space:]]*)
+      echo "--fingerprint must have no spaces (got: $FINGERPRINT)" >&2; exit 64 ;;
+    esac
+    TITLE_PREFIX="🐛 [bug]"
+    LABELS=("bug:review-finding")
+    FOOTER="_Filed by Super Review from a Pre-existing finding (ADR-0009): it was there before the PR
+that surfaced it, so it did not block that merge._" ;;
+  *) echo "--kind must be refactor|review-finding (got: $KIND)" >&2; exit 64 ;;
 esac
 
 # Ticket format: writing-standard.md § 3. The Reviewer writes Problem, Context and
@@ -159,16 +190,12 @@ trap 'rm -f "$BODY_TMP"' EXIT
     echo "**Files:** $(echo "$FILES" | tr ',' '\n' | sed 's/^/`/; s/$/`/' | paste -sd ', ' -)"
   fi
   if [ -n "$PR" ]; then echo "**Spotted reviewing:** #${PR}"; fi
-  echo "**Recommendation strength:** ${STRENGTH}"
-  echo
-  echo "_Filed by Super Review. Not a merge blocker — the PR that surfaced this merged._"
-  echo "_Run \`improve-codebase-architecture\` against this card to design the fix._"
+  [ "$KIND" = "refactor" ] || echo
+  echo "$FOOTER"
   echo
   echo "$STAMP"
 } > "$BODY_TMP"
 
-LABELS=("refactor" "source:review" "strength:${STRENGTH}")
-if [ -n "$AREA" ]; then LABELS+=("area:${AREA}"); fi
 
 # Labels may not exist yet on a fresh repo. Create them best-effort; `gh issue
 # create` hard-fails on an unknown label, which would lose the finding entirely.
@@ -189,7 +216,7 @@ SCOPE="${AREA:-${FINGERPRINT%%|*}}"
 SCOPE=$(echo "${SCOPE:-code}" | tr '[:upper:]' '[:lower:]' | sed -E 's#[^a-z0-9._/-]+#-#g; s#^-+|-+$##g')
 python3 "$GITHUB_READ" --check || exit $?
 ISSUE_URL=$(gh issue create "${REPO_FLAG[@]}" \
-  --title "♻️ [refactor] ${SCOPE:-code}: ${TITLE}" \
+  --title "${TITLE_PREFIX} ${SCOPE:-code}: ${TITLE}" \
   --body-file "$BODY_TMP" \
   "${LABEL_ARGS[@]}") || { python3 "$GITHUB_READ" --halt "Issue creation response failed; reconcile fingerprint ${FINGERPRINT} before retrying"; exit 79; }
 
