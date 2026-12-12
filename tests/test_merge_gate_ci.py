@@ -63,12 +63,14 @@ def check(name, conclusion='SUCCESS', status='COMPLETED', job=1):
             'detailsUrl': f'https://github.com/acme/app/actions/runs/1/job/{job}'}
 
 
-ADVERSARIAL = 'super-review/adversarial'
+ADVERSARIAL = 'super-review/adversarial'  # legacy, before ADR-0008: still counts as Gemini's pass
+GEMINI = 'super-review/adversarial-gemini'
+CODEX = 'super-review/adversarial-codex'
 
 
-def adversarial(state, started='2026-11-19T10:00:00Z'):
+def adversarial(state, started='2026-11-19T10:00:00Z', context=ADVERSARIAL):
     # The fields `gh pr view --json statusCheckRollup` gives a commit status (no description).
-    return {'__typename': 'StatusContext', 'context': ADVERSARIAL, 'state': state, 'startedAt': started,
+    return {'__typename': 'StatusContext', 'context': context, 'state': state, 'startedAt': started,
             'targetUrl': 'https://github.com/acme/app/pull/7'}
 
 
@@ -272,7 +274,7 @@ class AdversarialGateTest(GateFixture):
 
     def test_enabled_and_missing_is_refused(self):
         result = self.gate([], required=None, adversarial_reviewer=self.ON)
-        self.refused(result, f'adversarial-missing: no {ADVERSARIAL} status on {self.sha}')
+        self.refused(result, f'adversarial-missing: no {GEMINI} status on {self.sha}')
 
     def test_enabled_and_pending_is_refused(self):
         result = self.gate([], required=None, adversarial_reviewer=self.ON,
@@ -290,7 +292,7 @@ class AdversarialGateTest(GateFixture):
         older = self.git('rev-parse', 'HEAD~1')
         result = self.gate([], required=None, adversarial_reviewer=self.ON,
                            statuses={older: [adversarial('SUCCESS')]})
-        self.refused(result, f'adversarial-missing: no {ADVERSARIAL} status on {self.sha}')
+        self.refused(result, f'adversarial-missing: no {GEMINI} status on {self.sha}')
 
     def test_a_dry_run_only_reports_the_refusal(self):
         result = self.gate([], required=None, dry_run=True, adversarial_reviewer=self.ON)
@@ -326,6 +328,69 @@ class AdversarialGateTest(GateFixture):
                            statuses={self.sha: [adversarial('FAILURE')]})
         self.refused(result, f'adversarial-failed: {ADVERSARIAL} is FAILURE on {self.sha}')
         self.assertNotIn('ci-failed', result.stdout)
+
+
+class TwoAdversarialReviewersGateTest(GateFixture):
+    """ADR-0008: one status per Adversarial reviewer. Gemini's is super-review/adversarial-gemini
+    (the legacy super-review/adversarial counts only while -gemini is missing); with codex.enabled
+    the gate also needs super-review/adversarial-codex."""
+    ON = AdversarialGateTest.ON
+    BOTH = {'enabled': True, 'codex': {'enabled': True}}
+    refused = AdversarialGateTest.refused
+
+    def test_gemini_context_passes(self):
+        result = self.gate([], required=None, dry_run=True, adversarial_reviewer=self.ON,
+                           statuses={self.sha: [adversarial('SUCCESS', context=GEMINI)]})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f'Adversarial review passed on {self.sha} ({GEMINI})', result.stderr)
+
+    def test_a_legacy_pass_never_masks_a_gemini_failure(self):
+        statuses = [adversarial('SUCCESS', started='2026-11-19T11:00:00Z'), adversarial('FAILURE', context=GEMINI)]
+        result = self.gate([], required=None, adversarial_reviewer=self.ON, statuses={self.sha: statuses})
+        self.refused(result, f'adversarial-failed: {GEMINI} is FAILURE on {self.sha}')
+
+    def test_codex_enabled_needs_its_own_pass(self):
+        result = self.gate([], required=None, adversarial_reviewer=self.BOTH,
+                           statuses={self.sha: [adversarial('SUCCESS', context=GEMINI)]})
+        self.refused(result, f'adversarial-missing: no {CODEX} status on {self.sha}')
+        self.assertNotIn(GEMINI, result.stdout)
+
+    def test_both_passing_goes_ahead(self):
+        statuses = [adversarial('SUCCESS', context=GEMINI), adversarial('SUCCESS', context=CODEX)]
+        result = self.gate([], required=None, dry_run=True, adversarial_reviewer=self.BOTH,
+                           statuses={self.sha: statuses})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f'({CODEX})', result.stderr)
+        self.assertEqual(result.stdout.strip(), '')
+
+    def test_each_failing_reviewer_gets_its_own_line(self):
+        statuses = [adversarial('FAILURE', context=GEMINI), adversarial('PENDING', context=CODEX)]
+        result = self.gate([], required=None, adversarial_reviewer=self.BOTH, statuses={self.sha: statuses})
+        self.refused(result, f'adversarial-failed: {GEMINI} is FAILURE on {self.sha}')
+        self.assertIn(f'adversarial-pending: {CODEX} is PENDING on {self.sha}', result.stdout)
+
+    def test_codex_off_ignores_its_status(self):
+        statuses = [adversarial('SUCCESS', context=GEMINI), adversarial('FAILURE', context=CODEX)]
+        for codex in ({'enabled': False}, None):
+            with self.subTest(codex=codex):
+                config = {'enabled': True, **({'codex': codex} if codex is not None else {})}
+                result = self.gate([], required=None, dry_run=True, adversarial_reviewer=config,
+                                   statuses={self.sha: statuses})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn(CODEX, result.stdout + result.stderr)
+
+    def test_codex_without_the_master_switch_is_off(self):
+        result = self.gate([], required=None, dry_run=True,
+                           adversarial_reviewer={'enabled': False, 'codex': {'enabled': True}})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('adversarial', result.stdout + result.stderr)
+
+    def test_no_adversarial_status_is_counted_as_ci(self):
+        statuses = [adversarial('FAILURE', context=GEMINI), adversarial('FAILURE', context=CODEX)]
+        result = self.gate([check('deploy-scripts', job=1)], required=[], dry_run=True,
+                           adversarial_reviewer={'enabled': False}, statuses={self.sha: statuses})
+        self.assert_green(result)
+        self.assertIn('(1 check(s))', result.stderr)
 
 
 if __name__ == '__main__':

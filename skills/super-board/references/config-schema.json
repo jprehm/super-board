@@ -414,12 +414,29 @@
   // how long one Adversarial review may run, default "20m".
   // The runner is `scripts/super-board-adversarial-review.py` (exits 0 clean, 10
   // blocking, 11 failed open, 13 Claude dispute refused; see its header). It sets that status on the head.
+  // ADR-0008: each Adversarial reviewer has its own status. Gemini's is
+  // `super-review/adversarial-gemini` (the legacy `super-review/adversarial`
+  // still counts for it while `-gemini` is missing on a head). `codex` turns on
+  // Codex as a second Adversarial reviewer next to Gemini, only under `enabled`:
+  // the gate then also needs `super-review/adversarial-codex`. `codex.backend`:
+  // "codex-cli" (default, `codex exec` read-only on a clean copy of the head; its
+  // shell can still read host files, an accepted risk) or "t3" (a T3 Code
+  // delegate_task child, provider codex). `codex.model` "" = Codex's default
+  // model. `codex.effort`: "low" | "medium" | "high" (default) | "xhigh".
+  // `codex.timeout` default "20m". Codex finding ids are X<n>.
   "adversarial_reviewer": {
     "enabled": false,
     "backend": "agy-cli",
     "model": "Gemini 4 Neon",
     "thought_level": "high",
-    "timeout": "20m"
+    "timeout": "20m",
+    "codex": {
+      "enabled": false,
+      "backend": "codex-cli",
+      "model": "",
+      "effort": "high",
+      "timeout": "20m"
+    }
   },
 
   // When the count of Blocked cards exceeds this percent of the initial Ready

@@ -124,12 +124,15 @@
 #   22 CI cannot start (a check hit STARTUP_FAILURE — e.g. exhausted Actions
 #      budget). Stdout lists `ci-cannot-start: <check>`. Card → Blocked 🙋.
 #   23 no passing Adversarial review on this head: run the Adversarial step (fork
-#      F16; only with `adversarial_reviewer.enabled`). The latest
-#      `super-review/adversarial` commit status on the pinned head is missing
-#      (never run, or set only on an older head), pending, or failed/error.
-#      Stdout has one `adversarial-missing:` / `adversarial-pending:` /
-#      `adversarial-failed:` line (the rollup has no status description; read it
-#      on the commit). Nothing ran, nothing merged; the card stays in Review.
+#      F16; only with `adversarial_reviewer.enabled`). Each Adversarial reviewer
+#      has its own commit status (ADR-0008): `super-review/adversarial-gemini`,
+#      and `super-review/adversarial-codex` when `adversarial_reviewer.codex.enabled`
+#      is also set. The latest status of a reviewer on the pinned head is missing
+#      (never run, or set only on an older head), pending, or failed/error. The
+#      legacy `super-review/adversarial` stands in for Gemini's only while
+#      `-gemini` is missing on that head. Stdout has one `adversarial-missing:` /
+#      `adversarial-pending:` / `adversarial-failed:` line per reviewer that has
+#      not passed (the rollup has no status description; read it on the commit). Nothing ran, nothing merged; the card stays in Review.
 #      Checked after the CI gate, so CI exits 20–22 win. Under --dry-run it only
 #      logs "a real run would exit 23", like the CI gate.
 #   79 required GitHub evidence unavailable: local run halt; preserve card and
@@ -157,7 +160,7 @@
 #   Zero checks is pending too, except when every changed file is under
 #   `paths.runs_dir` (a workflow that ignores those paths never reports).
 #   Local verify_commands never replace the remote checks.
-#   The `super-review/adversarial` status (fork F16) is never counted as CI.
+#   No `super-review/adversarial*` status (fork F16, ADR-0008) is ever counted as CI.
 #
 # MERGE POLICY AND MIGRATIONS (config, all optional — defaults shown in
 # references/config-schema.json)
@@ -452,6 +455,8 @@ fi
 # One rollup read serves both the CI check and the Adversarial review (fork F16).
 ADVERSARIAL_CONTEXT=super-review/adversarial
 ADVERSARIAL_ON=$(echo "$CONFIG_JSON" | jq -r '(.adversarial_reviewer | objects | .enabled) == true')
+# ADR-0008: Codex is a second Adversarial reviewer, only under the master switch above.
+CODEX_ON=$(echo "$CONFIG_JSON" | jq -r --arg on "$ADVERSARIAL_ON" '$on == "true" and ((.adversarial_reviewer.codex | objects | .enabled) == true)')
 CI_ON=$(echo "$CONFIG_JSON" | jq -r 'has("ci_required_checks")')
 if [ "$CI_ON" = true ] || [ "$ADVERSARIAL_ON" = true ]; then
   CHECKS=$(python3 "$GITHUB_READ" --kind checks -- pr view "$PR" ${REPO:+--repo "$REPO"} --json headRefOid,statusCheckRollup) || exit $?
@@ -466,11 +471,12 @@ if [ "$CI_ON" = true ]; then
   # A re-run keeps its earlier attempts in the rollup under the same name, so keep
   # only the latest attempt of each check: a still-running attempt first, then the
   # latest completedAt, then the highest job id. The Adversarial review status
-  # (fork F16) is not CI: it is dropped here, whether or not it is enabled, so it
-  # never reads as a failed, pending or green check.
+  # (fork F16) is not CI: every super-review/adversarial* context (legacy, -gemini,
+  # -codex) is dropped here, whether or not it is enabled, so it never reads as a
+  # failed, pending or green check.
   CI_LATEST=$(echo "$CHECKS" | jq -c --arg adv "$ADVERSARIAL_CONTEXT" '
     .statusCheckRollup
-    | map(select(.__typename != "StatusContext" or (.context // "") != $adv))
+    | map(select(.__typename != "StatusContext" or ((.context // "") | (. != $adv and (startswith($adv + "-") | not)))))
     | group_by([.workflowName // "", .name // .context // "unnamed"])
     | map(max_by([
         (if (.__typename != "StatusContext" and .status != "COMPLETED") then 1 else 0 end),
@@ -537,26 +543,43 @@ if [ "$CI_ON" = true ]; then
   fi
 fi
 
-# ---- Adversarial review must pass on this head (fork F16, ADR-0005) --------
-# Only when `adversarial_reviewer.enabled` is true; off, the status is ignored.
+# ---- Adversarial review must pass on this head (fork F16, ADR-0005, ADR-0008) --
+# Only when `adversarial_reviewer.enabled` is true; off, every status is ignored.
+# One status per Adversarial reviewer: Gemini always, Codex with codex.enabled.
 # The rollup lists the pinned head's statuses only, so a pass set on an older
-# head is simply missing here. Latest status of the context wins: SUCCESS goes
-# ahead; missing, PENDING/EXPECTED, FAILURE/ERROR → exit 23. The gate only reads
-# the status; the Adversarial review runner sets it, including the Reviewer's
-# "Claude dispute" (runner --dispute, ADR-0006) of every blocking finding on this head.
+# head is simply missing here. Latest status of a context wins: SUCCESS goes
+# ahead; missing, PENDING/EXPECTED, FAILURE/ERROR → exit 23. The legacy
+# super-review/adversarial counts for Gemini only while -gemini is missing, so an
+# old pass never masks a newer -gemini failure. The gate only reads the statuses;
+# the Adversarial review runner sets them, including the Reviewer's "Claude
+# dispute" (runner --dispute, ADR-0006) of every blocking finding of one reviewer.
+adversarial_latest() {
+  echo "$CHECKS" | jq -c --arg ctx "$1" '
+    [.statusCheckRollup[] | select(.__typename == "StatusContext" and .context == $ctx)]
+    | max_by(.startedAt // "") // empty'
+}
 if [ "$ADVERSARIAL_ON" = true ]; then
-  ADV=$(echo "$CHECKS" | jq -c --arg adv "$ADVERSARIAL_CONTEXT" '
-    [.statusCheckRollup[] | select(.__typename == "StatusContext" and .context == $adv)]
-    | max_by(.startedAt // "") // empty')
-  # The rollup carries no status description; the reason is on the commit status itself.
-  ADV_STATE=$(echo "${ADV:-null}" | jq -r '.state // "MISSING"')
-  case "$ADV_STATE" in
-    SUCCESS) say "Adversarial review passed on ${HEAD_SHA}" ;;
-    MISSING) echo "adversarial-missing: no ${ADVERSARIAL_CONTEXT} status on ${HEAD_SHA}" ;;
-    PENDING|EXPECTED) echo "adversarial-pending: ${ADVERSARIAL_CONTEXT} is ${ADV_STATE} on ${HEAD_SHA}" ;;
-    *) echo "adversarial-failed: ${ADVERSARIAL_CONTEXT} is ${ADV_STATE} on ${HEAD_SHA}" ;;
-  esac
-  if [ "$ADV_STATE" != SUCCESS ]; then
+  ADV_FAILED=0
+  ADV_REVIEWERS=gemini
+  [ "$CODEX_ON" = true ] && ADV_REVIEWERS="gemini codex"
+  for reviewer in $ADV_REVIEWERS; do
+    ctx="${ADVERSARIAL_CONTEXT}-${reviewer}"
+    ADV=$(adversarial_latest "$ctx")
+    if [ -z "$ADV" ] && [ "$reviewer" = gemini ]; then
+      LEGACY=$(adversarial_latest "$ADVERSARIAL_CONTEXT")
+      [ -n "$LEGACY" ] && { ADV=$LEGACY; ctx=$ADVERSARIAL_CONTEXT; }
+    fi
+    # The rollup carries no status description; the reason is on the commit status itself.
+    ADV_STATE=$(echo "${ADV:-null}" | jq -r '.state // "MISSING"')
+    case "$ADV_STATE" in
+      SUCCESS) say "Adversarial review passed on ${HEAD_SHA} (${ctx})" ;;
+      MISSING) echo "adversarial-missing: no ${ctx} status on ${HEAD_SHA}" ;;
+      PENDING|EXPECTED) echo "adversarial-pending: ${ctx} is ${ADV_STATE} on ${HEAD_SHA}" ;;
+      *) echo "adversarial-failed: ${ctx} is ${ADV_STATE} on ${HEAD_SHA}" ;;
+    esac
+    if [ "$ADV_STATE" != SUCCESS ]; then ADV_FAILED=1; fi
+  done
+  if [ "$ADV_FAILED" -eq 1 ]; then
     say "no passing Adversarial review on ${HEAD_SHA}: run the Adversarial step"
     if [ "$DRY" -eq 1 ]; then say "dry run: a real run would exit 23 here"; else exit 23; fi
   fi
