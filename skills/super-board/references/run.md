@@ -257,7 +257,7 @@ so a merge never needs `redcheck`.
 
 ## PR review-comment threads — prefix + resolution protocol
 
-Reviewer findings use **line-level review comments** (resolvable threads). Each finding MUST start with the lane that owns the fix — `[builder]`, `[qa]` or `[reviewer]` — then a label (`[blocker]`, `[issue]`, `[suggestion]`, `[nit]`, `[question]`, `[praise]`; writing-standard.md § 4). Read `[QA]` and `[review]` on older PRs as `[qa]` and `[reviewer]`. A Gemini finding (Adversarial reviewer, fork F16) puts the source label `[reviewer:gemini]` between owner and label (`[builder] [reviewer:gemini] [blocker] …`); the owner prefix still routes it, and a disputed one is owned by `[reviewer]` (super-review → "Adversarial reviewer (Gemini)"). [PR author notes](pr-author-notes.md) have their own format; read all replies before treating a thread as explanation only.
+Reviewer findings use **line-level review comments** (resolvable threads). Each finding MUST start with the lane that owns the fix — `[builder]`, `[qa]` or `[reviewer]` — then a label (`[blocker]`, `[issue]`, `[suggestion]`, `[nit]`, `[question]`, `[praise]`; writing-standard.md § 4). Read `[QA]` and `[review]` on older PRs as `[qa]` and `[reviewer]`. A Gemini finding (Adversarial reviewer, fork F16) puts the source label `[reviewer:gemini]` between owner and label (`[builder] [reviewer:gemini] [blocker] …`), and a Codex finding (the second Adversarial reviewer, ADR-0008) `[reviewer:codex]`; the owner prefix still routes it, and a disputed one is owned by `[reviewer]` (super-review → "Adversarial reviewer (Gemini)"). [PR author notes](pr-author-notes.md) have their own format; read all replies before treating a thread as explanation only.
 
 Examples:
 
@@ -442,7 +442,7 @@ If a screenshot file is >5MB, downscale to ≤1920px wide before committing; Git
    - `[qa]` open → comment, move card Review → QA.
    - Both open → bounce to whichever is older; the other gets picked up later.
    - Clean up worktree, exit.
-2b. **Adversarial reviewer (Gemini, fork F16)** — only when `adversarial_reviewer.enabled`: start `.claude/bin/super-board-adversarial-review.py` in the background now (its `--prior` is `prior_report`'s body, never your current findings) and wait for it before any route, report or exit below. Post its findings as `[reviewer:gemini]` threads, add them to the report with Source `gemini G<n>`, route undisputed blocking ones like your own in step 7, dispute the rest with file:line proof through the runner's `--dispute` (success "Claude dispute", the proof recorded in the report; the card goes on to the merge protocol, no 🙋), treat exit 14 (a skipped round with an earlier Gemini blocker still open; status stays failure) as super-review says, and never set the `super-review/adversarial` status yourself except with `--dispute`. Full step: super-review → "Adversarial reviewer (Gemini)".
+2b. **Adversarial reviewer (Gemini, fork F16)** — only when `adversarial_reviewer.enabled`: start `.claude/bin/super-board-adversarial-review.py` in the background now (its `--prior` is `prior_report`'s body, never your current findings) and wait for it before any route, report or exit below. Post its findings as `[reviewer:gemini]` threads, add them to the report with Source `gemini G<n>`, route undisputed blocking ones like your own in step 7, dispute the rest with file:line proof through the runner's `--dispute` (success "Claude dispute", the proof recorded in the report; the card goes on to the merge protocol, no 🙋), treat exit 14 (a skipped round with an earlier Gemini blocker still open; status stays failure) as super-review says, and never set a `super-review/adversarial` status (`-gemini`, `-codex`) yourself except with `--dispute`. With `adversarial_reviewer.codex.enabled` (ADR-0008) the same runner call also reviews with Codex: `[reviewer:codex]` threads, Source `codex X<n>`, its own status and one dispute per reviewer. Full step: super-review → "Adversarial reviewer (Gemini)".
 3. Read the issue ACs and the raw diff (code + test files) FIRST and write 2–4 hypotheses of your own — what must hold, where it would break. Only then read the PR description, the `[builder] [report]` comment and Tester's handoff, and check each claim like a hypothesis. Spot-check Tester's evidence (one screenshot at least), read CLAUDE.md / AGENTS.md.
 3b. **Prior-report check (review remembers — added 2.5.0).** Load the last Reviewer report on this PR as `prior_report`. One call:
    ```
@@ -579,11 +579,13 @@ on the base branch**.
           budget, then comment `done`. Never merge on local evidence.
      Exit 23 comes only when the config has `adversarial_reviewer.enabled` (fork F16):
      23 → no passing Adversarial review on this head: run the Adversarial step. Stdout has
-          one `adversarial-missing:` / `adversarial-pending:` / `adversarial-failed:` line.
-          Leave the card in **Review**, run the Adversarial step on $HEAD (it sets the
-          `super-review/adversarial` status), route its findings (step 2b), re-run the gate once this round. Never set
-          the status yourself, except with the runner's `--dispute <proof file>` (success "Claude dispute") when you
-          dispute every blocking Gemini finding on this head with file:line proof.
+          one `adversarial-missing:` / `adversarial-pending:` / `adversarial-failed:` line per
+          Adversarial reviewer that has not passed (ADR-0008: `super-review/adversarial-gemini`, and
+          `super-review/adversarial-codex` with `adversarial_reviewer.codex.enabled`).
+          Leave the card in **Review**, run the Adversarial step on $HEAD for those reviewers (it sets
+          their statuses), route its findings (step 2b), re-run the gate once this round. Never set
+          a status yourself, except with the runner's `--dispute <proof file>` (success "Claude dispute") when you
+          dispute every blocking finding of that reviewer on this head with file:line proof.
    → do NOT leave a card in Review on exit 2, 3, 5, 7 or 8. A card left in Review is
      re-picked next tick and re-reviewed forever, which is the re-dispatch waste
      tracked in issue #10. Exits 4 and 6 are the exceptions: 4 simply queued, and

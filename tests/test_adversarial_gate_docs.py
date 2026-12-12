@@ -32,14 +32,19 @@ class ConfigSchemaHasTheBlock(unittest.TestCase):
     def test_adversarial_reviewer_defaults(self):
         lines = [line for line in SCHEMA.read_text().splitlines() if not line.lstrip().startswith('//')]
         config = json.loads('\n'.join(lines))
-        self.assertEqual(config['adversarial_reviewer'], {
+        block = dict(config['adversarial_reviewer'])
+        # ADR-0008: Codex, a second Adversarial reviewer, is a nested block that is off by default.
+        self.assertEqual(block.pop('codex'), {
+            'enabled': False, 'backend': 'codex-cli', 'model': '', 'effort': 'high', 'timeout': '20m'})
+        self.assertEqual(block, {
             'enabled': False, 'backend': 'agy-cli', 'model': 'Gemini 4 Neon',
             'thought_level': 'high', 'timeout': '20m'})
 
     def test_comment_names_the_choices_and_the_exit(self):
         text = SCHEMA.read_text()
         block = flat(text[:text.index('"adversarial_reviewer"')].rsplit('\n\n', 1)[1])
-        for word in ('agy-cli', 't3', 'low', 'medium', 'xhigh', 'super-review/adversarial', '23'):
+        for word in ('agy-cli', 't3', 'low', 'medium', 'xhigh', 'super-review/adversarial', '23',
+                     'ADR-0008', 'codex-cli', 'super-review/adversarial-gemini', 'super-review/adversarial-codex'):
             with self.subTest(word=word):
                 self.assertIn(word, block)
 
@@ -124,7 +129,7 @@ class ReviewerActsOnTheAdversarialReview(unittest.TestCase):
         self.assertIn('--dispute', self.step)
         self.assertNotIn('--human-override', self.step)
         self.assertIn('Claude dispute', self.step)
-        self.assertIn('Never set the `super-review/adversarial` status yourself', self.step)
+        self.assertIn('Never set a `super-review/adversarial` status (`-gemini`, `-codex`) yourself', self.step)
         self.assertIn('--from-result', self.step)
 
     def test_non_blocking_gemini_findings_open_no_thread_alone(self):
@@ -176,6 +181,38 @@ class ReviewerActsOnTheAdversarialReview(unittest.TestCase):
         for path in (SUPER_REVIEW, RUN, WAVE, LANE, RATE):
             with self.subTest(path=path.name):
                 self.assertNotIn('Adversarial mode', path.read_text())
+
+
+class CodexIsASecondAdversarialReviewer(unittest.TestCase):
+    """ADR-0008: Codex reviews next to Gemini; each has its own status, ids, label and dispute."""
+
+    def setUp(self):
+        self.skill = SUPER_REVIEW.read_text()
+        self.step = flat(section(self.skill, '## Adversarial reviewer (Gemini)'))
+
+    def test_super_review_runs_and_routes_codex(self):
+        for words in ('ADR-0008', 'adversarial_reviewer.codex.enabled', '[builder] [reviewer:codex] [blocker]',
+                      'codex X', '--reviewer codex', 'super-review/adversarial-codex', 'super-review:adversarial-codex',
+                      'one dispute per reviewer', 'never mix G and X'):
+            with self.subTest(words=words):
+                self.assertIn(words, self.step)
+
+    def test_exit_23_names_each_reviewers_status(self):
+        for text in (self.skill, RUN.read_text(), GATE.read_text()):
+            self.assertIn('super-review/adversarial-gemini', text)
+            self.assertIn('super-review/adversarial-codex', text)
+
+    def test_prefix_rules_allow_the_codex_label(self):
+        self.assertIn('[reviewer:codex]', flat(section(self.skill, '### Prefix discipline')))
+        self.assertIn('[reviewer:codex]', flat(RUN.read_text()))
+        self.assertIn('[reviewer:codex]', flat(WRITING.read_text()))
+
+    def test_workflow_launch_args_document_codex(self):
+        launch = flat(RUN_WORKFLOW.read_text())
+        for words in ('adversarialCodex', 'adversarial_reviewer.codex.enabled', 'adversarialCodexBackend',
+                      'adversarial_reviewer.codex.backend'):
+            with self.subTest(words=words):
+                self.assertIn(words, launch)
 
 
 if __name__ == '__main__':

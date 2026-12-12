@@ -162,8 +162,8 @@ Next: <builder | qa | @<operator> | none>
 <!-- super-review:adversarial {...} -->
 ```
 
-- Source: `reviewer` (yours, ponytail's or the Truth-check's) or `gemini G<n>` (the Adversarial
-  reviewer's finding id; it keeps its R-id while Gemini keeps its G-id). The last line is the
+- Source: `reviewer` (yours, ponytail's or the Truth-check's), `gemini G<n>` or `codex X<n>` (an
+  Adversarial reviewer's finding id; it keeps its R-id while Gemini keeps its G-id and Codex its X-id). The last line is the
   runner's `report_line`, copied verbatim, only when the Adversarial reviewer is on; see
   "Adversarial reviewer (Gemini)". Without it, leave the Source column out.
 - Owner: `builder` (Super Build) · `qa` (Super QA) · `ui` (UI ticket; a human runs
@@ -391,12 +391,14 @@ two complete builds. In order, no shortcuts:
      rebase pass (exit 2/5) runs `gh pr ready --undo <PR>` first (run.md → "CI-green gate").
    - **Exit 23 — Adversarial review** (fork F16; only when `adversarial_reviewer.enabled`). No
      passing Adversarial review on this head: run the Adversarial step. Stdout has one
-     `adversarial-missing:` / `adversarial-pending:` / `adversarial-failed:` line. Nothing
-     merged; the card stays in Review. Run the Adversarial step on the pinned head (it sets
-     the `super-review/adversarial` status), route its findings, then re-run the gate once
+     `adversarial-missing:` / `adversarial-pending:` / `adversarial-failed:` line per reviewer
+     that has not passed (ADR-0008: `super-review/adversarial-gemini`, and
+     `super-review/adversarial-codex` when Codex is on). Nothing
+     merged; the card stays in Review. Run the Adversarial step on the pinned head for those
+     reviewers (it sets their statuses), route its findings, then re-run the gate once
      this round (a second exit 23 → stay in Review and report it). Never set that status
      yourself, except with the runner's `--dispute <proof file>` (success "Claude dispute" when
-     you dispute every blocking Gemini finding on this head with file:line proof).
+     you dispute every blocking finding of that reviewer on this head with file:line proof).
    - **Exit 7 — a human merges.** `merge_policy` matched (money / auth / schema label,
      path or added-line keyword; a diff over the Size cap (`merge_policy.auto_max_lines`) — "big PR — please
      review"; `default: "human"`). `schema` means destructive only (DROP / TRUNCATE / RENAME);
@@ -437,6 +439,7 @@ without a confirmed merge makes a runaway look like a healthy run.
 ### Prefix discipline
 - Every new review thread Reviewer writes MUST start with its owner lane — `[builder]`, `[qa]`, or `[reviewer]` — then a label: `[blocker]`, `[issue]`, `[suggestion]`, `[nit]`, `[question]`, `[praise]` (writing-standard.md § 4). Older PRs may carry `[QA]` / `[review]`; read them as `[qa]` / `[reviewer]`.
 - A Gemini finding (Adversarial reviewer, fork F16) adds the source label `[reviewer:gemini]` between the owner and the label: `[builder] [reviewer:gemini] [blocker] …`. It is a source, not an owner: the owner prefix still routes it. A disputed one is owned by `[reviewer]` (`[reviewer] [reviewer:gemini] [blocker] … disputed: <proof>`), so Gate 1 never bounces it.
+- A Codex finding (the second Adversarial reviewer, ADR-0008) uses `[reviewer:codex]` the same way.
 - Unprefixed **top-level** human PR comments → treat as 🧑 Block reason. Move card Review → Blocked with the full §4 template.
 - Inline human review-thread replies → context only, no Block.
 
@@ -444,8 +447,8 @@ without a confirmed merge makes a runaway look like a healthy run.
 
 Fork F16, ADR-0005; only when the config has `adversarial_reviewer.enabled: true`. A second
 model (Gemini, through `agy`, or a T3 Code child task with `backend: t3`) reviews the same pinned head, read-only, and its blocking
-findings stop the merge: the gate (exit 23) needs a `super-review/adversarial` success on the
-head. Gemini never writes to GitHub; you post, route and merge. It is not the Truth-check.
+findings stop the merge: the gate (exit 23) needs a `super-review/adversarial-gemini` success on the
+head (the legacy `super-review/adversarial` counts while `-gemini` is missing). Gemini never writes to GitHub; you post, route and merge. It is not the Truth-check.
 
 **Start** (lifecycle step 2b, every review round after Gate 1; not on a gate-only re-ask after
 exit 21, 7 or 8 on an unchanged head). Save `prior_report`'s body to a file (empty file when there
@@ -530,7 +533,7 @@ JSON (exit 6, 64, 66, 77, 79) → keep the previous `super-review:adversarial` l
 - With `backend: t3`, read-only rests on the task's instruction and plan mode only; T3 has no
   tool-less runtime like agy's strict mode. Accepted risk.
 
-**Never set the `super-review/adversarial` status yourself**. `--from-result` only with `backend: t3`,
+**Never set a `super-review/adversarial` status (`-gemini`, `-codex`) yourself**. `--from-result` only with `backend: t3`,
 and only with the T3 child's own answer (the runner refuses it under `agy-cli`, exit 64: a
 hand-made clean payload would clear it). The only exception is the **Claude dispute**
 (ADR-0006): when the only blocking items left are Gemini findings you dispute, write the proof
@@ -556,6 +559,39 @@ later rounds there exit 15 (held); a new head needs a new Adversarial review.
 line), and run the merge protocol. **13** refused (no status set) → `reason` says why;
 `undisputed` lists blocking G-ids still to route like your own. **12** → run it once more, else
 Blocked 🙋. **6 / 77 / 79** as above.
+
+### Codex, the second Adversarial reviewer
+
+ADR-0008; only when `adversarial_reviewer.codex.enabled` is also true. Codex reviews the same
+pinned head next to Gemini, and either one can block. Everything above holds for each of them,
+with these differences:
+
+- **One start, both reviewers.** The same Start command reviews with Gemini and Codex at once, in
+  parallel, on one read of the context. `adversarial.json` is then `{"verdict", "exit",
+  "reviewers": {"gemini": {...}, "codex": {...}}, "report_line", "open_blockers"}`: route each
+  reviewer's own `exit` with the exit codes above (the process exits with the most severe: 12, 14,
+  10, 11, 15, 0). `report_line` holds one hidden line per reviewer (`super-review:adversarial` and
+  `super-review:adversarial-codex`); end the report with all of it. Re-run one reviewer alone with
+  `--reviewer gemini` or `--reviewer codex` (same flags). Neither sees the other's findings.
+- **Its own ids, label and status.** Codex ids are `X<n>`: threads
+  `[builder] [reviewer:codex] [blocker] …`, report Source `codex X<n>`. Its status is
+  `super-review/adversarial-codex`; Gemini's is `super-review/adversarial-gemini`.
+- **Same problem from both.** Give each finding its own thread, but route it once under one R-id
+  (Source `gemini G<n> + codex X<n>`), so the builder gets one bounce.
+- **One dispute per reviewer.** A dispute clears one reviewer's status: put only X-ids in a Codex
+  dispute file and only G-ids in a Gemini one (never mix G and X in one file: exit 64). The ids name
+  the reviewer, so the command is the same: one dispute per reviewer, and a problem both flagged needs both.
+- **Failed open.** When Codex is down, times out or gives bad output, its status is success
+  `Codex adversarial review skipped (codex unavailable)`; put `⚠️ Codex review skipped` in the report.
+  Gemini still reviews.
+- **What Codex can read.** `codex exec` runs read-only on a clean copy of the head's tracked files
+  (no AGENTS.md, no untracked files) with a scrubbed environment, but its shell can still read
+  other files on the Host: an accepted risk (ADR-0008). Never paste a secret from a Codex finding
+  into a thread; if a finding quotes one, leave it out and tell `@<operator>`.
+- **`codex.backend: t3`.** `--reviewer codex --print-request` (provider `codex`, the model or empty
+  for its default, `thought_level` = the config's `codex.effort`), a T3 `delegate_task` child as in
+  the Gemini t3 steps, then `--reviewer codex --from-result <answer file>`. No T3 tools → run
+  `--reviewer codex` and put `⚠️ T3 tools unavailable — Codex review ran on codex-cli` in the report.
 
 ### `super-truth` is folded into super-review
 The standalone `super-truth` skill is removed (spec §10 item 8.9). The adversarial pattern is now built in as the Truth-check — see next section. It is not the Adversarial reviewer (Gemini, fork F16), which is a second model, not sub-agents.

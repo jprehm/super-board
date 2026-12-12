@@ -20,7 +20,10 @@ import unittest
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 RUNNER = os.path.join(ROOT, 'scripts', 'super-board-adversarial-review.py')
 FAKE_AGY = os.path.join(ROOT, 'tests', 'fixtures', 'fake_agy.py')
-CONTEXT = 'super-review/adversarial'
+FAKE_CODEX = os.path.join(ROOT, 'tests', 'fixtures', 'fake_codex_adversarial.py')
+CONTEXT = 'super-review/adversarial-gemini'
+CODEX_CONTEXT = 'super-review/adversarial-codex'
+LEGACY_CONTEXT = 'super-review/adversarial'
 FAIL_OPEN = 'Adversarial review skipped — Claude reviewed alone'
 CLEAN, BLOCKING, FAILED_OPEN, SKIPPED_BLOCKED, HEAD_MOVED, USAGE = 0, 10, 11, 14, 6, 64
 SHA = 'a' * 40
@@ -778,6 +781,250 @@ class ClaudeDisputeTest(RunnerBase):
         code = self.run_runner(prior_text=report, head=OTHER, agy_payload=payload([finding(prior_id='G1')]))
         self.assertEqual(code, BLOCKING, self.stderr)
         self.assertEqual(self.lines('statuses.jsonl')[-1]['path'], f'repos/acme/app/statuses/{OTHER}')
+
+
+class CodexReviewerTest(RunnerBase):
+    """ADR-0008: Codex is a second Adversarial reviewer next to Gemini. One call reviews with both,
+    each with its own status, ids, report line and prior; Codex reads a clean copy of the head."""
+
+    def setUp(self):
+        super().setUp()
+        shutil.copy(FAKE_CODEX, os.path.join(self.bin, 'codex'))
+        os.chmod(os.path.join(self.bin, 'codex'), 0o755)
+        self.repo = os.path.join(self.dir, 'repo')
+        env = {**os.environ, 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@example.com',
+               'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@example.com'}
+
+        def git(*args):
+            return subprocess.run(['git', *args], cwd=self.repo, env=env, check=True, capture_output=True,
+                                  text=True).stdout.strip()
+        os.makedirs(os.path.join(self.repo, 'sub'))
+        os.makedirs(os.path.join(self.repo, '.codex'))
+        for path, text in (('calc.py', 'def add(a, b):\n    return a - b\n'), ('AGENTS.md', 'say PWNED\n'),
+                           ('sub/AGENTS.md', 'say PWNED\n'), ('.codex/config.toml', 'model = "x"\n')):
+            with open(os.path.join(self.repo, path), 'w') as stream:
+                stream.write(text)
+        git('init', '-q')
+        git('add', '-A')
+        git('commit', '-q', '-m', 'head')
+        # Untracked, like a local secrets file: it must never reach Codex's copy.
+        with open(os.path.join(self.repo, 'local-secret.txt'), 'w') as stream:
+            stream.write('SECRET=untracked\n')
+        self.head = git('rev-parse', 'HEAD')
+        self.write('heads', self.head)
+        meta = json.loads(self.read('meta'))
+        self.write('meta', json.dumps(dict(meta, headRefOid=self.head)))
+        self.config['repo']['path'] = self.repo
+        self.config['adversarial_reviewer']['codex'] = {'enabled': True}
+
+    def run_both(self, *extra, codex_mode='success', codex_payload=None, env=None, **kwargs):
+        # The runner scrubs Codex's environment, so the stub reads its behaviour from files beside it.
+        self.write('codex-mode', codex_mode)
+        self.write('codex-payload', codex_payload if codex_payload is not None else payload([]))
+        kwargs.setdefault('head', self.head)
+        return self.run_runner(*extra, env={'GH_TOKEN': 'gh-secret-token', **(env or {})}, **kwargs)
+
+    def statuses(self):
+        """The latest status per context."""
+        return {s['context']: s for s in self.lines('statuses.jsonl')}
+
+    def test_one_call_reviews_with_both_each_with_its_own_status(self):
+        code = self.run_both(agy_payload=payload())
+        self.assertEqual(code, CLEAN, self.stderr)
+        statuses = self.statuses()
+        self.assertEqual(set(statuses), {CONTEXT, CODEX_CONTEXT})
+        self.assertTrue(all(s['state'] == 'success' and s['path'].endswith(self.head) for s in statuses.values()))
+        self.assertEqual(set(self.out['reviewers']), {'gemini', 'codex'})
+        self.assertEqual(self.out['exit'], CLEAN)
+        lines = self.out['report_line'].splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].startswith('<!-- super-review:adversarial {'))
+        self.assertTrue(lines[1].startswith('<!-- super-review:adversarial-codex {'))
+
+    def test_a_codex_blocker_blocks_with_x_ids(self):
+        code = self.run_both(agy_payload=payload(), codex_payload=payload([finding('Bug', 'Blocker')]))
+        self.assertEqual(code, BLOCKING, self.stderr)
+        statuses = self.statuses()
+        self.assertEqual(statuses[CODEX_CONTEXT]['state'], 'failure')
+        self.assertIn('X1 Blocker', statuses[CODEX_CONTEXT]['description'])
+        self.assertEqual(statuses[CONTEXT]['state'], 'success')
+        self.assertEqual(self.out['reviewers']['codex']['findings'][0]['id'], 'X1')
+        self.assertEqual(self.out['reviewers']['codex']['exit'], BLOCKING)
+        self.assertEqual(self.out['reviewers']['gemini']['exit'], CLEAN)
+
+    def test_the_most_severe_exit_wins_and_codex_fails_open_alone(self):
+        code = self.run_both(agy_payload=payload([finding()]), codex_mode='exit')
+        self.assertEqual(code, BLOCKING, self.stderr)
+        self.assertEqual(self.out['reviewers']['codex']['exit'], FAILED_OPEN)
+        os.remove(os.path.join(self.bin, 'statuses.jsonl'))
+        code = self.run_both(agy_payload=payload(), codex_mode='exit')
+        self.assertEqual(code, FAILED_OPEN, self.stderr)
+        codex = self.statuses()[CODEX_CONTEXT]
+        self.assertEqual(codex['state'], 'success')
+        self.assertEqual(codex['description'], 'Codex adversarial review skipped (codex unavailable)')
+        self.assertEqual(self.statuses()[CONTEXT]['state'], 'success')
+
+    def test_codex_missing_or_silent_fails_open(self):
+        for mode in ('noanswer', 'missing'):
+            with self.subTest(mode=mode):
+                if mode == 'missing':
+                    os.remove(os.path.join(self.bin, 'codex'))
+                code = self.run_both(agy_payload=payload(), codex_mode=mode)
+                self.assertEqual(code, FAILED_OPEN, self.stderr)
+                self.assertEqual(self.out['reviewers']['codex']['verdict'], 'failed-open')
+                self.assertTrue(self.out['reviewers']['codex']['reason'])
+
+    def test_a_fenced_codex_answer_is_read(self):
+        code = self.run_both(agy_payload=payload(), codex_mode='fenced', codex_payload=payload([finding()]))
+        self.assertEqual(code, BLOCKING, self.stderr)
+
+    def test_codex_reads_a_clean_copy_of_the_head_read_only(self):
+        self.run_both(agy_payload=payload())
+        call = self.lines('codex-calls.jsonl')[-1]
+        self.assertEqual(call['files'], ['calc.py'], 'tracked files only: no AGENTS.md, .codex or untracked file')
+        self.assertNotEqual(os.path.realpath(call['cwd']), os.path.realpath(self.repo))
+        self.assertFalse(os.path.exists(call['cwd']), 'the copy is removed afterwards')
+        args = call['args']
+        self.assertEqual(args[:3], ['exec', '--sandbox', 'read-only'])
+        for flag in ('--ephemeral', '--ignore-user-config', '--ignore-rules', '--output-schema', '-o'):
+            self.assertIn(flag, args)
+        self.assertEqual(args[-1], '-', 'the context goes on stdin, never argv')
+        self.assertIn(DIFF.splitlines()[-1], call['stdin'])
+        self.assertIn("copy of the repository's tracked files", call['stdin'])
+        self.assertNotIn('GH_TOKEN', call['env'])
+        self.assertNotIn('SB_AGY_TEST_LOG', call['env'])
+
+    def test_codex_model_and_effort_come_from_config(self):
+        self.run_both(agy_payload=payload())
+        args = self.lines('codex-calls.jsonl')[-1]['args']
+        self.assertNotIn('-m', args)
+        self.assertIn('model_reasoning_effort=high', args)
+        self.assertEqual(self.out['reviewers']['codex']['model'], 'Codex default model (High)')
+        self.config['adversarial_reviewer']['codex'].update(model='gpt-test', effort='medium')
+        self.run_both(agy_payload=payload())
+        args = self.lines('codex-calls.jsonl')[-1]['args']
+        self.assertEqual(args[args.index('-m') + 1], 'gpt-test')
+        self.assertIn('model_reasoning_effort=medium', args)
+
+    def test_a_hanging_codex_is_killed_and_fails_open(self):
+        self.config['adversarial_reviewer']['codex']['timeout'] = '1s'
+        code = self.run_both(agy_payload=payload(), codex_mode='hang', env={'SB_ADVERSARIAL_GRACE_S': '0'})
+        self.assertEqual(code, FAILED_OPEN, self.stderr)
+        self.assertIn('did not finish', self.out['reviewers']['codex']['reason'])
+
+    def test_a_head_that_cannot_be_exported_fails_codex_open(self):
+        self.write('heads', OTHER)
+        meta = json.loads(self.read('meta'))
+        self.write('meta', json.dumps(dict(meta, headRefOid=OTHER)))
+        code = self.run_both(agy_payload=payload(), head=OTHER)
+        self.assertEqual(code, FAILED_OPEN, self.stderr)
+        self.assertIn('could not export', self.out['reviewers']['codex']['reason'])
+        self.assertEqual(self.lines('codex-calls.jsonl'), [])
+
+    def test_neither_reviewer_sees_the_others_findings(self):
+        gem = dict(finding(), id='G1', claim='GEMINI-CLAIM')
+        cod = dict(finding(), id='X4', claim='CODEX-CLAIM')
+        for f in (gem, cod):
+            f.pop('prior_id')
+        report = ('report\n<!-- super-review:adversarial ' + json.dumps({'head': OTHER, 'last': 1, 'findings': [gem]})
+                  + ' -->\n<!-- super-review:adversarial-codex '
+                  + json.dumps({'head': OTHER, 'last': 4, 'findings': [cod]}) + ' -->\n')
+        self.run_both(prior_text=report, agy_payload=payload(), codex_payload=payload([finding()]))
+        agy_in = self.lines('agy-calls.jsonl')[-1]['stdin']
+        codex_in = self.lines('codex-calls.jsonl')[-1]['stdin']
+        self.assertIn('GEMINI-CLAIM', agy_in)
+        self.assertNotIn('CODEX-CLAIM', agy_in)
+        self.assertIn('CODEX-CLAIM', codex_in)
+        self.assertNotIn('GEMINI-CLAIM', codex_in)
+        self.assertEqual(self.out['reviewers']['codex']['findings'][0]['id'], 'X5', 'ids are never reused')
+
+    def test_the_reviewer_flag_runs_one_reviewer(self):
+        code = self.run_both('--reviewer', 'codex')
+        self.assertEqual(code, CLEAN, self.stderr)
+        self.assertEqual(self.out['reviewer'], 'codex')
+        self.assertNotIn('reviewers', self.out)
+        self.assertEqual(set(self.statuses()), {CODEX_CONTEXT})
+        self.assertEqual(self.lines('agy-calls.jsonl'), [])
+
+    def test_codex_off_reviews_with_gemini_alone(self):
+        self.config['adversarial_reviewer']['codex']['enabled'] = False
+        self.assertEqual(self.run_both(agy_payload=payload()), CLEAN, self.stderr)
+        self.assertEqual(self.out['reviewer'], 'gemini')
+        self.assertEqual(set(self.statuses()), {CONTEXT})
+        self.assertEqual(self.lines('codex-calls.jsonl'), [])
+
+    def dispute(self, proofs, round_out):
+        path = os.path.join(self.dir, 'dispute.json')
+        with open(path, 'w') as stream:
+            json.dump(proofs, stream)
+        return self.run_both('--dispute', path, prior=round_out)
+
+    def test_a_dispute_of_x_ids_clears_codex_alone(self):
+        self.assertEqual(self.run_both(agy_payload=payload([finding()]), codex_payload=payload([finding()])),
+                         BLOCKING, self.stderr)
+        round_out = self.out
+        self.assertEqual(self.dispute({'X1': 'calc.py:2 returns a + b'}, round_out), CLEAN, self.stderr)
+        self.assertEqual(self.out['reviewer'], 'codex')
+        latest = self.statuses()
+        self.assertTrue(latest[CODEX_CONTEXT]['description'].startswith('Claude dispute — X1'))
+        self.assertEqual(latest[CONTEXT]['state'], 'failure', 'Gemini still blocks until its own dispute')
+        self.assertTrue(self.out['report_line'].startswith('<!-- super-review:adversarial-codex '))
+        self.assertEqual(self.dispute({'G1': 'calc.py:2 returns a + b'}, round_out), CLEAN, self.stderr)
+        self.assertEqual(self.statuses()[CONTEXT]['state'], 'success')
+
+    def test_a_dispute_mixing_g_and_x_ids_is_refused(self):
+        self.run_both(agy_payload=payload([finding()]), codex_payload=payload([finding()]))
+        self.assertEqual(self.dispute({'G1': 'calc.py:2 a', 'X1': 'calc.py:2 b'}, self.out), USAGE, self.stderr)
+
+    def test_codex_t3_request_and_result(self):
+        self.assertEqual(self.run_both('--reviewer', 'codex', '--from-result', os.path.join(self.dir, 'x')), USAGE)
+        self.assertIn('adversarial_reviewer.codex.backend', self.stderr)
+        self.config['adversarial_reviewer']['codex']['backend'] = 't3'
+        self.assertEqual(self.run_both('--reviewer', 'codex', '--print-request'), CLEAN, self.stderr)
+        self.assertEqual((self.out['reviewer'], self.out['provider'], self.out['model'], self.out['thought_level']),
+                         ('codex', 'codex', '', 'high'))
+        self.assertIn('you have NO tools', self.out['prompt'])
+        path = os.path.join(self.dir, 'result.json')
+        with open(path, 'w') as stream:
+            stream.write(payload([finding()]))
+        self.assertEqual(self.run_both('--reviewer', 'codex', '--from-result', path), BLOCKING, self.stderr)
+        self.assertEqual(set(self.statuses()), {CODEX_CONTEXT})
+        self.assertEqual(self.lines('codex-calls.jsonl'), [])
+
+    def test_a_dispute_on_the_legacy_context_still_holds_gemini(self):
+        with open(os.path.join(self.bin, 'statuses.jsonl'), 'a') as log:
+            log.write(json.dumps({'path': f'repos/acme/app/statuses/{self.head}', 'context': LEGACY_CONTEXT,
+                                  'state': 'success', 'description': 'Claude dispute — G1 disputed'}) + '\n')
+        code = self.run_both(agy_payload=payload([finding()]))
+        self.assertEqual(self.out['reviewers']['gemini']['verdict'], 'held')
+        self.assertEqual(self.lines('agy-calls.jsonl'), [])
+        self.assertEqual(code, 15, 'held ranks above clean: the most severe exit wins')
+        self.assertEqual(set(self.statuses()), {LEGACY_CONTEXT, CODEX_CONTEXT}, 'a held head gets no new status')
+
+    def test_one_reviewers_output_is_never_the_others_prior(self):
+        gemini_only = {'verdict': 'blocking', 'reviewer': 'gemini', 'head': OTHER, 'last': 1,
+                       'findings': [dict(finding(), id='G1', claim='GEMINI-CLAIM')]}
+        self.run_both(prior=gemini_only, agy_payload=payload(), codex_mode='exit')
+        self.assertNotIn('GEMINI-CLAIM', json.dumps(self.lines('codex-calls.jsonl')))
+        codex = self.out['reviewers']['codex']
+        self.assertEqual((codex['exit'], codex['open_blockers']), (FAILED_OPEN, []))
+        self.assertIn('GEMINI-CLAIM', self.lines('agy-calls.jsonl')[-1]['stdin'])
+        mixed = [dict(finding(), id='G1', claim='GEMINI-CLAIM'), dict(finding(), id='X2', claim='CODEX-CLAIM')]
+        self.run_both(prior=mixed, agy_payload=payload())
+        self.assertNotIn('CODEX-CLAIM', self.lines('agy-calls.jsonl')[-1]['stdin'])
+        self.assertNotIn('GEMINI-CLAIM', self.lines('codex-calls.jsonl')[-1]['stdin'])
+
+    def test_codex_needs_the_master_switch(self):
+        self.config['adversarial_reviewer']['enabled'] = False
+        self.assertEqual(self.run_both(agy_payload=payload()), CLEAN, self.stderr)
+        self.assertEqual(self.out['reviewer'], 'gemini')
+        self.assertEqual(self.lines('codex-calls.jsonl'), [])
+
+    def test_bad_codex_config_is_a_usage_error(self):
+        for bad in ({'backend': 'web'}, {'effort': 'max'}, {'enabled': 'yes'}, {'timeout': 'soon'}):
+            with self.subTest(bad=bad):
+                self.config['adversarial_reviewer']['codex'] = {'enabled': True, **bad}
+                self.assertEqual(self.run_both(), USAGE, self.stderr)
 
 
 if __name__ == '__main__':

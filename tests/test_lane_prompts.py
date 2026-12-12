@@ -23,6 +23,9 @@ LANE = BIN / 'super-board-lane.sh'
 WAVE = BIN.parent / 'workflows' / 'super-board-wave.js'
 ADVERSARIAL = BIN / 'super-board-adversarial-review.py'
 # What the Adversarial step (fork F16) adds to a Review lane prompt; none of it may appear when it is off.
+# What Codex as a second Adversarial reviewer (ADR-0008) adds; none of it may appear when it is off.
+CODEX_MARKS = ('[reviewer:codex]', 'super-review/adversarial-codex', '--reviewer codex', 'X<n>')
+CODEX_T3_MARKS = ('target provider codex', 'Codex review ran on codex-cli')
 ADVERSARIAL_MARKS = ('.claude/bin/super-board-adversarial-review.py', '[reviewer:gemini]', 'Claude dispute',
                      'super-review/adversarial', 'disputed', 'Exit 23')
 # What the T3 backend (#45) adds; none of it may appear under agy-cli.
@@ -73,12 +76,13 @@ def clean_env(**extra):
     return env
 
 
-def adversarial_rule(backend=None):
+def adversarial_rule(backend=None, codex=None):
     with tempfile.TemporaryDirectory() as tmp:
         command = ['python3', str(ADVERSARIAL), '--prompt']
-        if backend is not None:
+        if backend is not None or codex is not None:
+            block = {'enabled': True, **({'backend': backend} if backend else {}), **({'codex': codex} if codex else {})}
             path = Path(tmp) / 'cfg.json'
-            path.write_text(json.dumps({'adversarial_reviewer': {'enabled': True, 'backend': backend}}))
+            path.write_text(json.dumps({'adversarial_reviewer': block}))
             command += ['--config', str(path)]
         result = subprocess.run(command, capture_output=True, text=True, env=clean_env())
     assert result.returncode == 0, result.stderr
@@ -247,7 +251,7 @@ class RunnerPrintsTheAdversarialRule(unittest.TestCase):
         self.assertIn('.claude/bin/super-board-adversarial-review.py', rule)
         self.assertIn('[reviewer:gemini]', rule)
         self.assertIn('Dispute one only with file:line proof', rule)
-        self.assertIn('Never set the super-review/adversarial status yourself', rule)
+        self.assertIn('Never set a super-review/adversarial status (-gemini, -codex) yourself', rule)
         self.assertIn('--dispute <that file> --prior adversarial.json', rule)
         self.assertIn('"Claude dispute"', rule)
         self.assertNotIn('needs-you', rule, 'a Claude dispute needs no human (ADR-0006)')
@@ -268,6 +272,30 @@ class RunnerPrintsTheAdversarialRule(unittest.TestCase):
             with self.subTest(backend=backend):
                 rule = adversarial_rule(backend)
                 for mark in T3_MARKS:
+                    self.assertNotIn(mark, rule)
+
+    def test_codex_adds_its_rule_after_the_gemini_rules(self):
+        for backend in (None, 't3'):
+            with self.subTest(backend=backend):
+                rule = adversarial_rule(backend, codex={'enabled': True})
+                self.assertTrue(rule.startswith(adversarial_rule(backend) + ' Codex (adversarial_reviewer.codex.enabled'))
+                for mark in CODEX_MARKS:
+                    self.assertIn(mark, rule)
+                for mark in CODEX_T3_MARKS:
+                    self.assertNotIn(mark, rule)
+
+    def test_codex_t3_backend_adds_its_child_task(self):
+        rule = adversarial_rule(codex={'enabled': True, 'backend': 't3'})
+        self.assertTrue(rule.startswith(adversarial_rule(codex={'enabled': True}) + ' Codex backend t3'))
+        for mark in CODEX_T3_MARKS + ('--reviewer codex --print-request', '--reviewer codex --from-result'):
+            self.assertIn(mark, rule)
+
+    def test_codex_off_names_none_of_it(self):
+        for codex in ({'enabled': False}, {'enabled': False, 'backend': 't3'}):
+            with self.subTest(codex=codex):
+                rule = adversarial_rule(codex=codex)
+                self.assertEqual(rule, adversarial_rule())
+                for mark in CODEX_MARKS + CODEX_T3_MARKS:
                     self.assertNotIn(mark, rule)
 
     def test_unknown_backend_is_refused(self):
@@ -393,6 +421,40 @@ class AdversarialStepInEveryBackend(unittest.TestCase):
                 self.assertIn(adversarial_rule(), review)
                 for mark in T3_MARKS:
                     self.assertNotIn(mark, review)
+
+    def test_legacy_review_prompt_with_codex(self):
+        prompt = self.legacy('review', {'adversarial_reviewer': {'enabled': True, 'codex': {'enabled': True}}})
+        self.assertIn(adversarial_rule(codex={'enabled': True}), prompt)
+
+    @unittest.skipUnless(shutil.which('node'), 'node is not installed')
+    def test_wave_review_prompt_with_codex_matches_the_runner(self):
+        cases = (({'adversarialCodex': True}, {'enabled': True}, None),
+                 ({'adversarialCodex': True, 'adversarialCodexBackend': 't3'}, {'enabled': True, 'backend': 't3'}, None),
+                 ({'adversarialCodex': True, 'adversarialBackend': 't3', 'adversarialCodexBackend': 'codex-cli'},
+                  {'enabled': True}, 't3'))
+        for extra, codex, backend in cases:
+            with self.subTest(extra=extra):
+                result = self.wave({'adversarialReviewer': True, **extra})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                prompts = json.loads(result.stdout)
+                self.assertIn(adversarial_rule(backend, codex=codex), prompts['review:#808'])
+                for mark in CODEX_MARKS:
+                    self.assertNotIn(mark, prompts['qa:#809'])
+
+    @unittest.skipUnless(shutil.which('node'), 'node is not installed')
+    def test_wave_codex_without_the_reviewer_adds_nothing(self):
+        result = self.wave({'adversarialReviewer': False, 'adversarialCodex': True, 'adversarialCodexBackend': 't3'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for prompt in json.loads(result.stdout).values():
+            for mark in CODEX_MARKS + CODEX_T3_MARKS:
+                self.assertNotIn(mark, prompt)
+
+    @unittest.skipUnless(shutil.which('node'), 'node is not installed')
+    def test_wave_refuses_bad_codex_args(self):
+        for extra in ({'adversarialCodex': 'true'}, {'adversarialCodexBackend': 'web'}):
+            with self.subTest(extra=extra):
+                result = self.wave({'adversarialReviewer': True, **extra})
+                self.assertNotEqual(result.returncode, 0)
 
     @unittest.skipUnless(shutil.which('node'), 'node is not installed')
     def test_wave_t3_backend_without_the_reviewer_adds_nothing(self):
