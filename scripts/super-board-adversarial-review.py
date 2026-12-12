@@ -248,7 +248,9 @@ CODEX_RULE = (
     'and either one can block. The same runner command reviews with both at once and prints {"exit", "reviewers": '
     '{"gemini": {...}, "codex": {...}}, "report_line"}: route each reviewer\'s own exit as above (the process exits '
     'with the most severe), save the output as adversarial.json, and put the whole report_line (one hidden line per '
-    'reviewer) in the report. Re-run one reviewer alone with --reviewer gemini or --reviewer codex. When Gemini runs as '
+    'reviewer) in the report. The report always ends with one hidden line per reviewer: an output with one reviewer '
+    '(--reviewer, --dispute, --from-result) prints only that reviewer\'s line, so replace only that line and keep the '
+    'other. Re-run one reviewer alone with --reviewer gemini or --reviewer codex. When Gemini runs as '
     'a T3 child (backend t3), its --print-request and --from-result review Gemini alone: also run --reviewer codex '
     '(save it as codex.json, and pass that as --prior for a Codex dispute). Post each new Codex '
     'finding as a line thread "<owner> [reviewer:codex] <label>" with source codex X<n> in the report. When Gemini and '
@@ -787,7 +789,14 @@ def export_head(repo_path, head, dest):
             return f"could not export {head} from {where}" + (f": {tail[0][:200]}" if tail else "")
         with tarfile.open(fileobj=io.BytesIO(done.stdout)) as tar:
             if hasattr(tarfile, "data_filter"):
-                tar.extractall(dest, filter="data")
+                # A member the data filter refuses (an absolute or escaping symlink) is skipped,
+                # not fatal: one odd tracked link must not fail Codex open on every PR.
+                def safe(member, path):
+                    try:
+                        return tarfile.data_filter(member, path)
+                    except tarfile.FilterError:
+                        return None
+                tar.extractall(dest, filter=safe)
             else:  # Python before 3.12: git archive of a trusted repo, still no absolute or .. paths
                 tar.extractall(dest, [m for m in tar.getmembers()
                                       if not m.name.startswith("/") and ".." not in Path(m.name).parts])

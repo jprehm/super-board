@@ -193,7 +193,8 @@ class CodexIsASecondAdversarialReviewer(unittest.TestCase):
     def test_super_review_runs_and_routes_codex(self):
         for words in ('ADR-0008', 'adversarial_reviewer.codex.enabled', '[builder] [reviewer:codex] [blocker]',
                       'codex X', '--reviewer codex', 'super-review/adversarial-codex', 'super-review:adversarial-codex',
-                      'one dispute per reviewer', 'never mix G and X'):
+                      'one dispute per reviewer', 'never mix G and X', 'replace only that line',
+                      'weaker containment'):
             with self.subTest(words=words):
                 self.assertIn(words, self.step)
 

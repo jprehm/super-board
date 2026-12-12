@@ -571,7 +571,10 @@ with these differences:
   "reviewers": {"gemini": {...}, "codex": {...}}, "report_line", "open_blockers"}`: route each
   reviewer's own `exit` with the exit codes above (the process exits with the most severe: 12, 14,
   10, 11, 15, 0). `report_line` holds one hidden line per reviewer (`super-review:adversarial` and
-  `super-review:adversarial-codex`); end the report with all of it. Re-run one reviewer alone with
+  `super-review:adversarial-codex`); end the report with all of it. The report always keeps one line
+  per reviewer: an output for one reviewer (`--reviewer`, `--dispute`, `--from-result`) prints only
+  that reviewer's line, so replace only that line (where the dispute step says to end the report
+  with `dispute-out.json`'s line) and keep the other reviewer's. Re-run one reviewer alone with
   `--reviewer gemini` or `--reviewer codex` (same flags). Neither sees the other's findings.
 - **Its own ids, label and status.** Codex ids are `X<n>`: threads
   `[builder] [reviewer:codex] [blocker] …`, report Source `codex X<n>`. Its status is
@@ -588,6 +591,9 @@ with these differences:
   (no AGENTS.md, no untracked files) with a scrubbed environment, but its shell can still read
   other files on the Host: an accepted risk (ADR-0008). Never paste a secret from a Codex finding
   into a thread; if a finding quotes one, leave it out and tell `@<operator>`.
+- **`codex.backend: t3` is weaker containment.** The T3 child runs in the live checkout: no clean
+  copy, no scrubbed environment, and it may load AGENTS.md. Only the prompt (no tools) and plan
+  mode hold it read-only. Prefer `codex-cli`.
 - **`codex.backend: t3`.** `--reviewer codex --print-request` (provider `codex`, the model or empty
   for its default, `thought_level` = the config's `codex.effort`), a T3 `delegate_task` child as in
   the Gemini t3 steps, then `--reviewer codex --from-result <answer file>`. No T3 tools → run

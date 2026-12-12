@@ -1014,6 +1014,24 @@ class CodexReviewerTest(RunnerBase):
         self.assertNotIn('CODEX-CLAIM', self.lines('agy-calls.jsonl')[-1]['stdin'])
         self.assertNotIn('GEMINI-CLAIM', self.lines('codex-calls.jsonl')[-1]['stdin'])
 
+    def test_an_escaping_tracked_symlink_is_skipped_not_fatal(self):
+        env = {**os.environ, 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@example.com',
+               'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@example.com'}
+        os.symlink('/etc/hostname', os.path.join(self.repo, 'abs-link'))
+        os.symlink('../../outside', os.path.join(self.repo, 'up-link'))
+        for args in (['add', 'abs-link', 'up-link'], ['commit', '-q', '-m', 'links']):
+            subprocess.run(['git', *args], cwd=self.repo, env=env, check=True)
+        self.head = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=self.repo, capture_output=True, text=True,
+                                   check=True).stdout.strip()
+        self.write('heads', self.head)
+        meta = json.loads(self.read('meta'))
+        self.write('meta', json.dumps(dict(meta, headRefOid=self.head)))
+        self.assertEqual(self.run_both(agy_payload=payload()), CLEAN, self.stderr)
+        files = self.lines('codex-calls.jsonl')[-1]['files']
+        self.assertIn('calc.py', files)
+        self.assertNotIn('abs-link', files)
+        self.assertNotIn('up-link', files)
+
     def test_codex_needs_the_master_switch(self):
         self.config['adversarial_reviewer']['enabled'] = False
         self.assertEqual(self.run_both(agy_payload=payload()), CLEAN, self.stderr)

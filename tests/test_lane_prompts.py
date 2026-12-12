@@ -24,7 +24,8 @@ WAVE = BIN.parent / 'workflows' / 'super-board-wave.js'
 ADVERSARIAL = BIN / 'super-board-adversarial-review.py'
 # What the Adversarial step (fork F16) adds to a Review lane prompt; none of it may appear when it is off.
 # What Codex as a second Adversarial reviewer (ADR-0008) adds; none of it may appear when it is off.
-CODEX_MARKS = ('[reviewer:codex]', 'super-review/adversarial-codex', '--reviewer codex', 'X<n>')
+CODEX_MARKS = ('[reviewer:codex]', 'super-review/adversarial-codex', '--reviewer codex', 'X<n>',
+               'replace only that line and keep the other')
 CODEX_T3_MARKS = ('target provider codex', 'Codex review ran on codex-cli')
 ADVERSARIAL_MARKS = ('.claude/bin/super-board-adversarial-review.py', '[reviewer:gemini]', 'Claude dispute',
                      'super-review/adversarial', 'disputed', 'Exit 23')
