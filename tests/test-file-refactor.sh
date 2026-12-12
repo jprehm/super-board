@@ -158,6 +158,32 @@ case "$(cat "$GH_LOG")" in
   *) ok "a bare note never falls back into Ready" ;;
 esac
 
+echo "── --kind review-finding: a Pre-existing finding (ADR-0009)"
+is "kind is an enum" 64 "$( DEDUPE_HIT="" "$SCRIPT" --config "$WORK/config.json" --title T --fingerprint f --body-file "$WORK/body.md" --kind chore >/dev/null 2>&1; echo $? )"
+OUT=$(DEDUPE_HIT="" STATUS_OPTS="Backlog Ready Done" run --config "$WORK/config.json" --kind review-finding \
+  --title "old helper divides by zero" --body-file "$WORK/full.md" --fingerprint "src/util.py|Bug|divides-by-zero" --pr 99)
+is  "returns the new issue number"              "412" "$OUT"
+has "lands in Backlog even with criteria"       "$(cat "$GH_LOG")" "opt_Backlog"
+case "$(cat "$GH_LOG")" in
+  *opt_Ready*) bad "a review finding never lands in Ready" "no opt_Ready" "found it" ;;
+  *) ok "a review finding never lands in Ready" ;;
+esac
+has "labels only bug:review-finding"            "$(grep '^issue create' "$GH_LOG")" "--label bug:review-finding"
+case "$(grep '^issue create' "$GH_LOG")" in
+  *refactor*|*source:review*|*strength:*) bad "carries no refactor labels" "only bug:review-finding" "$(grep '^issue create' "$GH_LOG")" ;;
+  *) ok "carries no refactor labels" ;;
+esac
+has "bug title"                                 "$(grep '^issue create' "$GH_LOG")" "🐛 [bug] src/util.py: old helper divides by zero"
+has "cites the PR"                              "$(cat "$BODY_LOG")" "**Spotted reviewing:** #99"
+has "says it was there before the PR"           "$(cat "$BODY_LOG")" "Pre-existing finding"
+OUT=$(DEDUPE_HIT="" STATUS_OPTS="Backlog Ready Done" run --config "$WORK/config.json" --kind review-finding \
+  --column Ready --title "forced" --body-file "$WORK/full.md" --fingerprint "f|forced")
+is "--column cannot send a review finding to Ready" 64 "$?"
+DEDUPE_HIT="" run --config "$WORK/config.json" --kind review-finding --title "spaced" \
+  --body-file "$WORK/full.md" --fingerprint "src/a.py|Verification miss|x" >/dev/null
+is "a review-finding fingerprint with a space is refused" 64 "$?"
+case "$(cat "$GH_LOG")" in *"issue create"*) bad "a refused fingerprint files nothing" "no create" "created" ;; *) ok "a refused fingerprint files nothing" ;; esac
+
 echo "── degradation (must never fail the review)"
 # A board with NO holding column at all: warn loudly, because a status-less card
 # sits in a No Status group nobody opens. Observed for real on 2026-08-20, where
