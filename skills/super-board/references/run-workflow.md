@@ -360,8 +360,9 @@ Repeat until a done condition or halt gate fires:
    For a GitHub read halt, follow "Required GitHub evidence" above. Otherwise,
    for EVERY card in the wave, release the assignee
    (`gh issue edit <n> --remove-assignee <bot_identity>`, idempotent).
-   Append one line per card to the run manifest
-   `docs/super-board/runs/<date>-<slug>.md`:
+   Append one line per card to this Host's run manifest
+   `.claude/super-board/runs/<date>-<slug>.md` (per-machine state, never committed;
+   when the folder is missing, create it with a `.gitignore` holding `*`):
    `| #N | <lanesRun> | <finalStatus> | <column> | <detail> | <note> |` (`note` is pre-flight's
    over-cap note, blank when null).
    Then the GitHub-limit step-down: save the returned `cards` to a temp file and run

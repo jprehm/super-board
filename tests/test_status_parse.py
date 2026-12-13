@@ -180,6 +180,40 @@ def test_real_live_manifest_lines() -> None:
     assert state["recents"][1]["verb"] == "reap"
 
 
+def test_manifest_path_is_host_local() -> None:
+    """The run manifest is per-machine state, never under the committed runs_dir (ADR-0010)."""
+    assert sbs.manifest_path("keystone-api", "2026-12-12") == Path(
+        ".claude/super-board/runs/2026-12-12-keystone-api.md"
+    )
+
+
+def test_main_reads_the_host_local_manifest() -> None:
+    """main() end to end with gh stubbed: renders today's events from the Host-local manifest."""
+    import contextlib, datetime, io, json, os, tempfile
+    today = datetime.date.today().isoformat()
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / ".claude/super-board/configs").mkdir(parents=True)
+        (root / ".claude/super-board/configs/demo.json").write_text(
+            json.dumps({"project": {"owner": "o", "number": 1, "title": "Demo"}}))
+        manifest = root / sbs.manifest_path("demo", today)
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text("[08:35:37] dispatch lane=review issue=#25 pid=13960 claim=bot\n")
+        empty = json.dumps({"data": {"repositoryOwner": {"projectV2": {"items": {"nodes": []}}}}})
+        saved = (os.getcwd(), sys.argv, sbs.gh)
+        out = io.StringIO()
+        try:
+            os.chdir(root)
+            sys.argv = ["super-board-status.py", "demo"]
+            sbs.gh = lambda *a, **k: empty
+            with contextlib.redirect_stdout(out):
+                assert sbs.main() in (0, None)
+        finally:
+            os.chdir(saved[0]); sys.argv = saved[1]; sbs.gh = saved[2]
+    assert "#25" in out.getvalue()
+    assert "this Host" in out.getvalue()
+
+
 def test_attempt_str_from_rebuild_label() -> None:
     """`attempt N/3` is derived from the issue's `loop:rebuild-N` label."""
     assert sbs.attempt_str(None) == "1/3"

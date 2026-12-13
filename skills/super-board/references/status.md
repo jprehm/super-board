@@ -121,7 +121,7 @@ mode:   <auto-merge|human-approves>        truth gate: <off|non-trivial (≥N)|a
 ▎Block reasons
    <one line per reason tag — see §F>
 
-▎Recent  (last 5 manifest events)
+▎Recent  (last 5 manifest events, this Host)
    <one line per event — see §G>
 
 ▎Health
@@ -166,7 +166,7 @@ mode:   auto-merge                 truth gate: non-trivial (≥70)
 ▎Block reasons
    🛡 ×1  dependency gate    #25 → waiting on #24
 
-▎Recent  (last 5 manifest events)
+▎Recent  (last 5 manifest events, this Host)
    T-6m    🔨 dispatch  #26 → Builder  attempt 2/3
    T-6m    🔍 dispatch  #29 → Tester   attempt 1/3
    T-6m    ♻ reap      #29 stale lock + assignee swept
@@ -258,8 +258,9 @@ other` if the comment can't be parsed.
 
 ### §G — Recent-events section format
 
-Tail the last 5 state-transition lines from the most recent run manifest
-(`docs/super-board/runs/<YYYY-MM-DD>-<slug>.md`). Reformat each as:
+Tail the last 5 state-transition lines from this Host's most recent run manifest
+(`.claude/super-board/runs/<YYYY-MM-DD>-<slug>.md`). Other Hosts' events are not
+shown; the board is the view across Hosts. Reformat each as:
 
 ```
    T-<Nm>    <glyph> <verb>      #<NNN> → <Target>  <detail>
@@ -378,8 +379,8 @@ the script is missing.
   latest §4 reason-tag comment via `gh issue view <N> --json comments` and
   match the leading emoji against §I. Cache results during the snapshot — do
   not re-read mid-render.
-- **Recent events:** tail the most recent run manifest at
-  `docs/super-board/runs/<YYYY-MM-DD>-<slug>.md`. Filter to state-transition
+- **Recent events (this Host):** tail this Host's most recent run manifest at
+  `.claude/super-board/runs/<YYYY-MM-DD>-<slug>.md`. Filter to state-transition
   lines (§G); skip `tick —` lines. Take the last 5 after filtering.
 - **Health:**
   - `Last tick` — most recent `tick —` line in today's manifest.

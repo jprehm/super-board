@@ -55,7 +55,7 @@ fi
 BOT_LOGIN=$(jq -r '.notifications.bot_identity // .bot_identity // ""' "$CONFIG_PATH")
 INFLIGHT_DIR=".claude/super-board/inflight"
 RUN_DATE=$(date +%Y-%m-%d)
-RUN_MANIFEST="docs/super-board/runs/${RUN_DATE}-${CONFIG_SLUG}.md"
+RUN_MANIFEST=".claude/super-board/runs/${RUN_DATE}-${CONFIG_SLUG}.md"
 TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
 # ───────────────────────────── helpers ─────────────────────────────
