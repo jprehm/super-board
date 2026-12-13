@@ -109,6 +109,80 @@ GITHUB_READ="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/super-board-github-re
 python3 "$GITHUB_READ" --check || exit $?
 source "$(dirname "$GITHUB_READ")/super-board-project-item.sh" || { echo "error: super-board-project-item.sh is missing beside this script; re-run install.sh" >&2; exit 70; }
 
+# Where the card lands, and it is decided by the card, not by a default.
+#
+# A card with real acceptance criteria is buildable, so it goes to `Ready` and the
+# next wave takes it. A card without them is a note, and `Ready` feeds the Builder
+# lane directly — so it goes to the holding column and waits for `super-board
+# lint` like any other unrefined ticket.
+#
+# This used to be an unconditional `Backlog`, which was wrong twice over: it fed
+# nothing to the loop even when the card was ready, and on a board with no
+# `Backlog` column it produced cards with no Status at all.
+if [ -z "$COLUMN" ]; then
+  if grep -qiE '^## +Acceptance criteria *$' "$BODY_FILE"; then COLUMN="Ready"; else COLUMN="Backlog"; fi
+fi
+
+# --- place on the board -----------------------------------------------------
+# The holding column is deliberately NOT in the config's managed `columns` list,
+# so the board may name it something else. Add the card either way and only then
+# try to set Status. Exit 79 is a paused run: a Placement halt, or another halt.
+# Defined before dedupe, which uses it to finish an earlier filing that was never Placed.
+#
+# A CARD WITH NO STATUS IS NOT HARMLESS, which the first version of this comment
+# claimed. Observed on a real board on 2026-08-20: the board's holding column was
+# called `Todo`, this script asked for `Backlog`, and every card it filed landed
+# with no Status at all. On a Kanban view that is not "visible" — it is in a
+# No Status group nobody opens, which is strictly worse than the wrong column.
+# So: try the requested name, then the known aliases, and only give up after all
+# of them miss.
+place_card() {
+  local project_id field_json field_id option_id="" candidate column=""
+  local -a candidates
+  python3 "$GITHUB_READ" --check || return $?
+  project_id="$PROJECT_ID"; field_json="$FIELD_JSON"
+  field_id=$(echo "$field_json" | jq -r '.fields[] | select(.name=="Status") | .id')
+  # The requested name first, then the conventional aliases for "not started".
+  # Ordered by intent: a holding column beats Ready, because a card filed by a
+  # reviewer has no acceptance criteria and Ready feeds the build lane directly.
+  # The fallback chain runs DOWNWARD in commitment, never upward. A request for
+  # the holding column degrades to another holding column; it must never degrade
+  # into `Ready`, because `Ready` feeds the Builder lane and the whole reason a
+  # card was sent to a holding column is that nobody has written its criteria yet.
+  # (Briefly it did degrade upward, and a note-quality card would have been built
+  # on a board that happens to have no Backlog column — which is this repo's.)
+  if [ "$COLUMN" = "Ready" ]; then
+    candidates=("Ready" "Backlog" "Todo" "To do" "Triage" "Inbox")
+  else
+    candidates=("$COLUMN" "Backlog" "Todo" "To do" "Triage" "Inbox")
+  fi
+  for candidate in "${candidates[@]}"; do
+    option_id=$(echo "$field_json" | jq -r --arg c "$candidate" \
+      '.fields[] | select(.name=="Status") | .options[]? | select(.name==$c) | .id')
+    if [ -n "$option_id" ] && [ "$option_id" != "null" ]; then
+      column="$candidate"
+      [ "$candidate" = "$COLUMN" ] || \
+        echo "note: no '${COLUMN}' column on this board — filed #${ISSUE_N} into '${candidate}'" >&2
+      break
+    fi
+    option_id=""
+  done
+
+  sb_place "$NUMBER" "$OWNER" "$project_id" "$ISSUE_URL" "$field_id" "$option_id" "$column" || {
+    local rc=$?; [ "$rc" -eq 79 ] && return 79
+    sb_placement_halt "$ISSUE_N" "$ISSUE_URL" "$project_id" "$OWNER" "$NUMBER" "${column:-$COLUMN}"; return 79; }
+  if [ -z "$option_id" ]; then
+    echo "warn: this board has no '${COLUMN}' column and none of the usual aliases" >&2
+    echo "warn: (Backlog, Todo, To do, Triage, Inbox) — #${ISSUE_N} is on the board with NO status," >&2
+    echo "warn: which means it will not appear in any column. Add a holding column or pass --column." >&2
+  fi
+}
+
+# Read the board before anything is filed: a read that halts after the issue exists
+# would record a plain read, and --resume would clear it with the issue not Placed.
+PROJECT_ID=$(python3 "$GITHUB_READ" --kind scalar -- project view "$NUMBER" --owner "$OWNER" --format json --jq '.id') || exit $?
+FIELD_JSON=$(python3 "$GITHUB_READ" --kind fields -- project field-list "$NUMBER" --owner "$OWNER" --format json) || exit $?
+
 # --- dedupe -----------------------------------------------------------------
 # The fingerprint is stamped into the body as an HTML comment so it survives
 # edits to the prose and stays invisible on the rendered issue.
@@ -122,6 +196,17 @@ EXISTING=$(printf '%s' "$ISSUES_JSON" | jq -r --arg fingerprint "$FINGERPRINT" '
 
 
 if [ -n "$EXISTING" ]; then
+  # An open match that is not Placed is an earlier filing that never finished (a
+  # Placement halt, then a re-run): finish it, with no sighting comment (ADR-0011).
+  ISSUE_N="$EXISTING"; ISSUE_URL="https://github.com/${REPO_NAME}/issues/${EXISTING}"
+  RC=0; sb_is_placed "$ISSUE_URL" "$PROJECT_ID" || RC=$?
+  [ "$RC" -ne 79 ] || { echo "$EXISTING"; exit 79; }
+  if [ "$RC" -ne 0 ]; then
+    RC=0; place_card || RC=$?
+    echo "$EXISTING"
+    [ "$RC" -eq 0 ] || [ "$RC" -eq 79 ] || RC=71
+    exit "$RC"
+  fi
   # Same shape problem, seen again on a later PR. Add the sighting, don't stack cards.
   python3 "$GITHUB_READ" --check || exit $?
   gh issue comment "$EXISTING" "${REPO_FLAG[@]}" \
@@ -131,20 +216,6 @@ $(cat "$BODY_FILE")" >/dev/null 2>&1 \
     || { python3 "$GITHUB_READ" --halt "Comment outcome unknown for #${EXISTING}; inspect before retrying"; exit 79; }
   echo "$EXISTING"
   exit 0
-fi
-
-# Where the card lands, and it is decided by the card, not by a default.
-#
-# A card with real acceptance criteria is buildable, so it goes to `Ready` and the
-# next wave takes it. A card without them is a note, and `Ready` feeds the Builder
-# lane directly — so it goes to the holding column and waits for `super-board
-# lint` like any other unrefined ticket.
-#
-# This used to be an unconditional `Backlog`, which was wrong twice over: it fed
-# nothing to the loop even when the card was ready, and on a board with no
-# `Backlog` column it produced cards with no Status at all.
-if [ -z "$COLUMN" ]; then
-  if grep -qiE '^## +Acceptance criteria *$' "$BODY_FILE"; then COLUMN="Ready"; else COLUMN="Backlog"; fi
 fi
 
 # --- create -----------------------------------------------------------------
@@ -222,63 +293,6 @@ ISSUE_URL=$(gh issue create "${REPO_FLAG[@]}" \
   "${LABEL_ARGS[@]}") || { python3 "$GITHUB_READ" --halt "Issue creation response failed; reconcile fingerprint ${FINGERPRINT} before retrying"; exit 79; }
 
 ISSUE_N=$(basename "$ISSUE_URL")
-
-# --- place on the board -----------------------------------------------------
-# The holding column is deliberately NOT in the config's managed `columns` list,
-# so the board may name it something else. Add the card either way and only then
-# try to set Status. Exit 71 means filed but placement failed; 79 is a paused run.
-#
-# A CARD WITH NO STATUS IS NOT HARMLESS, which the first version of this comment
-# claimed. Observed on a real board on 2026-08-20: the board's holding column was
-# called `Todo`, this script asked for `Backlog`, and every card it filed landed
-# with no Status at all. On a Kanban view that is not "visible" — it is in a
-# No Status group nobody opens, which is strictly worse than the wrong column.
-# So: try the requested name, then the known aliases, and only give up after all
-# of them miss.
-place_card() {
-  local item_id project_id field_json field_id option_id candidate
-  local -a candidates
-  python3 "$GITHUB_READ" --check || return $?
-  project_id=$(python3 "$GITHUB_READ" --kind scalar -- project view "$NUMBER" --owner "$OWNER" --format json --jq '.id') || return $?
-  item_id=$(sb_project_item_add "$NUMBER" "$OWNER" "$project_id" "$ISSUE_URL") || {
-    local rc=$?; [ "$rc" -eq 79 ] && return 79
-    python3 "$GITHUB_READ" --halt "Project item add outcome unknown for issue #${ISSUE_N}; reconcile before retrying"; return 79; }
-  field_json=$(python3 "$GITHUB_READ" --kind fields -- project field-list "$NUMBER" --owner "$OWNER" --format json) || return $?
-  field_id=$(echo "$field_json" | jq -r '.fields[] | select(.name=="Status") | .id')
-  # The requested name first, then the conventional aliases for "not started".
-  # Ordered by intent: a holding column beats Ready, because a card filed by a
-  # reviewer has no acceptance criteria and Ready feeds the build lane directly.
-  # The fallback chain runs DOWNWARD in commitment, never upward. A request for
-  # the holding column degrades to another holding column; it must never degrade
-  # into `Ready`, because `Ready` feeds the Builder lane and the whole reason a
-  # card was sent to a holding column is that nobody has written its criteria yet.
-  # (Briefly it did degrade upward, and a note-quality card would have been built
-  # on a board that happens to have no Backlog column — which is this repo's.)
-  if [ "$COLUMN" = "Ready" ]; then
-    candidates=("Ready" "Backlog" "Todo" "To do" "Triage" "Inbox")
-  else
-    candidates=("$COLUMN" "Backlog" "Todo" "To do" "Triage" "Inbox")
-  fi
-  for candidate in "${candidates[@]}"; do
-    option_id=$(echo "$field_json" | jq -r --arg c "$candidate" \
-      '.fields[] | select(.name=="Status") | .options[]? | select(.name==$c) | .id')
-    if [ -n "$option_id" ] && [ "$option_id" != "null" ]; then
-      [ "$candidate" = "$COLUMN" ] || \
-        echo "note: no '${COLUMN}' column on this board — filed #${ISSUE_N} into '${candidate}'" >&2
-      break
-    fi
-  done
-
-  if [ -n "$option_id" ] && [ "$option_id" != "null" ]; then
-    python3 "$GITHUB_READ" --check || return $?
-    gh project item-edit --id "$item_id" --project-id "$project_id" \
-      --field-id "$field_id" --single-select-option-id "$option_id" >/dev/null || { python3 "$GITHUB_READ" --halt "Project column move outcome unknown for issue #${ISSUE_N}; reconcile before retrying"; return 79; }
-  else
-    echo "warn: this board has no '${COLUMN}' column and none of the usual aliases" >&2
-    echo "warn: (Backlog, Todo, To do, Triage, Inbox) — #${ISSUE_N} is on the board with NO status," >&2
-    echo "warn: which means it will not appear in any column. Add a holding column or pass --column." >&2
-  fi
-}
 
 if ! place_card; then
   echo "$ISSUE_N"

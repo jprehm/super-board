@@ -97,7 +97,8 @@ case "$1 ${2:-}" in
     if [ -n "$jq_expr" ]; then echo "$hits" | jq -r "$jq_expr"; else echo "$hits"; fi ;;
   "api graphql")
     case "$*" in *projectItems*)
-      if [ -n "${ON_BOARD:-}" ]; then nodes='{"id":"PVTI_found","project":{"id":"PVT_stub"}}'; else nodes=''; fi
+      nodes=''
+      [ -z "${ON_BOARD:-}" ] || nodes='{"id":"PVTI_found","project":{"id":"PVT_stub"},"fieldValueByName":null}'
       echo "{\"data\":{\"resource\":{\"projectItems\":{\"nodes\":[${nodes}]}}}}"; exit 0 ;; esac
     if [ "${STUB_ROUTER_OUTAGE:-}" = 1 ]; then echo "HTTP 503" >&2; exit 1; fi
     if [ "${STUB_PAUSE_AFTER:-}" = "issue list" ]; then printf '{"reason":"paused during history"}\n' > "$SB_GITHUB_HALT_FILE"; fi
@@ -219,7 +220,8 @@ OUT=$(ITEMADD_EXISTS=1 ON_BOARD=1 run --adopt 55 --type feature --yes); RC=$?
 is  "adopt continues when the board lookup finds it" 0 "$RC"
 has "adopt sets Status on the found item" "$(cat "$GH_LOG")" "project item-edit --id PVTI_found"
 OUT=$(ITEMADD_EXISTS=1 run --adopt 55 --type feature --yes); RC=$?
-is  "adopt reports not placed when it is not on the board" 71 "$RC"
+is  "adopt that cannot be confirmed Placed halts" 79 "$RC"
+is  "as a Placement halt" "placed" "$(jq -r '.operation.kind' "$SB_GITHUB_HALT_FILE")"
 lacks "no Status write without an item" "$(cat "$GH_LOG")" "item-edit"
 rm -f "$SB_GITHUB_HALT_FILE"
 

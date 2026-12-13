@@ -150,16 +150,15 @@ for c in Backlog Todo "To do" Triage Inbox; do
 done
 [ -n "$HOLD" ] || die "project ${OWNER}/${NUMBER} has no holding column (Backlog, Todo, To do, Triage, Inbox) — refusing: the filers would fall back to Ready" 65
 
-place() { # $1 = issue url
-  local item_id project_id field_id option_id
+place() { # $1 = issue url, $2 = issue number
+  local project_id field_id option_id
   python3 "$GITHUB_READ" --check || return $?
-  project_id=$(gh project view "$NUMBER" --owner "$OWNER" --format json --jq '.id') || return 1
-  item_id=$(sb_project_item_add "$NUMBER" "$OWNER" "$project_id" "$1") || return $?
+  project_id=$(python3 "$GITHUB_READ" --kind scalar -- project view "$NUMBER" --owner "$OWNER" --format json --jq '.id') || return $?
   field_id=$(echo "$FIELDS" | jq -r '.fields[] | select(.name=="Status") | .id')
   option_id=$(echo "$FIELDS" | jq -r --arg c "$HOLD" '.fields[] | select(.name=="Status") | .options[] | select(.name==$c) | .id')
-  python3 "$GITHUB_READ" --check || return $?
-  gh project item-edit --id "$item_id" --project-id "$project_id" \
-    --field-id "$field_id" --single-select-option-id "$option_id" >/dev/null
+  sb_place "$NUMBER" "$OWNER" "$project_id" "$1" "$field_id" "$option_id" "$HOLD" || {
+    local rc=$?; [ "$rc" -eq 79 ] && return 79
+    sb_placement_halt "$2" "$1" "$project_id" "$OWNER" "$NUMBER" "$HOLD"; }
 }
 
 tag() { # $1 = issue number, rest = labels; best-effort
@@ -192,7 +191,7 @@ if [ -n "$ADOPT" ]; then
   if [ "$ON_BOARD" != 0 ]; then echo "$ADOPT"; exit 0; fi
   state begin "$ADOPT" || exit $?
   tag "$ADOPT" "$TYPE" "source:collect" ${EXTRA_LABELS[@]+"${EXTRA_LABELS[@]}"} || { RC=$?; echo "$ADOPT"; exit "$RC"; }
-  place "$URL" || { RC=$?; echo "$ADOPT"; [ "$RC" -eq 79 ] && exit 79; echo "warn: #${ADOPT} not placed in '${HOLD}'" >&2; exit 71; }
+  place "$URL" "$ADOPT" || { RC=$?; echo "$ADOPT"; [ "$RC" -eq 79 ] && exit 79; echo "warn: #${ADOPT} not placed in '${HOLD}'" >&2; exit 71; }
   state success "$ADOPT" || exit $?
   echo "$ADOPT"; exit 0
 fi

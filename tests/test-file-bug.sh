@@ -85,6 +85,9 @@ sed 's|  - b. Upload `fixtures/ten-rows.csv`|  - b. Upload → Submit|' "$WORK/g
 #   ITEMADD_EXISTS — item-add answers "Content already exists" and exits 1
 #   ON_BOARD      — the issue's projectItems lookup finds it on this project
 #   FAIL_LOOKUP   — the projectItems lookup fails
+#   ON_BOARD_FROM — the lookup finds it only from this read on (GitHub lagging)
+#   STATUS_NOW    — the found item's Status ("" = none)
+#   FAIL_EDIT     — `project item-edit` fails
 cat > "$WORK/gh" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$GH_LOG"
@@ -92,8 +95,12 @@ case "$1 ${2:-}" in
   "repo view")     case "$*" in *nameWithOwner*) echo "acme/app";; *) echo "acme";; esac ;;
   "api graphql") case "$*" in *projectItems*)
       [ -z "${FAIL_LOOKUP:-}" ] || { echo "HTTP 502" >&2; exit 1; }
-      other='{"id":"PVTI_other","project":{"id":"PVT_other"}}'
-      if [ -n "${ON_BOARD:-}" ]; then nodes="${other},{\"id\":\"PVTI_found\",\"project\":{\"id\":\"PVT_stub\"}}"; else nodes="$other"; fi
+      n=$(( $(cat "$GH_LOG.lookups" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$GH_LOG.lookups"
+      status=null; [ -z "${STATUS_NOW:-}" ] || status="{\"name\":\"${STATUS_NOW}\"}"
+      nodes='{"id":"PVTI_other","project":{"id":"PVT_other"},"fieldValueByName":{"name":"Done"}}'
+      if [ -n "${ON_BOARD:-}" ] && [ "$n" -ge "${ON_BOARD_FROM:-1}" ]; then
+        nodes="${nodes},{\"id\":\"PVTI_found\",\"project\":{\"id\":\"PVT_stub\"},\"fieldValueByName\":${status}}"
+      fi
       echo "{\"data\":{\"resource\":{\"projectItems\":{\"nodes\":[${nodes}]}}}}"; exit 0 ;; esac
     [ -z "${FAIL_DEDUPE:-}" ] || exit 1;
     if [ -n "${DEDUPE_HIT:-}" ]; then
@@ -124,7 +131,7 @@ case "$1 ${2:-}" in
       OPTS="${OPTS}{\"id\":\"opt_${o}\",\"name\":\"${o}\"},"
     done
     echo "{\"fields\":[{\"id\":\"FLD_status\",\"name\":\"Status\",\"options\":[${OPTS%,}]}]}" ;;
-  "project item-edit") exit 0 ;;
+  "project item-edit") [ -z "${FAIL_EDIT:-}" ] || exit 1; exit 0 ;;
   *) exit 0 ;;
 esac
 STUB
@@ -133,7 +140,7 @@ export PATH="$WORK:$PATH"
 export GH_LOG="$WORK/gh.log"
 export BODY_CAPTURE="$WORK/body-sent.md"
 
-run() { : > "$GH_LOG"; : > "$BODY_CAPTURE"; DEDUPE_HIT="${DEDUPE_HIT:-}" "$SCRIPT" "$@" 2>"$WORK/err"; }
+run() { : > "$GH_LOG"; rm -f "$GH_LOG.lookups"; : > "$BODY_CAPTURE"; DEDUPE_HIT="${DEDUPE_HIT:-}" "$SCRIPT" "$@" 2>"$WORK/err"; }
 code() { run "$@" >/dev/null; echo $?; }
 
 BASE=(--title "CSV upload silently drops rows" --body-file "$WORK/good.md")
@@ -194,7 +201,7 @@ OUT=$(STATUS_OPTS="Bug Triage" SUPER_QA_TARGET_OPTION_NAME="Triage" run "${BASE[
 has "honours SUPER_QA_TARGET_OPTION_NAME" "$(cat "$GH_LOG")" "opt_Triage"
 
 echo "── dedupe"
-OUT=$(DEDUPE_HIT="55" run "${BASE[@]}" --fingerprint "imports|tc-1|silent-drop" --iter 4)
+OUT=$(ON_BOARD=1 STATUS_NOW=Bug DEDUPE_HIT="55" run "${BASE[@]}" --fingerprint "imports|tc-1|silent-drop" --iter 4)
 is    "returns the existing issue"   "55" "$OUT"
 has   "comments the new sighting"    "$(cat "$GH_LOG")" "issue comment 55"
 hasnt "files no duplicate card"      "$(cat "$GH_LOG")" "issue create"
@@ -203,7 +210,7 @@ echo "── uncertain placement pauses and preserves the created issue"
 OUT=$(FAIL_ITEMADD=1 run "${BASE[@]}"; echo "rc=$?")
 has "number still reaches stdout" "$OUT" "77"
 has "signals promote failure"     "$OUT" "rc=79"
-has "says reconciliation is needed" "$(cat "$WORK/err")" "reconcile before retrying"
+has "says the issue is not Placed" "$(cat "$SB_GITHUB_HALT_FILE")" "is not Placed"
 
 echo "── required-read and uncertain-write failure"
 rm -f "$SB_GITHUB_HALT_FILE"
@@ -212,7 +219,7 @@ is "three failed dedupe reads halt" 79 "$RC"
 case "$(cat "$GH_LOG")" in *"issue create"*|*"issue comment"*) bad "unreadable dedupe never writes" "no writes" "write attempted" ;; *) ok "unreadable dedupe never writes" ;; esac
 is "three dedupe attempts" 3 "$(grep -c '^api graphql' "$GH_LOG")"
 rm -f "$SB_GITHUB_HALT_FILE"
-OUT=$(FAIL_COMMENT=1 DEDUPE_HIT=301 run --title "Write outage" --body-file "$WORK/good.md" --fingerprint "outage|test"); RC=$?
+OUT=$(ON_BOARD=1 STATUS_NOW=Backlog FAIL_COMMENT=1 DEDUPE_HIT=301 run --title "Write outage" --body-file "$WORK/good.md" --fingerprint "outage|test"); RC=$?
 is "uncertain comment outcome halts" 79 "$RC"
 is "comment is attempted once" 1 "$(grep -c '^issue comment' "$GH_LOG")"
 is "failed comment does not report success ID" "" "$OUT"
@@ -228,11 +235,35 @@ rm -f "$SB_GITHUB_HALT_FILE"
 OUT=$(ITEMADD_EXISTS=1 run "${BASE[@]}" --fingerprint "race|missing"); RC=$?
 is  "not on this project still halts" 79 "$RC"
 has "number still reaches stdout" "$OUT" "77"
-has "halt keeps the reconcile reason" "$(cat "$SB_GITHUB_HALT_FILE" 2>/dev/null)" "Project item add outcome unknown"
+has "halt keeps the reconcile reason" "$(cat "$SB_GITHUB_HALT_FILE" 2>/dev/null)" "is not Placed"
 rm -f "$SB_GITHUB_HALT_FILE"
 OUT=$(ITEMADD_EXISTS=1 FAIL_LOOKUP=1 run "${BASE[@]}" --fingerprint "race|lookup"); RC=$?
 is  "failed lookup halts" 79 "$RC"
 is  "halt file written" "yes" "$([ -e "$SB_GITHUB_HALT_FILE" ] && echo yes || echo no)"
+rm -f "$SB_GITHUB_HALT_FILE"
+
+echo "── Placed: Status read-back, an existing Status, the halt, and an unfinished filing"
+halt_kind() { jq -r '.operation.kind // "null"' "$SB_GITHUB_HALT_FILE" 2>/dev/null || echo none; }
+rm -f "$SB_GITHUB_HALT_FILE"
+OUT=$(ITEMADD_EXISTS=1 ON_BOARD=1 ON_BOARD_FROM=2 run "${BASE[@]}" --fingerprint "placed|lag"); RC=$?
+is    "a lookup that trails the auto-add is read again" 0 "$RC"
+OUT=$(ITEMADD_EXISTS=1 ON_BOARD=1 STATUS_NOW=QA run "${BASE[@]}" --fingerprint "placed|status"); RC=$?
+is    "an item that already has a Status is Placed" 0 "$RC"
+hasnt "it is never moved" "$(cat "$GH_LOG")" "item-edit"
+OUT=$(FAIL_EDIT=1 ON_BOARD=1 STATUS_NOW=Bug run "${BASE[@]}" --fingerprint "placed|landed"); RC=$?
+is  "a failed Status write that landed carries on" 0 "$RC"
+is  "no halt when the read-back matches" "none" "$(halt_kind)"
+OUT=$(FAIL_EDIT=1 ON_BOARD=1 STATUS_NOW=Ready run "${BASE[@]}" --fingerprint "placed|lost"); RC=$?
+is  "a Status write that read back another column halts" 79 "$RC"
+is  "as a Placement halt" "placed" "$(halt_kind)"
+has "the halt names the place command" "$(jq -r .reason "$SB_GITHUB_HALT_FILE")" "--column \"Bug\""
+rm -f "$SB_GITHUB_HALT_FILE"
+OUT=$(DEDUPE_HIT=55 run "${BASE[@]}" --fingerprint "imports|tc-1|silent-drop"); RC=$?
+is    "a re-run finishes an unfinished filing" 0 "$RC"
+is    "and returns the existing issue" "55" "$OUT"
+has   "it adds the existing issue to the board" "$(cat "$GH_LOG")" "--url https://github.com/acme/app/issues/55"
+hasnt "with no sighting comment" "$(cat "$GH_LOG")" "issue comment"
+hasnt "and no new issue" "$(cat "$GH_LOG")" "issue create"
 rm -f "$SB_GITHUB_HALT_FILE"
 
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
