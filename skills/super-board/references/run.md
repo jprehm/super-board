@@ -938,6 +938,17 @@ Suspected causes:
 
 **Required behavior:** check the shared halt record before a column move, attempt the mutation once, and preserve `move-mutation-result: ok|unknown|skipped` in the handoff. An uncertain outcome pauses the run for read-only reconciliation; it must never trigger blind replay.
 
+**Placement halt (the filers).** `super-review-file-refactor.sh`, `super-qa-file-bug.sh` and
+`super-collect-file.sh --adopt` settle a failed `item-add` or Status write by reading the issue's
+project items, never by the exit code or the message ("Content already exists in this project"
+is normal). They halt only when the filed issue cannot be confirmed **Placed**: on the Project
+with a Status. That halt records a read-only check, not `operation: null`, and its reason is two
+lines for the 🙋 Operator: `super-board-project-item.sh place …` (adds the issue, sets an empty
+Status, never moves a card that has one), then `super-board-github-read.py --resume`, which
+clears the halt only once the issue is Placed. The orchestrator never runs `place`. Re-running
+a filer is also safe: an open fingerprint match that is not Placed is finished, with no
+sighting comment. Core ADR-0011.
+
 ### Known issue — lane-zombie workers (added 2026-05-24, auto-remediated)
 
 **Symptom seen on fitbox-v4 first run:** a Tester worker successfully moved #81 QA → Review and the Reviewer subsequently merged it to Done — but the original Tester's `claude -p` process kept running for 30+ minutes afterward. The dispatcher's `lane_idle()` check uses `kill -0` on the lane PID and saw the zombie as "still busy," so the QA lane never re-dispatched. By the time it was noticed, the QA column had grown 1 → 2 → 3 cards with no Tester picking them up.

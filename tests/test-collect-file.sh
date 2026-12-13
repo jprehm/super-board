@@ -96,6 +96,10 @@ case "$1 ${2:-}" in
     case "$*" in *"--state open"*) hits=$(echo "$hits" | jq '[.[] | select(.state == "OPEN")]');; esac
     if [ -n "$jq_expr" ]; then echo "$hits" | jq -r "$jq_expr"; else echo "$hits"; fi ;;
   "api graphql")
+    case "$*" in *projectItems*)
+      nodes=''
+      [ -z "${ON_BOARD:-}" ] || nodes='{"id":"PVTI_found","project":{"id":"PVT_stub"},"fieldValueByName":null}'
+      echo "{\"data\":{\"resource\":{\"projectItems\":{\"nodes\":[${nodes}]}}}}"; exit 0 ;; esac
     if [ "${STUB_ROUTER_OUTAGE:-}" = 1 ]; then echo "HTTP 503" >&2; exit 1; fi
     if [ "${STUB_PAUSE_AFTER:-}" = "issue list" ]; then printf '{"reason":"paused during history"}\n' > "$SB_GITHUB_HALT_FILE"; fi
     hits="${STUB_HITS:-[]}"
@@ -108,7 +112,9 @@ case "$1 ${2:-}" in
   "project item-list")
     if [ -n "${STUB_BOARD:-}" ]; then echo "$STUB_BOARD"; else echo '{"totalCount":0,"items":[]}'; fi ;;
   "project list")  echo '{"projects":[{"number":7,"title":"Board"}]}' ;;
-  "project item-add") echo "PVTI_stub" ;;
+  "project item-add")
+    [ -n "${ITEMADD_EXISTS:-}" ] && { echo "GraphQL: Content already exists in this project (addProjectV2ItemById)" >&2; exit 1; }
+    echo "PVTI_stub" ;;
   "project view")  echo "PVT_stub" ;;
   "project field-list")
     OPTS=""
@@ -207,6 +213,17 @@ OUT=$(run --adopt 55 --type feature --yes)
 is  "adopt returns the issue" "55" "$OUT"
 lacks "adopt files nothing new" "$(cat "$GH_LOG")" "issue create"
 has "adopt places in Backlog"  "$(cat "$GH_LOG")" "opt_Backlog"
+
+echo "── adopt when item-add says already exists"
+rm -f "$SB_GITHUB_HALT_FILE"
+OUT=$(ITEMADD_EXISTS=1 ON_BOARD=1 run --adopt 55 --type feature --yes); RC=$?
+is  "adopt continues when the board lookup finds it" 0 "$RC"
+has "adopt sets Status on the found item" "$(cat "$GH_LOG")" "project item-edit --id PVTI_found"
+OUT=$(ITEMADD_EXISTS=1 run --adopt 55 --type feature --yes); RC=$?
+is  "adopt that cannot be confirmed Placed halts" 79 "$RC"
+is  "as a Placement halt" "placed" "$(jq -r '.operation.kind' "$SB_GITHUB_HALT_FILE")"
+lacks "no Status write without an item" "$(cat "$GH_LOG")" "item-edit"
+rm -f "$SB_GITHUB_HALT_FILE"
 
 echo "── duplicate and adopt stop when the repository is paused"
 for path in duplicate adopt; do

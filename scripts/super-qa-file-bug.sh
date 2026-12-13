@@ -146,6 +146,7 @@ fi
 
 GITHUB_READ="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/super-board-github-read.py"
 python3 "$GITHUB_READ" --check || exit $?
+source "$(dirname "$GITHUB_READ")/super-board-project-item.sh" || { echo "error: super-board-project-item.sh is missing beside this script; re-run install.sh" >&2; exit 70; }
 
 # --- project resolution -----------------------------------------------------
 OWNER="${SUPER_QA_PROJECT_OWNER:-}"
@@ -162,6 +163,44 @@ NUMBER=$(echo "$PROJECT_LIST" | jq -r --arg t "$PROJECT_TITLE" \
 # different things, and QA cards would enter a lane that never expects them.
 [ -n "$NUMBER" ] || die "no project titled '${PROJECT_TITLE}' under ${OWNER} — create one, or set SUPER_QA_PROJECT_TITLE" 70
 
+# --- promote onto the board -------------------------------------------------
+# Once the issue exists its number goes to stdout no matter what: exit 71 tells
+# the caller "filed, needs a manual move" rather than losing it.
+# Defined before dedupe, which uses it to finish an earlier filing that was never Placed.
+promote() {
+  local project_id field_json field_id option_id="" candidate column=""
+  python3 "$GITHUB_READ" --check || return $?
+  project_id="$PROJECT_ID"; field_json="$FIELD_JSON"
+  field_id=$(echo "$field_json" | jq -r '.fields[] | select(.name=="Status") | .id')
+  # The requested name first, then the conventional aliases. A QA bug arrives
+  # WITH a repro and evidence, so Ready is an honest fallback for it — unlike a
+  # reviewer-filed refactor, which has neither and must wait for lint.
+  #
+  # Without this, a board whose columns do not include `Bug` lost every finding
+  # to exit 71. Observed on a real board on 2026-08-20, whose Status options are
+  # Todo/Ready/Building/QA/Review/Done/Blocked — no `Bug` among them.
+  for candidate in "$TARGET_COLUMN" Bug Ready Todo Backlog Triage; do
+    option_id=$(echo "$field_json" | jq -r --arg c "$candidate" \
+      '.fields[] | select(.name=="Status") | .options[]? | select(.name==$c) | .id')
+    if [ -n "$option_id" ] && [ "$option_id" != "null" ]; then
+      column="$candidate"
+      [ "$candidate" = "$TARGET_COLUMN" ] || \
+        echo "note: no '${TARGET_COLUMN}' column on this board — filed the bug into '${candidate}'" >&2
+      break
+    fi
+    option_id=""
+  done
+  sb_place "$NUMBER" "$OWNER" "$project_id" "$ISSUE_URL" "$field_id" "$option_id" "$column" || {
+    local rc=$?; [ "$rc" -eq 79 ] && return 79
+    sb_placement_halt "$ISSUE_N" "$ISSUE_URL" "$project_id" "$OWNER" "$NUMBER" "${column:-$TARGET_COLUMN}"; return 79; }
+  [ -n "$option_id" ] || { echo "warn: no '${TARGET_COLUMN}' column and no alias (Bug, Ready, Todo, Backlog, Triage) on the Status field" >&2; return 1; }
+}
+
+# Read the board before anything is filed: a read that halts after the issue exists
+# would record a plain read, and --resume would clear it with the issue not Placed.
+PROJECT_ID=$(python3 "$GITHUB_READ" --kind scalar -- project view "$NUMBER" --owner "$OWNER" --format json --jq '.id') || exit $?
+FIELD_JSON=$(python3 "$GITHUB_READ" --kind fields -- project field-list "$NUMBER" --owner "$OWNER" --format json) || exit $?
+
 # --- dedupe -----------------------------------------------------------------
 REPO_NAME="${SUPER_QA_REPO:-}"
 if [ -z "$REPO_NAME" ]; then
@@ -173,6 +212,17 @@ EXISTING=$(printf '%s' "$ISSUES_JSON" | jq -r --arg fingerprint "$FINGERPRINT" '
 
 
 if [ -n "$EXISTING" ]; then
+  # An open match that is not Placed is an earlier filing that never finished (a
+  # Placement halt, then a re-run): finish it, with no sighting comment (ADR-0011).
+  ISSUE_N="$EXISTING"; ISSUE_URL="https://github.com/${REPO_NAME}/issues/${EXISTING}"
+  RC=0; sb_is_placed "$ISSUE_URL" "$PROJECT_ID" || RC=$?
+  [ "$RC" -ne 79 ] || { echo "$EXISTING"; exit 79; }
+  if [ "$RC" -ne 0 ]; then
+    RC=0; promote || RC=$?
+    echo "$EXISTING"
+    [ "$RC" -eq 0 ] || [ "$RC" -eq 79 ] || RC=71
+    exit "$RC"
+  fi
   python3 "$GITHUB_READ" --check || exit $?
   gh issue comment "$EXISTING" "${REPO_FLAG[@]}" --body "Seen again${ITER:+ on iteration ${ITER}}.
 
@@ -251,38 +301,6 @@ ISSUE_URL=$(gh issue create "${REPO_FLAG[@]}" --title "$FULL_TITLE" --body-file 
   || { python3 "$GITHUB_READ" --halt "Issue creation response failed; reconcile fingerprint ${FINGERPRINT} before retrying"; exit 79; }
 ISSUE_N=$(basename "$ISSUE_URL")
 
-# --- promote onto the board -------------------------------------------------
-# Past this point the issue exists, so the number goes to stdout no matter what:
-# exit 71 tells the caller "filed, needs a manual move" rather than losing it.
-promote() {
-  local item_id project_id field_json field_id option_id
-  python3 "$GITHUB_READ" --check || return $?
-  item_id=$(gh project item-add "$NUMBER" --owner "$OWNER" --url "$ISSUE_URL" --format json --jq '.id') || { python3 "$GITHUB_READ" --halt "Project item add outcome unknown for issue #${ISSUE_N}; reconcile before retrying"; return 79; }
-  project_id=$(python3 "$GITHUB_READ" --kind scalar -- project view "$NUMBER" --owner "$OWNER" --format json --jq '.id') || return $?
-  field_json=$(python3 "$GITHUB_READ" --kind fields -- project field-list "$NUMBER" --owner "$OWNER" --format json) || return $?
-  field_id=$(echo "$field_json" | jq -r '.fields[] | select(.name=="Status") | .id')
-  # The requested name first, then the conventional aliases. A QA bug arrives
-  # WITH a repro and evidence, so Ready is an honest fallback for it — unlike a
-  # reviewer-filed refactor, which has neither and must wait for lint.
-  #
-  # Without this, a board whose columns do not include `Bug` lost every finding
-  # to exit 71. Observed on a real board on 2026-08-20, whose Status options are
-  # Todo/Ready/Building/QA/Review/Done/Blocked — no `Bug` among them.
-  local candidate
-  for candidate in "$TARGET_COLUMN" Bug Ready Todo Backlog Triage; do
-    option_id=$(echo "$field_json" | jq -r --arg c "$candidate" \
-      '.fields[] | select(.name=="Status") | .options[]? | select(.name==$c) | .id')
-    if [ -n "$option_id" ] && [ "$option_id" != "null" ]; then
-      [ "$candidate" = "$TARGET_COLUMN" ] || \
-        echo "note: no '${TARGET_COLUMN}' column on this board — filed the bug into '${candidate}'" >&2
-      break
-    fi
-  done
-  [ -n "$option_id" ] && [ "$option_id" != "null" ] || { echo "warn: no '${TARGET_COLUMN}' column and no alias (Bug, Ready, Todo, Backlog, Triage) on the Status field" >&2; return 1; }
-  python3 "$GITHUB_READ" --check || return $?
-  gh project item-edit --id "$item_id" --project-id "$project_id" \
-    --field-id "$field_id" --single-select-option-id "$option_id" >/dev/null || { python3 "$GITHUB_READ" --halt "Project column move outcome unknown for issue #${ISSUE_N}; reconcile before retrying"; return 79; }
-}
 
 if promote; then
   echo "$ISSUE_N"
