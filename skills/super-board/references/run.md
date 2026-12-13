@@ -885,8 +885,10 @@ The loop exits cleanly when:
 ## Run manifest
 
 ```
-docs/super-board/runs/<YYYY-MM-DD>-<slug>.md
+.claude/super-board/runs/<YYYY-MM-DD>-<slug>.md
 ```
+
+Each Host keeps its own manifest in per-machine state and never commits it, so Hosts running the same board never write one file (ADR-0010). The board and the card and PR comments are the shared record. QA evidence stays under `docs/super-board/runs/issue-<N>-qa-v<N>/`.
 
 Records: config used, columns, target, per-card history (claim → completion → next column with evidence links), halt gates, final counts, per-lane wall-clock, resume command.
 

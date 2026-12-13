@@ -103,12 +103,16 @@ fi
 python3 "$(dirname "$SB_GITHUB_READ")/super-board-verification-ready.py" --config "$CONFIG_PATH"
 
 RUN_DATE=$(date +%Y-%m-%d)
-RUN_MANIFEST="docs/super-board/runs/${RUN_DATE}-${CONFIG_SLUG}.md"
+# Per-machine state, not the committed runs dir: every Host keeps its own manifest (ADR-0010).
+RUN_MANIFEST_DIR=".claude/super-board/runs"
+RUN_MANIFEST="${RUN_MANIFEST_DIR}/${RUN_DATE}-${CONFIG_SLUG}.md"
 # Per-worker logs (issue #13). Workers used to be spawned with >/dev/null, so the run
 # log could never show what a worker was doing during a 13-minute silence.
 WORKER_LOG_DIR="docs/super-board/runs/${RUN_DATE}-${CONFIG_SLUG}-workers"
 INFLIGHT_DIR=".claude/super-board/inflight"
-mkdir -p "docs/super-board/runs" "$WORKER_LOG_DIR" .claude/worktrees "$INFLIGHT_DIR"
+mkdir -p "$RUN_MANIFEST_DIR" "$WORKER_LOG_DIR" .claude/worktrees "$INFLIGHT_DIR"
+# Repos onboarded before runs/ joined the ignore list still never commit a manifest.
+[ -e "$RUN_MANIFEST_DIR/.gitignore" ] || printf '*\n' > "$RUN_MANIFEST_DIR/.gitignore"
 fi  # end non-lib-only setup
 
 # Defaults so the helpers below are safe to source under `set -u` in lib-only mode.

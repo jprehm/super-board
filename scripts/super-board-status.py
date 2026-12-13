@@ -336,6 +336,14 @@ def valid_slug(slug: str) -> bool:
     return bool(_SLUG_RE.match(slug))
 
 
+# Not paths.runs_dir: see super-board-run.sh (ADR-0010).
+MANIFEST_DIR = Path(".claude/super-board/runs")
+
+
+def manifest_path(config_slug: str, run_date: str) -> Path:
+    return MANIFEST_DIR / f"{run_date}-{config_slug}.md"
+
+
 def resolve_config_slug(argv: list[str]) -> str:
     if len(argv) > 1 and argv[1]:
         return argv[1]
@@ -511,9 +519,8 @@ def main() -> int:
     cfg = json.loads(config_path.read_text())
     project_owner: str = cfg["project"]["owner"]
     project_number: int = int(cfg["project"]["number"])
-    runs_dir = cfg.get("paths", {}).get("runs_dir", "docs/super-board/runs")
     run_date = datetime.date.today().isoformat()
-    manifest_path = Path(runs_dir) / f"{run_date}-{config_slug}.md"
+    manifest = manifest_path(config_slug, run_date)
 
     # ── fetch project items (paginated) ──
     def fetch_page(after: str | None) -> dict[str, Any]:
@@ -583,7 +590,7 @@ def main() -> int:
         reasons[n] = body[:4000]
 
     # ── parse manifest ──
-    manifest_text = manifest_path.read_text() if manifest_path.is_file() else ""
+    manifest_text = manifest.read_text() if manifest.is_file() else ""
     now_epoch = int(time.time())
     state = parse_manifest(manifest_text, run_date)
     inflight = state["inflight"]
@@ -706,7 +713,7 @@ def main() -> int:
 
     # ── recent events ──
     print()
-    print("▎Recent  (last 5 manifest events)")
+    print("▎Recent  (last 5 manifest events, this Host)")
     if not recents:
         print("   (no manifest events yet)")
     else:

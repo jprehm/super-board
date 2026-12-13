@@ -39,7 +39,7 @@ only this run's evidence in that directory. The receipt contains:
 | `outcome` | `completed` |
 | `selected_issues` | Unique positive issue numbers selected for this run; at most 100 |
 | `active_workers`, `pending` | Empty lists, established by final reconciliation |
-| `manifest` | Existing nonempty current-run manifest path |
+| `manifest` | Existing nonempty excerpt of this Host's run manifest, saved inside the run directory (the manifest itself stays in `.claude/super-board/runs/`) |
 | `cards` | Exactly one entry per selected issue |
 | Each card | `number`, `state: "merged"`, positive `pr`, concrete `pr_url`, actual 40-character `reviewed_head_sha` and `merge_sha`, nonempty `evidence_files` |
 

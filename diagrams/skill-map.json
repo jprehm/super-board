@@ -303,7 +303,7 @@
       "id": "run-manifest",
       "label": "run manifest",
       "kind": "board",
-      "what": "Per-run ledger at `docs/super-board/runs/<date>-<slug>.md`, one line per card per wave.",
+      "what": "Per-run, per-Host ledger at `.claude/super-board/runs/<date>-<slug>.md` (never committed), one line per card per wave.",
       "when": "Appended during each wave's reconcile step.",
       "how": "Each line records card, lanes run, final status, column and detail: `| #N | <lanesRun> | <finalStatus> | <column> | <detail> |`.",
       "source": [
