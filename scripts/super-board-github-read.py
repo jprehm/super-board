@@ -169,6 +169,17 @@ def halt(reason, attempts, operation=None, card=None, board=True):
     raise (CardHalted if scoped else ReadHalted)(reason)
 
 
+PLACED_QUERY = ('query($url:URI!){resource(url:$url){... on Issue{projectItems(first:100){nodes{id project{id} '
+                'fieldValueByName(name:"Status"){... on ProjectV2ItemFieldSingleSelectValue{name}}}}}}}')
+
+
+def placement_operation(url, project_id):
+    """The read-only check a Placement halt records: --resume replays it, so the halt clears
+    only once the issue is on this project with a Status. --resume never repairs placement."""
+    return {'args': ['api', 'graphql', '-f', f'url={url}', '-f', f'query={PLACED_QUERY}'],
+            'kind': 'placed', 'meta': {'project_id': project_id}}
+
+
 def read_only(args):
     if len(args) < 2:
         return False
@@ -476,6 +487,12 @@ def validate(text, kind, meta=None):
                 require(entry.get('stateReason') in ('COMPLETED', 'NOT_PLANNED', 'REOPENED', None) and 'stateReason' in entry, 'closed issue reason missing')
     elif kind == 'object':
         require(isinstance(value, dict) and bool(value), 'required object missing')
+    elif kind == 'placed':
+        require(isinstance(meta, dict) and meta.get('project_id'), 'placed check needs meta project_id')
+        nodes = ((((value.get('data') or {}).get('resource') or {}).get('projectItems') or {}).get('nodes')) or []
+        status = [((n.get('fieldValueByName') or {}).get('name')) for n in nodes
+                  if (n.get('project') or {}).get('id') == meta['project_id']]
+        require(any(status), 'issue is not Placed: not on this project, or no Status')
     elif kind == 'array':
         require(isinstance(value, list), 'required list missing')
     return value
@@ -533,7 +550,7 @@ def local_pr_diff(args, recovering=False, card=None):
             subprocess.run(['git', 'update-ref', '-d', f'{refs}/{side}'], capture_output=True, cwd=repo_path())
 
 
-def read(args, kind='json', meta=None, recovering=False, card=None):
+def read(args, kind='json', meta=None, recovering=False, card=None, halt_operation=None):
     if not read_only(args):
         raise ValueError('retry helper accepts read-only GitHub commands only')
     # A diff read with no meta is the caller's malformed read, not missing evidence:
@@ -549,7 +566,8 @@ def read(args, kind='json', meta=None, recovering=False, card=None):
                          f'the run continues. Valid form: {GRAPHQL_FORM}')
     if not recovering:
         check_halt(card)
-    operation = {'args': args, 'kind': kind, 'meta': meta}
+    # A placement lookup that fails halts as a Placement halt, so --resume checks the outcome.
+    operation = halt_operation or {'args': args, 'kind': kind, 'meta': meta}
     board = False  # some attempt failed for a cause every lane shares
     last = 'GitHub read failed'
     shape_only = True  # every attempt reached GitHub and got a payload of the wrong shape
@@ -659,12 +677,14 @@ def resume(path, command, kind, meta_file, card=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--kind', choices=('json','scalar','issue-number','head','state','diff','metadata','items','issues','issue-history','quota','projects','project','fields','status-field','permission','comments','approval','merge-state','body','dedupe','prs-open','prs-merged','issues-closed','issue','object','array','checks'))
+    parser.add_argument('--kind', choices=('json','scalar','issue-number','head','state','diff','metadata','items','issues','issue-history','quota','projects','project','fields','status-field','permission','comments','approval','merge-state','body','dedupe','prs-open','prs-merged','issues-closed','issue','object','array','checks','placed'))
     parser.add_argument('--issue-history', help='complete paginated all-state issue history for owner/name')
     parser.add_argument('--meta')
     parser.add_argument('--check', action='store_true')
     parser.add_argument('--halt', help='record an unresolved mutation outcome and stop; never retry it')
     parser.add_argument('--resume', action='store_true')
+    parser.add_argument('--placement', metavar='ISSUE_URL', help='with --halt or a read: halt as a Placement halt for this issue')
+    parser.add_argument('--project-id', help='the project node id --placement checks')
     parser.add_argument('--card', type=int, help='issue this lane works; a lane-only read failure halts just this card')
     parser.add_argument('--card-halts', action='store_true', help='print live card markers as JSON')
     parser.add_argument('--hold-card', type=int, help='stop this card with --reason, as a card marker; --resume --card clears it')
@@ -675,6 +695,9 @@ def main():
     command = args.command[1:] if args.command[:1] == ['--'] else args.command
     if args.card is not None and args.card < 1:
         parser.error('--card needs a positive issue number')
+    if bool(args.placement) != bool(args.project_id):
+        parser.error('--placement and --project-id go together')
+    placement = placement_operation(args.placement, args.project_id) if args.placement else None
     if args.hold_card is not None:
         if args.hold_card < 1 or not args.reason:
             parser.error('--hold-card needs a positive issue number and --reason')
@@ -687,7 +710,7 @@ def main():
         return 0
     try:
         if args.halt:
-            halt(args.halt, 1)
+            halt(args.halt, 1, placement)
         if args.card_halts:
             print(json.dumps(card_halts()))
             return 0
@@ -706,7 +729,7 @@ def main():
             print(json.dumps([n for page in pages for n in page['data']['repository']['issues']['nodes']]))
             return 0
         meta = json.loads(Path(args.meta).read_text()) if args.meta else None
-        output, _ = read(command, args.kind or 'json', meta, card=args.card)
+        output, _ = read(command, args.kind or 'json', meta, card=args.card, halt_operation=placement)
         sys.stdout.write(output)
         return 0
     except CardHalted as error:
