@@ -98,6 +98,7 @@ fi
 # Router-owned duplicate/adopt writes share the same halt as the child filers.
 GITHUB_READ="$BIN/super-board-github-read.py"
 python3 "$GITHUB_READ" --check || exit $?
+source "$BIN/super-board-project-item.sh" || { echo "error: super-board-project-item.sh is missing beside this script; re-run install.sh" >&2; exit 70; }
 REPO_NAME="${REPO_FLAG[1]:-}"
 if [ -z "$REPO_NAME" ]; then
   REPO_NAME=$(python3 "$GITHUB_READ" --kind scalar -- repo view --json nameWithOwner --jq .nameWithOwner) || exit $?
@@ -152,9 +153,8 @@ done
 place() { # $1 = issue url
   local item_id project_id field_id option_id
   python3 "$GITHUB_READ" --check || return $?
-  item_id=$(gh project item-add "$NUMBER" --owner "$OWNER" --url "$1" --format json --jq '.id') || return 1
-  python3 "$GITHUB_READ" --check || return $?
   project_id=$(gh project view "$NUMBER" --owner "$OWNER" --format json --jq '.id') || return 1
+  item_id=$(sb_project_item_add "$NUMBER" "$OWNER" "$project_id" "$1") || return $?
   field_id=$(echo "$FIELDS" | jq -r '.fields[] | select(.name=="Status") | .id')
   option_id=$(echo "$FIELDS" | jq -r --arg c "$HOLD" '.fields[] | select(.name=="Status") | .options[] | select(.name==$c) | .id')
   python3 "$GITHUB_READ" --check || return $?

@@ -107,6 +107,7 @@ fi
 
 GITHUB_READ="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/super-board-github-read.py"
 python3 "$GITHUB_READ" --check || exit $?
+source "$(dirname "$GITHUB_READ")/super-board-project-item.sh" || { echo "error: super-board-project-item.sh is missing beside this script; re-run install.sh" >&2; exit 70; }
 
 # --- dedupe -----------------------------------------------------------------
 # The fingerprint is stamped into the body as an HTML comment so it survives
@@ -238,8 +239,10 @@ place_card() {
   local item_id project_id field_json field_id option_id candidate
   local -a candidates
   python3 "$GITHUB_READ" --check || return $?
-  item_id=$(gh project item-add "$NUMBER" --owner "$OWNER" --url "$ISSUE_URL" --format json --jq '.id') || { python3 "$GITHUB_READ" --halt "Project item add outcome unknown for issue #${ISSUE_N}; reconcile before retrying"; return 79; }
   project_id=$(python3 "$GITHUB_READ" --kind scalar -- project view "$NUMBER" --owner "$OWNER" --format json --jq '.id') || return $?
+  item_id=$(sb_project_item_add "$NUMBER" "$OWNER" "$project_id" "$ISSUE_URL") || {
+    local rc=$?; [ "$rc" -eq 79 ] && return 79
+    python3 "$GITHUB_READ" --halt "Project item add outcome unknown for issue #${ISSUE_N}; reconcile before retrying"; return 79; }
   field_json=$(python3 "$GITHUB_READ" --kind fields -- project field-list "$NUMBER" --owner "$OWNER" --format json) || return $?
   field_id=$(echo "$field_json" | jq -r '.fields[] | select(.name=="Status") | .id')
   # The requested name first, then the conventional aliases for "not started".

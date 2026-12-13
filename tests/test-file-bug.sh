@@ -82,12 +82,20 @@ sed 's|  - b. Upload `fixtures/ten-rows.csv`|  - b. Upload → Submit|' "$WORK/g
 #   PROJECTS      — titles `project list` reports
 #   STATUS_OPTS   — Status option names on the board
 #   FAIL_ITEMADD  — non-empty makes `project item-add` fail
+#   ITEMADD_EXISTS — item-add answers "Content already exists" and exits 1
+#   ON_BOARD      — the issue's projectItems lookup finds it on this project
+#   FAIL_LOOKUP   — the projectItems lookup fails
 cat > "$WORK/gh" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$GH_LOG"
 case "$1 ${2:-}" in
   "repo view")     case "$*" in *nameWithOwner*) echo "acme/app";; *) echo "acme";; esac ;;
-  "api graphql") [ -z "${FAIL_DEDUPE:-}" ] || exit 1;
+  "api graphql") case "$*" in *projectItems*)
+      [ -z "${FAIL_LOOKUP:-}" ] || { echo "HTTP 502" >&2; exit 1; }
+      other='{"id":"PVTI_other","project":{"id":"PVT_other"}}'
+      if [ -n "${ON_BOARD:-}" ]; then nodes="${other},{\"id\":\"PVTI_found\",\"project\":{\"id\":\"PVT_stub\"}}"; else nodes="$other"; fi
+      echo "{\"data\":{\"resource\":{\"projectItems\":{\"nodes\":[${nodes}]}}}}"; exit 0 ;; esac
+    [ -z "${FAIL_DEDUPE:-}" ] || exit 1;
     if [ -n "${DEDUPE_HIT:-}" ]; then
       hits=$(jq -n --argjson n "$DEDUPE_HIT" '[{number:$n,state:"OPEN",body:"imports|tc-1|silent-drop OrderIntake|shallow outage|test"}]')
     else hits='[]'; fi
@@ -107,6 +115,7 @@ case "$1 ${2:-}" in
     echo "{\"projects\":[${P%,}]}" ;;
   "project item-add")
     [ -n "${FAIL_ITEMADD:-}" ] && exit 1
+    [ -n "${ITEMADD_EXISTS:-}" ] && { echo "GraphQL: Content already exists in this project (addProjectV2ItemById)" >&2; exit 1; }
     echo "PVTI_stub" ;;
   "project view") echo "PVT_stub" ;;
   "project field-list")
@@ -207,6 +216,24 @@ OUT=$(FAIL_COMMENT=1 DEDUPE_HIT=301 run --title "Write outage" --body-file "$WOR
 is "uncertain comment outcome halts" 79 "$RC"
 is "comment is attempted once" 1 "$(grep -c '^issue comment' "$GH_LOG")"
 is "failed comment does not report success ID" "" "$OUT"
+
+echo "── item-add says already exists: the board lookup decides (keystone-api #1901, #1937)"
+rm -f "$SB_GITHUB_HALT_FILE"
+OUT=$(ITEMADD_EXISTS=1 ON_BOARD=1 run "${BASE[@]}" --fingerprint "race|found"); RC=$?
+is  "already on the board continues" 0 "$RC"
+is  "returns the issue" "77" "$OUT"
+has "sets Status on this project's item" "$(cat "$GH_LOG")" "project item-edit --id PVTI_found"
+is  "no halt written" "no" "$([ -e "$SB_GITHUB_HALT_FILE" ] && echo yes || echo no)"
+rm -f "$SB_GITHUB_HALT_FILE"
+OUT=$(ITEMADD_EXISTS=1 run "${BASE[@]}" --fingerprint "race|missing"); RC=$?
+is  "not on this project still halts" 79 "$RC"
+has "number still reaches stdout" "$OUT" "77"
+has "halt keeps the reconcile reason" "$(cat "$SB_GITHUB_HALT_FILE" 2>/dev/null)" "Project item add outcome unknown"
+rm -f "$SB_GITHUB_HALT_FILE"
+OUT=$(ITEMADD_EXISTS=1 FAIL_LOOKUP=1 run "${BASE[@]}" --fingerprint "race|lookup"); RC=$?
+is  "failed lookup halts" 79 "$RC"
+is  "halt file written" "yes" "$([ -e "$SB_GITHUB_HALT_FILE" ] && echo yes || echo no)"
+rm -f "$SB_GITHUB_HALT_FILE"
 
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
